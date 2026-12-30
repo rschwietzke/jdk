@@ -92,6 +92,11 @@ void LeanArguments::set_heap_size() {
 
 void LeanArguments::initialize() {
   GCArguments::initialize();
+  if (FLAG_IS_DEFAULT(LeanNurseryMaxSize)) {
+    uint cpus = os::active_processor_count();
+    size_t scaled = (cpus >= 4) ? (10 * M) : ((cpus >= 2) ? (6 * M) : (4 * M));
+    FLAG_SET_ERGO(LeanNurseryMaxSize, scaled);
+  }
   FullGCForwarding::initialize_flags(MaxHeapSize);
 }
 

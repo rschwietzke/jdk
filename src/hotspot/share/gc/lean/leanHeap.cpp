@@ -361,8 +361,13 @@ jint LeanHeap::initialize() {
   BarrierSet::set_barrier_set(bs);
 
   // Partition young: [surv0 | surv1 | dynamic eden]
-  _survivor_bytes = (young_res_bytes >= 4 * M) ? align_commit((size_t)(512 * K))
-                                               : align_commit((size_t)(256 * K));
+  if (young_res_bytes >= 8 * M) {
+    _survivor_bytes = align_commit((size_t)(1 * M));
+  } else if (young_res_bytes >= 4 * M) {
+    _survivor_bytes = align_commit((size_t)(512 * K));
+  } else {
+    _survivor_bytes = align_commit((size_t)(256 * K));
+  }
   _eden_max_bytes = young_res_bytes - 2 * _survivor_bytes;
   _eden_min_bytes = MIN2(align_commit((size_t)LeanNurseryMinSize), _eden_max_bytes);
   _eden_target_bytes = _eden_min_bytes;
