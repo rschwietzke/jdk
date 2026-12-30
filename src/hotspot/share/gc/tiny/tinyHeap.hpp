@@ -114,9 +114,11 @@ private:
   size_t _young_budget_bytes;
   Atomic<size_t> _young_allocated_bytes; // Eden + newly allocated humongous since last GC
 
-  // Survivor aging
+  // Survivor aging & dynamic tenuring
   AgeTable _age_table;
   uint     _tenuring_threshold;
+  uint32_t _to_survivor_region_limit;
+  size_t   _young_promoted_words;
 
   // Card table, BOT, and lazy mark bitmap
   TinyCardTable*        _card_table;

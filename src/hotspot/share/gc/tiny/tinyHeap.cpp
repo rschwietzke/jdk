@@ -110,6 +110,8 @@ TinyHeap::TinyHeap()
     _young_allocated_bytes(0),
     _age_table(false /* global */),
     _tenuring_threshold(TinyMaxTenuringThreshold),
+    _to_survivor_region_limit(2),
+    _young_promoted_words(0),
     _card_table(nullptr),
     _bot(nullptr),
     _mark_bitmap(nullptr),
@@ -320,18 +322,19 @@ bool TinyHeap::commit_high_regions(uint32_t target_frontier) {
 }
 
 TinyRegion* TinyHeap::allocate_low_region(TinyRegion::State new_state) {
-  // Prefer lowest-index Free region (preferring warm non-OS-returned regions for Eden).
+  // Prefer lowest-index Free region (preferring warm non-OS-returned regions for Eden & ToSurvivor).
+  const bool prefer_warm = (new_state == TinyRegion::Eden || new_state == TinyRegion::ToSurvivor);
   TinyRegion* candidate = nullptr;
   for (uint32_t i = 0; i < _low_frontier; i++) {
     TinyRegion* r = &_regions[i];
     if (r->is_free()) {
-      if (new_state == TinyRegion::Eden && !r->os_returned()) {
+      if (prefer_warm && !r->os_returned()) {
         candidate = r;
         break;
       }
       if (candidate == nullptr) {
         candidate = r;
-        if (new_state != TinyRegion::Eden) {
+        if (!prefer_warm) {
           break;
         }
       }
@@ -664,6 +667,9 @@ HeapWord* TinyHeap::allocate_in_to_survivor(size_t word_size) {
     if (res != nullptr) {
       return res;
     }
+  }
+  if ((uint32_t)_to_survivor_regions.length() >= _to_survivor_region_limit) {
+    return nullptr;
   }
   TinyRegion* r = allocate_low_region(TinyRegion::ToSurvivor);
   if (r == nullptr) {

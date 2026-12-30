@@ -788,26 +788,71 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
       return (uint32_t)(((live_words + half_reg - 1) / half_reg) + 2);
     };
 
+    const size_t sparse_word_limit = (_region_words * TinyMixedLiveThresholdPercent) / 100;
+
+    // Promote dense Eden/Survivor regions (>= sparse_word_limit) in-place to Old
+    // by filling any dead gaps and populating their BOT, avoiding redundant copying
+    // and full-heap pointer adjustment when no sparse regions need evacuation.
+    auto promote_young_in_place = [&](TinyRegion* r) {
+      HeapWord* prev_end = r->bottom();
+      HeapWord* p = r->bottom();
+      HeapWord* limit = r->top();
+      while (p < limit) {
+        p = _mark_bitmap->get_next_marked_addr(p, limit);
+        if (p >= limit) {
+          break;
+        }
+        if (p > prev_end) {
+          CollectedHeap::fill_with_objects(prev_end, pointer_delta(p, prev_end));
+          HeapWord* f = prev_end;
+          while (f < p) {
+            size_t fsz = cast_to_oop(f)->size();
+            _bot->update_for_block(f, f + fsz);
+            f += fsz;
+          }
+        }
+        size_t sz = cast_to_oop(p)->size();
+        _bot->update_for_block(p, p + sz);
+        prev_end = p + sz;
+        p = prev_end;
+      }
+      r->set_top(prev_end);
+      r->set_saved_top(prev_end);
+      r->set_state(TinyRegion::Old);
+      r->set_in_cset(false);
+      _old_regions.append(r->index());
+      _old_bytes += _region_bytes;
+    };
+
     GrowableArrayCHeap<uint32_t, mtGC> evac_set(16);
     size_t evac_live_words = 0;
 
     for (int i = 0; i < _eden_regions.length(); i++) {
       uint32_t idx = _eden_regions.at(i);
-      _regions[idx].set_in_cset(true);
-      evac_set.append(idx);
-      evac_live_words += _regions[idx].live_words();
+      TinyRegion* r = &_regions[idx];
+      if (r->live_words() >= sparse_word_limit) {
+        promote_young_in_place(r);
+      } else {
+        r->set_in_cset(true);
+        evac_set.append(idx);
+        evac_live_words += r->live_words();
+      }
     }
     for (int i = 0; i < _survivor_regions.length(); i++) {
       uint32_t idx = _survivor_regions.at(i);
-      _regions[idx].set_in_cset(true);
-      evac_set.append(idx);
-      evac_live_words += _regions[idx].live_words();
+      TinyRegion* r = &_regions[idx];
+      if (r->live_words() >= sparse_word_limit) {
+        promote_young_in_place(r);
+      } else {
+        r->set_in_cset(true);
+        evac_set.append(idx);
+        evac_live_words += r->live_words();
+      }
     }
 
     // Bucket sparse non-archive Old regions into 10 live-ratio deciles (sparsest first)
     // and greedily pack as many as safely fit into free_low_and_middle.
     if (free_low_and_middle >= worst_case_dst_for(evac_live_words)) {
-      const size_t sparse_word_limit = (_region_words * TinyMixedLiveThresholdPercent) / 100;
       constexpr int NUM_BUCKETS = 10;
       GrowableArrayCHeap<uint32_t, mtGC> buckets[NUM_BUCKETS];
 
@@ -970,7 +1015,13 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
         _old_bytes = (size_t)ow * _region_bytes;
       }
     } else {
-      // No regions evacuated, but 100%-dead regions may have been freed.
+      // No regions evacuated, but dense Eden/Survivor regions may have been promoted
+      // in-place and 100%-dead regions may have been freed.
+      _eden_regions.clear();
+      _survivor_regions.clear();
+      _eden_bytes = 0;
+      _survivor_bytes = 0;
+
       // Still fill dead gaps inside archive span and kept Old regions.
       adjust_and_fill_archive_span(this, _regions, _archive_start_idx, _archive_region_count,
                                    _archive_end, _mark_bitmap, _bot, nullptr);
@@ -1038,6 +1089,11 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
   return_free_regions_to_os(true /* eager_all */);
   update_old_pacing();
   recompute_pacing();
+
+  // If a phase ended and live data dropped sharply, re-enable Survivor aging.
+  if (_tenuring_threshold == 0 && used() * 2 < used_before) {
+    _tenuring_threshold = MIN2((uint)2, (uint)TinyMaxTenuringThreshold);
+  }
 
   update_capacity_and_used_at_gc();
   record_whole_heap_examined_timestamp();

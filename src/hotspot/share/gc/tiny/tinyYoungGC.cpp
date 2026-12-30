@@ -528,6 +528,8 @@ oop TinyHeap::copy_to_survivor_or_old(oop old_obj) {
   if (!tenured) {
     new_obj->incr_age();
     _age_table.add(new_obj, s);
+  } else {
+    _young_promoted_words += s;
   }
 
   old_obj->forward_to(new_obj);
@@ -580,13 +582,23 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
   _age_table.clear();
   _current_survivor_alloc = nullptr;
   _to_survivor_regions.clear();
+  _young_promoted_words = 0;
 
-  // 1. Mark Eden + From-Survivor regions as the collection set.
+  // Hard cap ToSurvivor at ~25% of collected Eden regions (min 2) so high-survival
+  // graph builds overflow directly to Old in a single copy instead of ping-ponging.
+  _to_survivor_region_limit = MAX2((uint32_t)2, (uint32_t)(_eden_regions.length() / 4));
+
+  // 1. Mark Eden + From-Survivor regions as the collection set and measure collected words.
+  size_t collected_young_words = 0;
   for (int i = 0; i < _eden_regions.length(); i++) {
-    _regions[_eden_regions.at(i)].set_in_cset(true);
+    TinyRegion* r = &_regions[_eden_regions.at(i)];
+    r->set_in_cset(true);
+    collected_young_words += r->used_words();
   }
   for (int i = 0; i < _survivor_regions.length(); i++) {
-    _regions[_survivor_regions.at(i)].set_in_cset(true);
+    TinyRegion* r = &_regions[_survivor_regions.at(i)];
+    r->set_in_cset(true);
+    collected_young_words += r->used_words();
   }
 
   // 2. Reset YoungHumongous liveness flags.
@@ -651,12 +663,17 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
 
     // Flip ToSurvivor -> Survivor.
     size_t surv_used = 0;
+    size_t to_surv_used_words = 0;
+    const bool survivor_overflowed =
+        ((uint32_t)_to_survivor_regions.length() >= _to_survivor_region_limit &&
+         _young_promoted_words > 0);
     for (int i = 0; i < _to_survivor_regions.length(); i++) {
       uint32_t idx = _to_survivor_regions.at(i);
       TinyRegion* r = &_regions[idx];
       r->set_state(TinyRegion::Survivor);
       _survivor_regions.append(idx);
       surv_used += r->capacity_bytes();
+      to_surv_used_words += r->used_words();
     }
     _to_survivor_regions.clear();
     _survivor_bytes = surv_used;
@@ -687,10 +704,34 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
     _humongous_bytes = new_hum_bytes;
     _young_humongous_bytes = new_yhum_bytes;
 
-    // Adjust tenuring threshold.
-    size_t desired_surv_words = MAX2(_region_words, (_young_budget_bytes / HeapWordSize) / 4);
-    _tenuring_threshold = MIN2(_age_table.compute_tenuring_threshold(desired_surv_words),
-                               TinyMaxTenuringThreshold);
+    // Dynamic tenuring threshold (0 .. TinyMaxTenuringThreshold):
+    // - High-survival burst (>= 60% of >= 4 regions survived): drop to 0 so
+    //   long-lived graph builds promote directly to Old in 1 copy with 0 Survivor churn.
+    // - Hysteresis recovery: leave 0 once survival drops < 50%.
+    // - Normal mode: AgeTable targeting 50% of _to_survivor_region_limit, capped
+    //   to 1 if ToSurvivor overflowed this cycle.
+    const size_t total_survived_words = to_surv_used_words + _young_promoted_words;
+    const bool high_survival = (collected_young_words >= 4 * _region_words) &&
+                               (total_survived_words * 100 >= collected_young_words * 60);
+    const bool low_survival  = (collected_young_words == 0) ||
+                               (total_survived_words * 100 < collected_young_words * 50);
+
+    if (high_survival) {
+      _tenuring_threshold = 0;
+    } else if (_tenuring_threshold == 0) {
+      if (low_survival) {
+        _tenuring_threshold = MIN2((uint)2, (uint)TinyMaxTenuringThreshold);
+      }
+    } else {
+      size_t desired_surv_words = MAX2(_region_words,
+                                       ((size_t)_to_survivor_region_limit * _region_words) / 2);
+      uint next_thresh = MIN2(_age_table.compute_tenuring_threshold(desired_surv_words),
+                              TinyMaxTenuringThreshold);
+      if (survivor_overflowed && next_thresh > 1) {
+        next_thresh = 1;
+      }
+      _tenuring_threshold = next_thresh;
+    }
 
     ScavengableNMethods::prune_nmethods_not_into_young();
 
