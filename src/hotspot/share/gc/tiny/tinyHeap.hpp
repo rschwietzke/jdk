@@ -136,6 +136,7 @@ private:
   jlong  _last_gc_end_ns;
   double _gc_cpu_ewma_pct;
   size_t _adaptive_eden_extra_bytes;
+  double _young_surv_pct_ewma; // Fast-attack / slow-decay Young survival % for copy-reserve sizing
 
   // Survivor aging & dynamic tenuring
   AgeTable _age_table;

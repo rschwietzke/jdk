@@ -40,6 +40,7 @@
 #include "memory/universe.hpp"
 #include "nmt/memTracker.hpp"
 #include "oops/oop.inline.hpp"
+#include "runtime/globals_extension.hpp"
 #include "runtime/init.hpp"
 #include "runtime/java.hpp"
 #include "runtime/mutexLocker.hpp"
@@ -121,6 +122,7 @@ TinyHeap::TinyHeap()
     _last_gc_end_ns(0),
     _gc_cpu_ewma_pct(0.0),
     _adaptive_eden_extra_bytes(0),
+    _young_surv_pct_ewma(25.0),
     _age_table(false /* global */),
     _tenuring_threshold(TinyMaxTenuringThreshold),
     _to_survivor_region_limit(2),
@@ -1004,18 +1006,28 @@ void TinyHeap::recompute_pacing() {
   target = MIN2(target, max_capacity());
 
   size_t avail_headroom = (target > live) ? (target - live) : _region_bytes;
-  size_t young_budget = (avail_headroom * TinyYoungPercent) / 100;
+  uint effective_young_pct = TinyYoungPercent;
+  if (FLAG_IS_DEFAULT(TinyYoungPercent)) {
+    // Hold 2x observed survival + 5% margin as copy reserve (at least 10%),
+    // letting low-survival workloads use up to 90% of the exact same soft target.
+    uint reserve_pct = (uint)(2.0 * _young_surv_pct_ewma + 5.999);
+    reserve_pct = MAX2(reserve_pct, 10u);
+    uint learned_pct = (reserve_pct < 100u) ? (100u - reserve_pct) : TinyYoungPercent;
+    effective_young_pct = clamp(learned_pct, TinyYoungPercent, 90u);
+  }
+
+  size_t young_budget = (avail_headroom * effective_young_pct) / 100;
   size_t floor_young = (GCTimeRatio <= 4)
                        ? MIN2(TinyMinSoftTargetBytes, (size_t)(2 * M))
                        : MIN2(TinyMinSoftTargetBytes, (size_t)(4 * M));
   size_t min_young = MAX2((size_t)TinyEdenCushionRegions * _region_bytes, floor_young);
   young_budget = MAX2(young_budget, min_young) + _adaptive_eden_extra_bytes;
 
-  // Always preserve copy reserve (100 - TinyYoungPercent)% of remaining capacity
-  // under tight -Xmx so Young GC does not exhaust free regions and hit promotion failure.
+  // Always preserve learned copy reserve of remaining capacity under tight -Xmx
+  // so Young GC does not exhaust free regions and hit promotion failure.
   if (max_capacity() > live) {
     size_t max_safe_young = MAX2(_region_bytes,
-                                 ((max_capacity() - live) * TinyYoungPercent) / 100);
+                                 ((max_capacity() - live) * effective_young_pct) / 100);
     young_budget = MIN2(young_budget, max_safe_young);
   } else {
     young_budget = _region_bytes;

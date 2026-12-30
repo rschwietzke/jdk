@@ -828,6 +828,16 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
       _tenuring_threshold = next_thresh;
     }
 
+    // Fast-attack / slow-decay Young survival % tracker for learned copy-reserve sizing.
+    if (collected_young_words >= 4 * _region_words) {
+      double surv_pct = (100.0 * (double)total_survived_words) / (double)collected_young_words;
+      if (surv_pct > _young_surv_pct_ewma) {
+        _young_surv_pct_ewma = surv_pct;
+      } else {
+        _young_surv_pct_ewma = 0.80 * _young_surv_pct_ewma + 0.20 * surv_pct;
+      }
+    }
+
     ScavengableNMethods::prune_nmethods_not_into_young();
 
     // Update GC-CPU adaptive Eden budget before OS return so hysteresis matches new Eden size.
@@ -837,6 +847,7 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
     // Return idle freed regions outside warm cushions to the OS.
     return_free_regions_to_os(false /* eager_all */);
   } else {
+    _young_surv_pct_ewma = 35.0;
     _promo_failure_scan_stack.clear(true);
     remove_young_forwarding_pointers();
     // Fold any partially filled ToSurvivor regions into Survivor so Full GC visits them.
