@@ -96,11 +96,13 @@ TinyHeap::TinyHeap()
     _young_pre_old_alloc(nullptr),
     _young_surv_scan_idx(0),
     _young_old_scan_idx(0),
+    _young_hum_objarr_scan_idx(0),
     _eden_regions(16),
     _survivor_regions(8),
     _to_survivor_regions(8),
     _old_regions(32),
     _humongous_regions(16),
+    _young_hum_objarr_queue(8),
     _pending_os_returns(8),
     _pending_os_returns_lock(new Mutex(Mutex::nosafepoint, "TinyPendingReturn_lock")),
     _eden_bytes(0),
@@ -505,6 +507,7 @@ TinyRegion* TinyHeap::allocate_humongous_span(uint32_t num_regions, size_t word_
     r->set_age(0);
     r->set_young_humongous_alive(false);
     r->set_fresh_humongous(i == 0);
+    r->set_objarray_humongous(false);
     if (i == 0) {
       r->set_state(TinyRegion::StartsHumongous);
       r->set_top(r->bottom() + word_size);

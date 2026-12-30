@@ -57,8 +57,12 @@ inline bool TinyHeap::is_young_humongous(const TinyRegion* start_r) const {
   if (start_r->age() >= TinyHumongousTenuringThreshold) {
     return false;
   }
-  oop obj = cast_to_oop(start_r->bottom());
-  return obj->is_typeArray();
+  if (start_r->fresh_humongous()) {
+    // Freshly allocated (age 0): both primitive and objArray humongous are eligible
+    // for zero-copy eager Young GC reclaim without touching object payloads.
+    return true;
+  }
+  return !start_r->is_objarray_humongous();
 }
 
 inline bool TinyHeap::is_in_young(const void* p) const {

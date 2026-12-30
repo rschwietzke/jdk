@@ -112,7 +112,8 @@ private:
   uint8_t          _free_idle_gcs;      // Consecutive GCs spent Free without reuse
   bool             _in_cset;            // Selected for evacuation in current GC
   bool             _young_humongous_alive; // Referenced during Young GC
-  bool             _fresh_humongous;    // True until first GC inspects objArray humongous
+  bool             _fresh_humongous;    // True until first GC classifies this humongous span
+  bool             _is_objarray_humongous; // Cached !obj->is_typeArray() for StartsHumongous
   bool             _os_returned;        // True if MADV_DONTNEED already issued
   bool             _is_archive;         // Part of loaded CDS archived heap prefix
 
@@ -133,6 +134,7 @@ public:
     _in_cset = false;
     _young_humongous_alive = false;
     _fresh_humongous = false;
+    _is_objarray_humongous = false;
     _os_returned = false;
     _is_archive = false;
   }
@@ -191,6 +193,9 @@ public:
   bool fresh_humongous() const           { return _fresh_humongous; }
   void set_fresh_humongous(bool v)       { _fresh_humongous = v; }
 
+  bool is_objarray_humongous() const     { return _is_objarray_humongous; }
+  void set_objarray_humongous(bool v)    { _is_objarray_humongous = v; }
+
   bool os_returned() const               { return _os_returned; }
   void set_os_returned(bool v)           { _os_returned = v; }
 
@@ -244,6 +249,7 @@ public:
     _in_cset = false;
     _young_humongous_alive = false;
     _fresh_humongous = false;
+    _is_objarray_humongous = false;
     _is_archive = false;
   }
 };

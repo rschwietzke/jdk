@@ -98,6 +98,7 @@ private:
   TinyRegion* _young_pre_old_alloc;
   int         _young_surv_scan_idx;
   int         _young_old_scan_idx;
+  int         _young_hum_objarr_scan_idx;
 
   // Region index lists (maintained under Heap_lock or at safepoint)
   GrowableArrayCHeap<uint32_t, mtGC> _eden_regions;
@@ -105,6 +106,7 @@ private:
   GrowableArrayCHeap<uint32_t, mtGC> _to_survivor_regions;
   GrowableArrayCHeap<uint32_t, mtGC> _old_regions;
   GrowableArrayCHeap<uint32_t, mtGC> _humongous_regions; // StartsHumongous indices
+  GrowableArrayCHeap<uint32_t, mtGC> _young_hum_objarr_queue; // Live young objArray humongous to scan in Young GC
 
   struct PendingReturnBatch {
     uint32_t start_idx;
@@ -257,6 +259,9 @@ public:
 
   inline bool is_young_humongous(const TinyRegion* start_r) const;
   inline bool is_in_young(const void* p) const;
+  void enqueue_young_humongous_objarray(uint32_t start_idx) {
+    _young_hum_objarr_queue.append(start_idx);
+  }
 
   TinyCardTable* card_table() const { return _card_table; }
   TinyBlockOffsetTable* bot() const { return _bot; }

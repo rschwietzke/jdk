@@ -94,7 +94,12 @@ public:
     // AttrYoungHumongous
     TinyRegion* r = heap->region_for(obj);
     TinyRegion* sr = heap->region_at(r->humongous_start());
-    sr->set_young_humongous_alive(true);
+    if (!sr->young_humongous_alive()) {
+      sr->set_young_humongous_alive(true);
+      if (sr->is_objarray_humongous()) {
+        heap->enqueue_young_humongous_objarray(sr->index());
+      }
+    }
     on_young_target(obj);
   }
 };
@@ -438,7 +443,11 @@ void TinyHeap::scan_dirty_old_and_humongous_cards() {
 
   for (int i = 0; i < _humongous_regions.length(); i++) {
     TinyRegion* r = &_regions[_humongous_regions.at(i)];
-    scan_dirty_cards_in_objarray_humongous(r);
+    // Skip primitive humongous (never touch payload pages!) and young objArray humongous
+    // (scanned only if discovered reachable during evacuation).
+    if (r->is_objarray_humongous() && !is_young_humongous(r)) {
+      scan_dirty_cards_in_objarray_humongous(r);
+    }
   }
 }
 
@@ -497,6 +506,17 @@ void TinyHeap::scan_evacuated_objs() {
         break;
       }
       _young_old_scan_idx++;
+    }
+
+    while (_young_hum_objarr_scan_idx < _young_hum_objarr_queue.length()) {
+      progress = true;
+      TinyRegion* sr = &_regions[_young_hum_objarr_queue.at(_young_hum_objarr_scan_idx++)];
+      assert(sr->is_starts_humongous() && sr->is_objarray_humongous(), "sanity");
+      // Surviving young objArray humongous promotes to Old at end of this Young GC:
+      // clean its card slice and scan with TinyOldGenScanClosure so pointers into
+      // ToSurvivor or surviving YoungHumongous re-dirty exact cards.
+      _card_table->clear_range(sr->bottom(), sr->top());
+      cast_to_oop(sr->bottom())->oop_iterate(&old_cl);
     }
   } while (progress);
 
@@ -616,6 +636,8 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
   _young_surv_scan_idx = 0;
   _young_old_scan_idx  = _old_regions.length();
   _young_pre_old_alloc = _current_old_alloc;
+  _young_hum_objarr_scan_idx = 0;
+  _young_hum_objarr_queue.clear();
 
   // Hard cap ToSurvivor at ~25% of collected Eden regions (min 2) so high-survival
   // graph builds overflow directly to Old in a single copy instead of ping-ponging.
@@ -638,11 +660,16 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
     collected_young_words += r->used_words();
   }
 
-  // 2. Reset YoungHumongous liveness flags and tag their spans in _fast_attr.
+  // 2. Classify freshly allocated humongous spans once, reset YoungHumongous liveness
+  //    flags, and tag their spans in _fast_attr without touching older primitive payloads.
   for (int i = 0; i < _humongous_regions.length(); i++) {
     uint32_t idx = _humongous_regions.at(i);
     TinyRegion* sr = &_regions[idx];
     sr->set_young_humongous_alive(false);
+    if (sr->fresh_humongous()) {
+      oop obj = cast_to_oop(sr->bottom());
+      sr->set_objarray_humongous(!obj->is_typeArray());
+    }
     if (is_young_humongous(sr)) {
       uint32_t span = sr->humongous_span();
       memset(&_fast_attr[idx], AttrYoungHumongous, span);
@@ -752,9 +779,16 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
           eager_reclaimed_humongous++;
           continue;
         }
-        sr->incr_age();
-        if (sr->age() < TinyHumongousTenuringThreshold) {
-          new_yhum_bytes += span_bytes;
+        sr->set_fresh_humongous(false);
+        if (sr->is_objarray_humongous()) {
+          // Survived its first Young GC (already card-cleaned & scanned in scan_evacuated_objs):
+          // promote directly to Old so subsequent Young GCs only scan dirty cards.
+          sr->set_age(TinyHumongousTenuringThreshold);
+        } else {
+          sr->incr_age();
+          if (sr->age() < TinyHumongousTenuringThreshold) {
+            new_yhum_bytes += span_bytes;
+          }
         }
       }
       _humongous_regions.at_put(write_pos++, idx);
@@ -763,6 +797,7 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
     _humongous_regions.trunc_to(write_pos);
     _humongous_bytes = new_hum_bytes;
     _young_humongous_bytes = new_yhum_bytes;
+    _young_hum_objarr_queue.clear();
 
     // Dynamic tenuring threshold (0 .. TinyMaxTenuringThreshold):
     // - High-survival burst (>= 60% of >= 4 regions survived): drop to 0 so

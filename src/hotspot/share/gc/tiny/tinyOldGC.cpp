@@ -730,7 +730,9 @@ void TinyHeap::do_emergency_compact(bool mark_already_done, bool clear_soft_refs
       }
     }
     oop obj = cast_to_oop(_regions[hm.dst_idx].bottom());
-    if (!obj->is_typeArray()) {
+    bool is_objarr = !obj->is_typeArray();
+    _regions[hm.dst_idx].set_objarray_humongous(is_objarr);
+    if (is_objarr) {
       _card_table->clear_range(_regions[hm.dst_idx].bottom(), _regions[hm.dst_idx].top());
     }
     _humongous_regions.append(hm.dst_idx);
@@ -1070,7 +1072,9 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
         sr->set_age(TinyHumongousTenuringThreshold);
         sr->set_fresh_humongous(false);
         oop obj = cast_to_oop(sr->bottom());
-        if (!obj->is_typeArray()) {
+        bool is_objarr = !obj->is_typeArray();
+        sr->set_objarray_humongous(is_objarr);
+        if (is_objarr) {
           _card_table->clear_range(sr->bottom(), sr->top());
         }
       }
