@@ -89,7 +89,7 @@ bool VM_GC_Operation::skip_operation() const {
 
 static bool should_use_gclocker() {
   // Only Serial and Parallel use GCLocker to synchronize with threads in JNI critical-sections, in order to handle pinned objects.
-  return UseSerialGC || UseParallelGC;
+  return UseSerialGC || UseParallelGC || UseLeanGC;
 }
 
 static void block_if_java_thread() {

@@ -45,6 +45,7 @@
 #if INCLUDE_ZGC
 #include "gc/z/zArguments.hpp"
 #endif
+#include "gc/lean/leanArguments.hpp"
 
 struct IncludedGC {
   bool&               _flag;
@@ -62,6 +63,7 @@ struct IncludedGC {
     SERIALGC_ONLY(static SerialArguments     serialArguments;)
 SHENANDOAHGC_ONLY(static ShenandoahArguments shenandoahArguments;)
          ZGC_ONLY(static ZArguments          zArguments;)
+                  static LeanArguments       leanArguments;
 
 // Table of included GCs, for translating between command
 // line flag, CollectedHeap::Name and GCArguments instance.
@@ -72,6 +74,7 @@ static const IncludedGC IncludedGCs[] = {
     SERIALGC_ONLY_ARG(IncludedGC(UseSerialGC,        CollectedHeap::Serial,     serialArguments,     "serial gc"))
 SHENANDOAHGC_ONLY_ARG(IncludedGC(UseShenandoahGC,    CollectedHeap::Shenandoah, shenandoahArguments, "shenandoah gc"))
          ZGC_ONLY_ARG(IncludedGC(UseZGC,             CollectedHeap::Z,          zArguments,          "z gc"))
+                      IncludedGC(UseLeanGC,          CollectedHeap::Lean,       leanArguments,       "lean gc")
 };
 
 #define FOR_EACH_INCLUDED_GC(var)                                            \

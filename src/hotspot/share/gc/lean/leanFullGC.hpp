@@ -1,0 +1,122 @@
+/*
+ * Copyright (c) 2026, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ */
+
+#ifndef SHARE_GC_LEAN_LEANFULLGC_HPP
+#define SHARE_GC_LEAN_LEANFULLGC_HPP
+
+#include "gc/shared/collectedHeap.hpp"
+#include "gc/shared/preservedMarks.hpp"
+#include "gc/shared/referenceProcessor.hpp"
+#include "gc/shared/taskqueue.hpp"
+#include "memory/iterator.hpp"
+#include "oops/markWord.hpp"
+#include "oops/oop.hpp"
+#include "utilities/stack.hpp"
+
+class STWGCTimer;
+class SerialOldTracer;
+
+class LeanMarkAndPushClosure : public ClaimMetadataVisitingOopIterateClosure {
+public:
+  LeanMarkAndPushClosure(int claim) : ClaimMetadataVisitingOopIterateClosure(claim) {}
+
+  template <typename T> void do_oop_work(T* p);
+  void do_oop(oop* p) override;
+  void do_oop(narrowOop* p) override;
+
+  void set_ref_discoverer(ReferenceDiscoverer* rd) {
+    set_ref_discoverer_internal(rd);
+  }
+};
+
+class LeanAdjustPointerClosure : public BasicOopIterateClosure {
+public:
+  template <typename T> void do_oop_work(T* p);
+  void do_oop(oop* p) override;
+  void do_oop(narrowOop* p) override;
+  ReferenceIterationMode reference_iteration_mode() override { return DO_FIELDS; }
+};
+
+class LeanFullGC : AllStatic {
+  class FollowRootClosure : public BasicOopIterateClosure {
+  public:
+    void do_oop(oop* p) override;
+    void do_oop(narrowOop* p) override;
+  };
+
+  class FollowStackClosure : public VoidClosure {
+  public:
+    void do_void() override;
+  };
+
+  class IsAliveClosure : public BoolObjectClosure {
+  public:
+    bool do_object_b(oop p) override;
+  };
+
+  class KeepAliveClosure : public OopClosure {
+    template <class T> void do_oop_work(T* p);
+  public:
+    void do_oop(oop* p) override;
+    void do_oop(narrowOop* p) override;
+  };
+
+  static Stack<oop, mtGC>          _marking_stack;
+  static Stack<ObjArrayTask, mtGC> _objarray_stack;
+  static PreservedMarksSet         _preserved_marks_set;
+  static size_t                    _live_words;
+
+  static AlwaysTrueClosure         _always_true_closure;
+  static ReferenceProcessor*       _ref_processor;
+  static STWGCTimer*               _gc_timer;
+  static SerialOldTracer*          _gc_tracer;
+
+  static KeepAliveClosure          keep_alive;
+
+  static void phase1_mark(bool clear_all_softrefs);
+  static void mark_object(oop obj);
+  template <class T> static inline void follow_root(T* p);
+  static inline void push_objarray(objArrayOop obj, size_t index);
+  static void follow_object(oop obj);
+  static void follow_array(objArrayOop array);
+  static void follow_array_chunk(objArrayOop array, int index);
+
+public:
+  static void initialize();
+
+  static IsAliveClosure           is_alive;
+  static FollowRootClosure        follow_root_closure;
+  static LeanMarkAndPushClosure   mark_and_push_closure;
+  static FollowStackClosure       follow_stack_closure;
+  static CLDToOopClosure          follow_cld_closure;
+  static LeanAdjustPointerClosure adjust_pointer_closure;
+  static CLDToOopClosure          adjust_cld_closure;
+
+  static void invoke_at_safepoint(bool clear_all_softrefs, bool force_full_compact);
+
+  static ReferenceProcessor* ref_processor() { return _ref_processor; }
+  static STWGCTimer*         gc_timer()      { return _gc_timer; }
+  static SerialOldTracer*    gc_tracer()     { return _gc_tracer; }
+
+  static void follow_stack();
+  template <class T> static void mark_and_push(T* p);
+  template <class T> static void adjust_pointer(T* p);
+};
+
+#endif // SHARE_GC_LEAN_LEANFULLGC_HPP

@@ -51,6 +51,8 @@
   template(GC_HeapInspection)                     \
   template(SerialCollectForAllocation)            \
   template(SerialGCCollect)                       \
+  template(LeanCollectForAllocation)              \
+  template(LeanGCCollect)                         \
   template(ParallelCollectForAllocation)          \
   template(ParallelGCCollect)                     \
   template(G1CollectForAllocation)                \
