@@ -31,6 +31,7 @@
 #include "gc/shared/gcId.hpp"
 #include "gc/shared/gcLocker.hpp"
 #include "gc/shared/gcTraceTime.inline.hpp"
+#include "gc/shared/gcVMOperations.hpp"
 #include "gc/shared/isGCActiveMark.hpp"
 #include "gc/shared/oopStorageSet.inline.hpp"
 #include "gc/shared/referenceProcessorPhaseTimes.hpp"
@@ -45,6 +46,7 @@
 #include "runtime/prefetch.inline.hpp"
 #include "runtime/threads.hpp"
 #include "services/memoryManager.hpp"
+#include "services/memoryService.hpp"
 #include "utilities/copy.hpp"
 #include "utilities/stack.inline.hpp"
 
@@ -819,7 +821,7 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
   log_info(gc, heap)("Tiny Young: %zuK->%zuK(%zuK->%zuK) old=%zuK hum=%zuK(reclaimed=%u) os_ret=%zu",
                      used_before / K, used() / K, cap_before / K, capacity() / K,
                      _old_bytes / K, _humongous_bytes / K, eager_reclaimed_humongous,
-                     _os_returned_regions);
+                     _os_returned_regions.load_relaxed());
 
   gc_epilogue();
   return !_promotion_failed;

@@ -44,6 +44,7 @@
 #include "runtime/java.hpp"
 #include "runtime/mutexLocker.hpp"
 #include "runtime/os.hpp"
+#include "runtime/safepointVerifiers.hpp"
 #include "runtime/vmThread.hpp"
 #include "services/memoryManager.hpp"
 #include "services/memoryService.hpp"
@@ -100,6 +101,8 @@ TinyHeap::TinyHeap()
     _to_survivor_regions(8),
     _old_regions(32),
     _humongous_regions(16),
+    _pending_os_returns(8),
+    _pending_os_returns_lock(new Mutex(Mutex::nosafepoint, "TinyPendingReturn_lock")),
     _eden_bytes(0),
     _survivor_bytes(0),
     _old_bytes(0),
@@ -250,8 +253,9 @@ GrowableArray<MemoryPool*> TinyHeap::memory_pools() {
 
 size_t TinyHeap::capacity() const {
   // Active committed (non-OS-returned) region capacity.
-  size_t active = (_committed_regions > _os_returned_regions)
-                  ? (_committed_regions - _os_returned_regions) : 0;
+  size_t returned = _os_returned_regions.load_relaxed();
+  size_t active = (_committed_regions > returned)
+                  ? (_committed_regions - returned) : 0;
   return active * _region_bytes;
 }
 
@@ -268,7 +272,7 @@ bool TinyHeap::is_in(const void* p) const {
     return false;
   }
   const TinyRegion* r = &_regions[idx];
-  if (r->is_free() || r->is_uncommitted()) {
+  if (r->is_free() || r->is_pending_return() || r->is_uncommitted()) {
     return false;
   }
   if (r->is_continues_humongous()) {
@@ -341,18 +345,25 @@ bool TinyHeap::commit_high_regions(uint32_t target_frontier) {
 TinyRegion* TinyHeap::allocate_low_region(TinyRegion::State new_state) {
   // Prefer lowest-index warm (!os_returned) Free region to avoid zero-page faults
   // on mutator Eden refills and during STW Young GC Survivor/Old promotions.
-  TinyRegion* candidate = nullptr;
-  for (uint32_t i = 0; i < _low_frontier; i++) {
-    TinyRegion* r = &_regions[i];
-    if (r->is_free()) {
-      if (!r->os_returned()) {
-        candidate = r;
-        break;
-      }
-      if (candidate == nullptr) {
-        candidate = r;
+  auto find_free_low = [&]() -> TinyRegion* {
+    TinyRegion* c = nullptr;
+    for (uint32_t i = 0; i < _low_frontier; i++) {
+      TinyRegion* r = &_regions[i];
+      if (r->is_free()) {
+        if (!r->os_returned()) {
+          return r;
+        }
+        if (c == nullptr) {
+          c = r;
+        }
       }
     }
+    return c;
+  };
+
+  TinyRegion* candidate = find_free_low();
+  if (candidate == nullptr && reclaim_queued_pending_locked(false /* high_end */)) {
+    candidate = find_free_low();
   }
 
   if (candidate == nullptr) {
@@ -368,8 +379,8 @@ TinyRegion* TinyHeap::allocate_low_region(TinyRegion::State new_state) {
 
   if (candidate->os_returned()) {
     candidate->set_os_returned(false);
-    assert(_os_returned_regions > 0, "accounting");
-    _os_returned_regions--;
+    assert(_os_returned_regions.load_relaxed() > 0, "accounting");
+    _os_returned_regions.sub_then_fetch(1u);
   }
 
   candidate->set_top(candidate->bottom());
@@ -400,56 +411,63 @@ TinyRegion* TinyHeap::allocate_humongous_span(uint32_t num_regions, size_t word_
   // 1) Prefer the smallest all-warm (!os_returned) contiguous Free run >= num_regions
   //    (stops immediately on an exact fit to preserve larger warm spans for bigger arrays).
   // 2) Fall back to the smallest contiguous Free run (any) >= num_regions.
-  int64_t  best_warm = -1;
-  uint32_t best_warm_len = UINT32_MAX;
-  int64_t  best_any = -1;
-  uint32_t best_any_len = UINT32_MAX;
+  auto find_best_span = [&]() -> int64_t {
+    int64_t  best_warm = -1;
+    uint32_t best_warm_len = UINT32_MAX;
+    int64_t  best_any = -1;
+    uint32_t best_any_len = UINT32_MAX;
 
-  int64_t i = (int64_t)_num_regions - 1;
-  while (i >= (int64_t)_high_frontier) {
-    if (!_regions[i].is_free()) {
-      i--;
-      continue;
-    }
-    int64_t run_end = i;
-    while (i >= (int64_t)_high_frontier && _regions[i].is_free()) {
-      i--;
-    }
-    int64_t run_start = i + 1;
-    uint32_t run_len = (uint32_t)(run_end - run_start + 1);
-    if (run_len >= num_regions && run_len < best_any_len) {
-      best_any_len = run_len;
-      // Allocate from the high end of the run to keep lower indices contiguous.
-      best_any = run_end - (int64_t)num_regions + 1;
-    }
-
-    // Scan sub-runs of warm (!os_returned) regions inside [run_start, run_end].
-    int64_t j = run_end;
-    while (j >= run_start) {
-      if (_regions[j].os_returned()) {
-        j--;
+    int64_t i = (int64_t)_num_regions - 1;
+    while (i >= (int64_t)_high_frontier) {
+      if (!_regions[i].is_free()) {
+        i--;
         continue;
       }
-      int64_t w_end = j;
-      while (j >= run_start && !_regions[j].os_returned()) {
-        j--;
+      int64_t run_end = i;
+      while (i >= (int64_t)_high_frontier && _regions[i].is_free()) {
+        i--;
       }
-      int64_t w_start = j + 1;
-      uint32_t w_len = (uint32_t)(w_end - w_start + 1);
-      if (w_len >= num_regions && w_len < best_warm_len) {
-        best_warm_len = w_len;
-        best_warm = w_end - (int64_t)num_regions + 1;
-        if (w_len == num_regions) {
-          break;
+      int64_t run_start = i + 1;
+      uint32_t run_len = (uint32_t)(run_end - run_start + 1);
+      if (run_len >= num_regions && run_len < best_any_len) {
+        best_any_len = run_len;
+        // Allocate from the high end of the run to keep lower indices contiguous.
+        best_any = run_end - (int64_t)num_regions + 1;
+      }
+
+      // Scan sub-runs of warm (!os_returned) regions inside [run_start, run_end].
+      int64_t j = run_end;
+      while (j >= run_start) {
+        if (_regions[j].os_returned()) {
+          j--;
+          continue;
+        }
+        int64_t w_end = j;
+        while (j >= run_start && !_regions[j].os_returned()) {
+          j--;
+        }
+        int64_t w_start = j + 1;
+        uint32_t w_len = (uint32_t)(w_end - w_start + 1);
+        if (w_len >= num_regions && w_len < best_warm_len) {
+          best_warm_len = w_len;
+          best_warm = w_end - (int64_t)num_regions + 1;
+          if (w_len == num_regions) {
+            break;
+          }
         }
       }
+      if (best_warm_len == num_regions) {
+        break;
+      }
     }
-    if (best_warm_len == num_regions) {
-      break;
-    }
-  }
 
-  int64_t best_start = (best_warm >= 0) ? best_warm : best_any;
+    return (best_warm >= 0) ? best_warm : best_any;
+  };
+
+  int64_t best_start = find_best_span();
+  if (best_start < 0 && reclaim_queued_pending_locked(true /* high_end */)) {
+    best_start = find_best_span();
+  }
 
   if (best_start < 0) {
     // Check if trailing Free regions right at _high_frontier can be combined with
@@ -476,8 +494,8 @@ TinyRegion* TinyHeap::allocate_humongous_span(uint32_t num_regions, size_t word_
     TinyRegion* r = &_regions[start_idx + i];
     if (r->os_returned()) {
       r->set_os_returned(false);
-      assert(_os_returned_regions > 0, "accounting");
-      _os_returned_regions--;
+      assert(_os_returned_regions.load_relaxed() > 0, "accounting");
+      _os_returned_regions.sub_then_fetch(1u);
     }
     r->reset_free_idle_gcs();
     r->set_humongous_start(start_idx);
@@ -602,6 +620,7 @@ HeapWord* TinyHeap::mem_allocate_work(size_t word_size, bool is_tlab) {
     // 3. Submit safepoint GC op.
     VM_TinyCollectForAllocation op(word_size, is_tlab, gc_count_before);
     VMThread::execute(&op);
+    drain_pending_os_returns();
     if (op.gc_succeeded()) {
       return op.result();
     }
@@ -739,6 +758,88 @@ static size_t compute_tapered_headroom(size_t live_bytes) {
   return h1 + h2;
 }
 
+bool TinyHeap::reclaim_queued_pending_locked(bool high_end) {
+  MutexLocker ml(_pending_os_returns_lock, Mutex::_no_safepoint_check_flag);
+  if (_pending_os_returns.is_empty()) {
+    return false;
+  }
+  bool reclaimed = false;
+  int write_pos = 0;
+  for (int i = 0; i < _pending_os_returns.length(); i++) {
+    PendingReturnBatch b = _pending_os_returns.at(i);
+    bool is_high = (b.start_idx >= _high_frontier);
+    if (is_high == high_end) {
+      for (uint32_t k = 0; k < b.len; k++) {
+        TinyRegion* r = &_regions[b.start_idx + k];
+        assert(r->is_pending_return(), "queued region must be PendingReturn");
+        r->reset_free_idle_gcs();
+        r->release_set_state(TinyRegion::Free);
+        reclaimed = true;
+      }
+    } else {
+      _pending_os_returns.at_put(write_pos++, b);
+    }
+  }
+  _pending_os_returns.trunc_to(write_pos);
+  return reclaimed;
+}
+
+void TinyHeap::reclaim_pending_os_returns_at_safepoint() {
+  // Because drain_pending_os_returns() runs entirely under NoSafepointVerifier,
+  // no thread can be mid-madvise at a safepoint: every PendingReturn region is
+  // guaranteed to still be in _pending_os_returns and unadvised.
+  for (int i = 0; i < _pending_os_returns.length(); i++) {
+    PendingReturnBatch b = _pending_os_returns.at(i);
+    for (uint32_t k = 0; k < b.len; k++) {
+      TinyRegion* r = &_regions[b.start_idx + k];
+      assert(r->is_pending_return(), "queued region must be PendingReturn");
+      r->set_state(TinyRegion::Free);
+    }
+  }
+  _pending_os_returns.clear();
+}
+
+void TinyHeap::drain_pending_os_returns() {
+#ifdef LINUX
+  if (!TinyReturnMemoryToOS) {
+    return;
+  }
+  // Never hit a safepoint poll here: callers in mem_allocate_work() may hold an
+  // uninitialized raw HeapWord* op.result() returned from VM_TinyCollectForAllocation.
+  NoSafepointVerifier nsv;
+  GrowableArrayCHeap<PendingReturnBatch, mtGC> local(8);
+  {
+    MutexLocker ml(_pending_os_returns_lock, Mutex::_no_safepoint_check_flag);
+    if (_pending_os_returns.is_empty()) {
+      return;
+    }
+    for (int i = 0; i < _pending_os_returns.length(); i++) {
+      local.append(_pending_os_returns.at(i));
+    }
+    _pending_os_returns.clear();
+  }
+
+  // Issue batched madvise(MADV_DONTNEED) outside locks and outside the STW safepoint.
+  for (int i = 0; i < local.length(); i++) {
+    PendingReturnBatch b = local.at(i);
+    char* addr = (char*)_regions[b.start_idx].bottom();
+    size_t len = (size_t)b.len << _region_shift;
+    bool ok = (::madvise(addr, len, MADV_DONTNEED) == 0);
+    if (ok) {
+      _os_returned_regions.add_then_fetch(b.len);
+    }
+    for (uint32_t k = 0; k < b.len; k++) {
+      TinyRegion* r = &_regions[b.start_idx + k];
+      assert(r->is_pending_return(), "popped region must stay PendingReturn");
+      if (ok) {
+        r->set_os_returned(true);
+      }
+      r->release_set_state(TinyRegion::Free);
+    }
+  }
+#endif
+}
+
 void TinyHeap::return_free_regions_to_os(bool eager_all) {
   if (!TinyReturnMemoryToOS) {
     return;
@@ -751,14 +852,11 @@ void TinyHeap::return_free_regions_to_os(bool eager_all) {
     if (batch_len == 0) {
       return;
     }
-    char* addr = (char*)_regions[batch_start].bottom();
-    size_t len = (size_t)batch_len << _region_shift;
-    if (::madvise(addr, len, MADV_DONTNEED) == 0) {
-      for (uint32_t k = 0; k < batch_len; k++) {
-        _regions[batch_start + k].set_os_returned(true);
-      }
-      _os_returned_regions += batch_len;
+    for (uint32_t k = 0; k < batch_len; k++) {
+      TinyRegion* r = &_regions[batch_start + k];
+      r->set_state(TinyRegion::PendingReturn);
     }
+    _pending_os_returns.append(PendingReturnBatch{ batch_start, batch_len });
     batch_start = UINT32_MAX;
     batch_len = 0;
   };
@@ -956,6 +1054,7 @@ bool TinyHeap::should_trigger_old_gc() const {
 
 void TinyHeap::gc_prologue() {
   ensure_parsability(true /* retire_tlabs */);
+  reclaim_pending_os_returns_at_safepoint();
   _current_eden.store_relaxed(nullptr);
 }
 
@@ -1031,6 +1130,7 @@ void TinyHeap::collect(GCCause::Cause cause) {
   bool young_only = (cause == GCCause::_wb_young_gc);
   VM_TinyGCCollect op(!young_only, gc_count_before, full_gc_count_before, cause);
   VMThread::execute(&op);
+  drain_pending_os_returns();
 }
 
 void TinyHeap::do_full_collection(bool clear_all_soft_refs) {
@@ -1199,7 +1299,8 @@ void TinyHeap::verify(VerifyOption option) {
     assert(!_regions[i].is_humongous(), "humongous in low half");
   }
   for (uint32_t i = _high_frontier; i < _num_regions; i++) {
-    assert(_regions[i].is_free() || _regions[i].is_humongous(), "non-humongous in high half");
+    assert(_regions[i].is_free() || _regions[i].is_pending_return() || _regions[i].is_humongous(),
+           "non-humongous in high half");
   }
 }
 
@@ -1215,7 +1316,7 @@ void TinyHeap::print_heap_on(outputStream* st) const {
                _young_humongous_bytes / K);
   st->print_cr("  soft_target=%zuK, young_budget=%zuK, os_returned=%zu/%zu regions",
                _soft_target_bytes / K, _young_budget_bytes / K,
-               _os_returned_regions, _committed_regions);
+               _os_returned_regions.load_relaxed(), _committed_regions);
 }
 
 void TinyHeap::print_gc_on(outputStream* st) const {

@@ -88,6 +88,7 @@ public:
   enum State : uint8_t {
     Uncommitted = 0,
     Free,
+    PendingReturn,     // Queued for post-safepoint madvise(MADV_DONTNEED)
     Eden,
     Survivor,          // Active from-space survivor
     ToSurvivor,        // Destination survivor during evacuation
@@ -106,7 +107,7 @@ private:
   uint32_t         _humongous_span;     // Number of regions in humongous span
   uint32_t         _live_words;         // Populated during STW mark
   uint32_t         _first_obj_offset;   // Word offset of first object starting in this region (CDS straddle support)
-  State            _state;
+  Atomic<State>    _state;
   uint8_t          _age;                // For YoungHumongous tenuring
   uint8_t          _free_idle_gcs;      // Consecutive GCs spent Free without reuse
   bool             _in_cset;            // Selected for evacuation in current GC
@@ -126,7 +127,7 @@ public:
     _humongous_span = 0;
     _live_words = 0;
     _first_obj_offset = 0;
-    _state = Uncommitted;
+    _state.store_relaxed(Uncommitted);
     _age = 0;
     _free_idle_gcs = 0;
     _in_cset = false;
@@ -145,19 +146,21 @@ public:
   void set_saved_top(HeapWord* t){ _saved_top = t; }
 
   uint32_t index() const         { return _index; }
-  State state() const            { return _state; }
-  void set_state(State s)        { _state = s; }
+  State state() const            { return _state.load_relaxed(); }
+  void set_state(State s)        { _state.store_relaxed(s); }
+  void release_set_state(State s){ _state.release_store(s); }
 
-  bool is_uncommitted() const    { return _state == Uncommitted; }
-  bool is_free() const           { return _state == Free; }
-  bool is_eden() const           { return _state == Eden; }
-  bool is_survivor() const       { return _state == Survivor; }
-  bool is_to_survivor() const    { return _state == ToSurvivor; }
-  bool is_old() const            { return _state == Old; }
-  bool is_starts_humongous() const    { return _state == StartsHumongous; }
-  bool is_continues_humongous() const { return _state == ContinuesHumongous; }
-  bool is_humongous() const      { return _state == StartsHumongous || _state == ContinuesHumongous; }
-  bool is_young_small() const    { return _state == Eden || _state == Survivor || _state == ToSurvivor; }
+  bool is_uncommitted() const    { return state() == Uncommitted; }
+  bool is_free() const           { return _state.load_acquire() == Free; }
+  bool is_pending_return() const { return state() == PendingReturn; }
+  bool is_eden() const           { return state() == Eden; }
+  bool is_survivor() const       { return state() == Survivor; }
+  bool is_to_survivor() const    { return state() == ToSurvivor; }
+  bool is_old() const            { return state() == Old; }
+  bool is_starts_humongous() const    { return state() == StartsHumongous; }
+  bool is_continues_humongous() const { return state() == ContinuesHumongous; }
+  bool is_humongous() const      { State s = state(); return s == StartsHumongous || s == ContinuesHumongous; }
+  bool is_young_small() const    { State s = state(); return s == Eden || s == Survivor || s == ToSurvivor; }
 
   size_t capacity_words() const  { return pointer_delta(_end, _bottom); }
   size_t capacity_bytes() const  { return capacity_words() * HeapWordSize; }
@@ -235,7 +238,7 @@ public:
     _humongous_span = 0;
     _live_words = 0;
     _first_obj_offset = 0;
-    _state = Free;
+    _state.store_relaxed(Free);
     _age = 0;
     _free_idle_gcs = 0;
     _in_cset = false;

@@ -106,6 +106,13 @@ private:
   GrowableArrayCHeap<uint32_t, mtGC> _old_regions;
   GrowableArrayCHeap<uint32_t, mtGC> _humongous_regions; // StartsHumongous indices
 
+  struct PendingReturnBatch {
+    uint32_t start_idx;
+    uint32_t len;
+  };
+  GrowableArrayCHeap<PendingReturnBatch, mtGC> _pending_os_returns;
+  Mutex* _pending_os_returns_lock;
+
   // Accounting (bytes)
   size_t _eden_bytes;
   size_t _survivor_bytes;
@@ -113,7 +120,7 @@ private:
   size_t _humongous_bytes;
   size_t _young_humongous_bytes;
   size_t _committed_regions;
-  size_t _os_returned_regions;
+  Atomic<size_t> _os_returned_regions;
 
   // Live-set-driven soft pacing (no -Xmx / -Xms required)
   size_t _last_live_bytes;
@@ -176,6 +183,9 @@ private:
   void free_region(TinyRegion* r);
   void free_humongous_span(TinyRegion* start_region);
   void return_free_regions_to_os(bool eager_all);
+  void drain_pending_os_returns();
+  void reclaim_pending_os_returns_at_safepoint();
+  bool reclaim_queued_pending_locked(bool high_end);
   void update_gc_cpu_pacing(jlong gc_start_ns, jlong gc_end_ns);
   void recompute_pacing();
   void update_old_pacing();

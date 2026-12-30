@@ -31,6 +31,7 @@
 #include "gc/shared/fullGCForwarding.inline.hpp"
 #include "gc/shared/gcId.hpp"
 #include "gc/shared/gcTraceTime.inline.hpp"
+#include "gc/shared/gcVMOperations.hpp"
 #include "gc/shared/isGCActiveMark.hpp"
 #include "gc/shared/oopStorageSet.inline.hpp"
 #include "gc/shared/preservedMarks.inline.hpp"
@@ -49,6 +50,7 @@
 #include "runtime/prefetch.inline.hpp"
 #include "runtime/threads.hpp"
 #include "services/memoryManager.hpp"
+#include "services/memoryService.hpp"
 #include "utilities/copy.hpp"
 #include "utilities/growableArray.hpp"
 #include "utilities/stack.inline.hpp"
@@ -670,8 +672,8 @@ void TinyHeap::do_emergency_compact(bool mark_already_done, bool clear_soft_refs
     TinyRegion* r = &_regions[idx];
     if (r->os_returned()) {
       r->set_os_returned(false);
-      assert(_os_returned_regions > 0, "accounting");
-      _os_returned_regions--;
+      assert(_os_returned_regions.load_relaxed() > 0, "accounting");
+      _os_returned_regions.sub_then_fetch(1u);
     }
     r->set_state(TinyRegion::Old);
     r->set_first_obj_offset(0);
@@ -709,8 +711,8 @@ void TinyHeap::do_emergency_compact(bool mark_already_done, bool clear_soft_refs
       TinyRegion* r = &_regions[hm.dst_idx + k];
       if (r->os_returned()) {
         r->set_os_returned(false);
-        assert(_os_returned_regions > 0, "accounting");
-        _os_returned_regions--;
+        assert(_os_returned_regions.load_relaxed() > 0, "accounting");
+        _os_returned_regions.sub_then_fetch(1u);
       }
       r->reset_free_idle_gcs();
       r->set_humongous_start(hm.dst_idx);
@@ -1108,7 +1110,7 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
                      ran_tier2 ? "Compact" : "Mixed",
                      used_before / K, used() / K, cap_before / K, capacity() / K,
                      _old_bytes / K, _humongous_bytes / K, evacuated_regions,
-                     _os_returned_regions);
+                     _os_returned_regions.load_relaxed());
 
   gc_epilogue();
   return true;
