@@ -61,31 +61,39 @@ public:
       return;
     }
     oop obj = CompressedOops::decode_not_null(heap_oop);
-    TinyRegion* r = heap->region_for(obj);
+    uint8_t attr = heap->fast_attr_for(obj);
 
-    if (r->in_cset()) {
-      oop new_obj = obj->is_forwarded()
-                    ? obj->forwardee()
-                    : heap->copy_to_survivor_or_old(obj);
+    if (attr == TinyHeap::AttrNotInCSet) {
+      return;
+    }
+
+    if (attr == TinyHeap::AttrInCSet) {
+      bool dst_is_young;
+      oop new_obj;
+      if (obj->is_forwarded()) {
+        new_obj = obj->forwardee();
+        uint8_t dst_attr = heap->fast_attr_for(new_obj);
+        dst_is_young = (dst_attr == TinyHeap::AttrToSurvivor || dst_attr == TinyHeap::AttrInCSet);
+      } else {
+        new_obj = heap->copy_to_survivor_or_old(obj, dst_is_young);
+      }
       RawAccess<IS_NOT_NULL>::oop_store(p, new_obj);
-      if (heap->is_in_young(new_obj)) {
+      if (dst_is_young) {
         on_young_target(new_obj);
       }
       return;
     }
 
-    if (r->is_humongous()) {
-      TinyRegion* sr = heap->region_at(r->humongous_start());
-      if (heap->is_young_humongous(sr)) {
-        sr->set_young_humongous_alive(true);
-        on_young_target(obj);
-      }
+    if (attr == TinyHeap::AttrToSurvivor) {
+      on_young_target(obj);
       return;
     }
 
-    if (r->is_to_survivor()) {
-      on_young_target(obj);
-    }
+    // AttrYoungHumongous
+    TinyRegion* r = heap->region_for(obj);
+    TinyRegion* sr = heap->region_at(r->humongous_start());
+    sr->set_young_humongous_alive(true);
+    on_young_target(obj);
   }
 };
 
@@ -437,42 +445,56 @@ void TinyHeap::scan_evacuated_objs() {
   TinyOldGenScanClosure   old_cl(this, _young_ref_processor);
   const intx interval = PrefetchScanIntervalInBytes;
 
+  auto scan_region = [&](TinyRegion* r, auto& cl) -> bool {
+    HeapWord* p = r->saved_top();
+    HeapWord* t = r->top();
+    if (p >= t) {
+      return false;
+    }
+    do {
+      while (p < t) {
+        Prefetch::write(p, interval);
+        p += cast_to_oop(p)->oop_iterate_size(&cl);
+      }
+      t = r->top();
+    } while (p < t);
+    r->set_saved_top(t);
+    return true;
+  };
+
   bool progress;
   do {
     progress = false;
 
-    for (int i = 0; i < _to_survivor_regions.length(); i++) {
-      TinyRegion* r = &_regions[_to_survivor_regions.at(i)];
-      HeapWord* p = r->saved_top();
-      HeapWord* t = r->top();
-      if (p < t) {
+    while (_young_surv_scan_idx < _to_survivor_regions.length()) {
+      TinyRegion* r = &_regions[_to_survivor_regions.at(_young_surv_scan_idx)];
+      if (scan_region(r, young_cl)) {
         progress = true;
-        do {
-          while (p < t) {
-            Prefetch::write(p, interval);
-            p += cast_to_oop(p)->oop_iterate_size(&young_cl);
-          }
-          t = r->top();
-        } while (p < t);
-        r->set_saved_top(t);
+      }
+      if (r == _current_survivor_alloc) {
+        break;
+      }
+      _young_surv_scan_idx++;
+    }
+
+    if (_young_pre_old_alloc != nullptr) {
+      if (scan_region(_young_pre_old_alloc, old_cl)) {
+        progress = true;
+      }
+      if (_young_pre_old_alloc != _current_old_alloc) {
+        _young_pre_old_alloc = nullptr;
       }
     }
 
-    for (int i = 0; i < _old_regions.length(); i++) {
-      TinyRegion* r = &_regions[_old_regions.at(i)];
-      HeapWord* p = r->saved_top();
-      HeapWord* t = r->top();
-      if (p < t) {
+    while (_young_old_scan_idx < _old_regions.length()) {
+      TinyRegion* r = &_regions[_old_regions.at(_young_old_scan_idx)];
+      if (scan_region(r, old_cl)) {
         progress = true;
-        do {
-          while (p < t) {
-            Prefetch::write(p, interval);
-            p += cast_to_oop(p)->oop_iterate_size(&old_cl);
-          }
-          t = r->top();
-        } while (p < t);
-        r->set_saved_top(t);
       }
+      if (r == _current_old_alloc) {
+        break;
+      }
+      _young_old_scan_idx++;
     }
   } while (progress);
 
@@ -500,7 +522,7 @@ void TinyHeap::drain_promo_failure_scan_stack() {
   }
 }
 
-oop TinyHeap::copy_to_survivor_or_old(oop old_obj) {
+oop TinyHeap::copy_to_survivor_or_old(oop old_obj, bool& dst_is_young) {
   Klass* klass = old_obj->klass();
   size_t s = old_obj->size_given_klass(klass);
   HeapWord* dst = nullptr;
@@ -514,6 +536,7 @@ oop TinyHeap::copy_to_survivor_or_old(oop old_obj) {
     dst = allocate_in_old(s);
     if (dst == nullptr) {
       handle_promotion_failure(old_obj);
+      dst_is_young = true;
       return old_obj;
     }
     tenured = true;
@@ -528,8 +551,10 @@ oop TinyHeap::copy_to_survivor_or_old(oop old_obj) {
   if (!tenured) {
     new_obj->incr_age();
     _age_table.add(new_obj, s);
+    dst_is_young = true;
   } else {
     _young_promoted_words += s;
+    dst_is_young = false;
   }
 
   old_obj->forward_to(new_obj);
@@ -569,6 +594,7 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
 
   size_t used_before = used();
   size_t cap_before = capacity();
+  jlong gc_start_ns = os::javaTimeNanos();
   increment_total_collections(false);
 
   gc_prologue();
@@ -584,26 +610,41 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
   _to_survivor_regions.clear();
   _young_promoted_words = 0;
 
+  // Initialize O(newly evacuated) scan cursors for scan_evacuated_objs().
+  _young_surv_scan_idx = 0;
+  _young_old_scan_idx  = _old_regions.length();
+  _young_pre_old_alloc = _current_old_alloc;
+
   // Hard cap ToSurvivor at ~25% of collected Eden regions (min 2) so high-survival
   // graph builds overflow directly to Old in a single copy instead of ping-ponging.
   _to_survivor_region_limit = MAX2((uint32_t)2, (uint32_t)(_eden_regions.length() / 4));
 
-  // 1. Mark Eden + From-Survivor regions as the collection set and measure collected words.
+  // 1. Mark Eden + From-Survivor regions as CSet in both TinyRegion and L1 fast_attr table.
   size_t collected_young_words = 0;
   for (int i = 0; i < _eden_regions.length(); i++) {
-    TinyRegion* r = &_regions[_eden_regions.at(i)];
+    uint32_t idx = _eden_regions.at(i);
+    TinyRegion* r = &_regions[idx];
     r->set_in_cset(true);
+    _fast_attr[idx] = AttrInCSet;
     collected_young_words += r->used_words();
   }
   for (int i = 0; i < _survivor_regions.length(); i++) {
-    TinyRegion* r = &_regions[_survivor_regions.at(i)];
+    uint32_t idx = _survivor_regions.at(i);
+    TinyRegion* r = &_regions[idx];
     r->set_in_cset(true);
+    _fast_attr[idx] = AttrInCSet;
     collected_young_words += r->used_words();
   }
 
-  // 2. Reset YoungHumongous liveness flags.
+  // 2. Reset YoungHumongous liveness flags and tag their spans in _fast_attr.
   for (int i = 0; i < _humongous_regions.length(); i++) {
-    _regions[_humongous_regions.at(i)].set_young_humongous_alive(false);
+    uint32_t idx = _humongous_regions.at(i);
+    TinyRegion* sr = &_regions[idx];
+    sr->set_young_humongous_alive(false);
+    if (is_young_humongous(sr)) {
+      uint32_t span = sr->humongous_span();
+      memset(&_fast_attr[idx], AttrYoungHumongous, span);
+    }
   }
 
   // 3. Snapshot saved_top on pre-existing Old regions so we separate dirty-card
@@ -644,6 +685,23 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
   {
     TinyAdjustWeakRootClosure weak_cl(this);
     WeakProcessor::weak_oops_do(&is_alive, &weak_cl);
+  }
+
+  // Clear all touched entries in _fast_attr back to AttrNotInCSet.
+  for (int i = 0; i < _eden_regions.length(); i++) {
+    _fast_attr[_eden_regions.at(i)] = AttrNotInCSet;
+  }
+  for (int i = 0; i < _survivor_regions.length(); i++) {
+    _fast_attr[_survivor_regions.at(i)] = AttrNotInCSet;
+  }
+  for (int i = 0; i < _to_survivor_regions.length(); i++) {
+    _fast_attr[_to_survivor_regions.at(i)] = AttrNotInCSet;
+  }
+  for (int i = 0; i < _humongous_regions.length(); i++) {
+    uint32_t idx = _humongous_regions.at(i);
+    if (_fast_attr[idx] != AttrNotInCSet) {
+      memset(&_fast_attr[idx], AttrNotInCSet, _regions[idx].humongous_span());
+    }
   }
 
   uint32_t eager_reclaimed_humongous = 0;
@@ -735,9 +793,12 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
 
     ScavengableNMethods::prune_nmethods_not_into_young();
 
+    // Update GC-CPU adaptive Eden budget before OS return so hysteresis matches new Eden size.
+    update_gc_cpu_pacing(gc_start_ns, os::javaTimeNanos());
+    recompute_pacing();
+
     // Return idle freed regions outside warm cushions to the OS.
     return_free_regions_to_os(false /* eager_all */);
-    recompute_pacing();
   } else {
     _promo_failure_scan_stack.clear(true);
     remove_young_forwarding_pointers();

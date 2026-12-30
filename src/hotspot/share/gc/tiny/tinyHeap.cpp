@@ -87,9 +87,14 @@ TinyHeap::TinyHeap()
     _archive_region_count(0),
     _archive_end(nullptr),
     _regions(nullptr),
+    _fast_attr(nullptr),
+    _fast_attr_biased(nullptr),
     _current_eden(nullptr),
     _current_old_alloc(nullptr),
     _current_survivor_alloc(nullptr),
+    _young_pre_old_alloc(nullptr),
+    _young_surv_scan_idx(0),
+    _young_old_scan_idx(0),
     _eden_regions(16),
     _survivor_regions(8),
     _to_survivor_regions(8),
@@ -108,6 +113,9 @@ TinyHeap::TinyHeap()
     _soft_target_bytes(0),
     _young_budget_bytes(0),
     _young_allocated_bytes(0),
+    _last_gc_end_ns(0),
+    _gc_cpu_ewma_pct(0.0),
+    _adaptive_eden_extra_bytes(0),
     _age_table(false /* global */),
     _tenuring_threshold(TinyMaxTenuringThreshold),
     _to_survivor_region_limit(2),
@@ -146,6 +154,7 @@ jint TinyHeap::initialize() {
   }
 
   initialize_reserved_region(heap_rs);
+  assert(is_aligned(_reserved.start(), _region_bytes), "heap base must be region-aligned");
 
   _num_regions = (uint32_t)(_reserved.byte_size() >> _region_shift);
   _low_frontier = 0;
@@ -164,6 +173,11 @@ jint TinyHeap::initialize() {
                             "TinyGC region descriptors");
   MemTracker::record_virtual_memory_tag(desc_rs, mtGC);
   _regions = reinterpret_cast<TinyRegion*>(desc_rs.base());
+
+  // Allocate compact 1-byte-per-region fast attribute table (32 KB for 4 GB heap).
+  _fast_attr = NEW_C_HEAP_ARRAY(uint8_t, _num_regions, mtGC);
+  memset(_fast_attr, AttrNotInCSet, _num_regions);
+  _fast_attr_biased = _fast_attr - (uintptr_t(_reserved.start()) >> _region_shift);
 
   // Card table, BOT, and lazy mark bitmap (0 bytes committed initially).
   _card_table = new TinyCardTable(_reserved);
@@ -322,21 +336,18 @@ bool TinyHeap::commit_high_regions(uint32_t target_frontier) {
 }
 
 TinyRegion* TinyHeap::allocate_low_region(TinyRegion::State new_state) {
-  // Prefer lowest-index Free region (preferring warm non-OS-returned regions for Eden & ToSurvivor).
-  const bool prefer_warm = (new_state == TinyRegion::Eden || new_state == TinyRegion::ToSurvivor);
+  // Prefer lowest-index warm (!os_returned) Free region to avoid zero-page faults
+  // on mutator Eden refills and during STW Young GC Survivor/Old promotions.
   TinyRegion* candidate = nullptr;
   for (uint32_t i = 0; i < _low_frontier; i++) {
     TinyRegion* r = &_regions[i];
     if (r->is_free()) {
-      if (prefer_warm && !r->os_returned()) {
+      if (!r->os_returned()) {
         candidate = r;
         break;
       }
       if (candidate == nullptr) {
         candidate = r;
-        if (!prefer_warm) {
-          break;
-        }
       }
     }
   }
@@ -373,6 +384,7 @@ TinyRegion* TinyHeap::allocate_low_region(TinyRegion::State new_state) {
     _eden_regions.append(candidate->index());
   } else if (new_state == TinyRegion::ToSurvivor) {
     _to_survivor_regions.append(candidate->index());
+    _fast_attr[candidate->index()] = AttrToSurvivor;
   }
 
   return candidate;
@@ -750,12 +762,14 @@ void TinyHeap::return_free_regions_to_os(bool eager_all) {
 
   // Cap total warm-hysteresis free regions retained across a Young GC so hot
   // loops avoid zero-page re-faults while post-spike excess returns immediately.
-  uint32_t young_budget_regs = (uint32_t)MIN2((size_t)256,
+  uint32_t low_budget_regs = (uint32_t)MIN2((size_t)512,
+      MAX2((size_t)32, _young_budget_bytes >> _region_shift));
+  uint32_t high_budget_regs = (uint32_t)MIN2((size_t)256,
       MAX2((size_t)32, _young_budget_bytes >> _region_shift));
   uint32_t low_hyst_cap  = (TinyEdenCushionRegions == 0)
-                           ? 0 : MAX2((uint32_t)TinyEdenCushionRegions, young_budget_regs);
+                           ? 0 : MAX2((uint32_t)TinyEdenCushionRegions, low_budget_regs);
   uint32_t high_hyst_cap = (TinyHumongousCushionRegions == 0)
-                           ? 0 : MAX2((uint32_t)TinyHumongousCushionRegions, young_budget_regs);
+                           ? 0 : MAX2((uint32_t)TinyHumongousCushionRegions, high_budget_regs);
 
   // 1. Low end [0, _low_frontier): keep up to TinyEdenCushionRegions permanently warm,
   // plus capped 1-GC hysteresis up to low_hyst_cap on Young GC.
@@ -828,6 +842,33 @@ void TinyHeap::return_free_regions_to_os(bool eager_all) {
 #endif
 }
 
+void TinyHeap::update_gc_cpu_pacing(jlong gc_start_ns, jlong gc_end_ns) {
+  if (gc_end_ns <= gc_start_ns) {
+    _last_gc_end_ns = gc_end_ns;
+    return;
+  }
+  jlong pause_ns = gc_end_ns - gc_start_ns;
+  if (_last_gc_end_ns > 0 && gc_end_ns > _last_gc_end_ns) {
+    jlong interval_ns = MAX2(pause_ns, gc_end_ns - _last_gc_end_ns);
+    double sample_pct = (100.0 * (double)pause_ns) / (double)interval_ns;
+    _gc_cpu_ewma_pct = (_gc_cpu_ewma_pct == 0.0)
+                       ? sample_pct
+                       : (0.75 * _gc_cpu_ewma_pct + 0.25 * sample_pct);
+
+    size_t max_extra = align_down(MIN2((size_t)(32 * M), max_capacity() / 4), _region_bytes);
+    if (_gc_cpu_ewma_pct > 5.0 && _adaptive_eden_extra_bytes < max_extra) {
+      size_t step = MAX2(_region_bytes, (size_t)(4 * M));
+      _adaptive_eden_extra_bytes = MIN2(max_extra, _adaptive_eden_extra_bytes + step);
+    } else if (_gc_cpu_ewma_pct < 2.5 && _adaptive_eden_extra_bytes > 0) {
+      _adaptive_eden_extra_bytes = align_down((_adaptive_eden_extra_bytes * 3) / 4, _region_bytes);
+      if (_adaptive_eden_extra_bytes < 2 * M) {
+        _adaptive_eden_extra_bytes = 0;
+      }
+    }
+  }
+  _last_gc_end_ns = gc_end_ns;
+}
+
 void TinyHeap::recompute_pacing() {
   size_t live = _survivor_bytes + _old_bytes + _humongous_bytes;
   _last_live_bytes = live;
@@ -836,16 +877,23 @@ void TinyHeap::recompute_pacing() {
   size_t target = live + headroom;
   target = MAX2(target, TinyMinSoftTargetBytes);
   target = MIN2(target, max_capacity());
-  _soft_target_bytes = target;
 
   size_t avail_headroom = (target > live) ? (target - live) : _region_bytes;
   size_t young_budget = (avail_headroom * TinyYoungPercent) / 100;
   size_t min_young = MAX2((size_t)TinyEdenCushionRegions * _region_bytes, (size_t)(4 * M));
-  young_budget = MAX2(young_budget, min_young);
-  if (live + young_budget > max_capacity() && max_capacity() > live) {
-    young_budget = MAX2(_region_bytes, max_capacity() - live);
+  young_budget = MAX2(young_budget, min_young) + _adaptive_eden_extra_bytes;
+
+  // Always preserve copy reserve (100 - TinyYoungPercent)% of remaining capacity
+  // under tight -Xmx so Young GC does not exhaust free regions and hit promotion failure.
+  if (max_capacity() > live) {
+    size_t max_safe_young = MAX2(_region_bytes,
+                                 ((max_capacity() - live) * TinyYoungPercent) / 100);
+    young_budget = MIN2(young_budget, max_safe_young);
+  } else {
+    young_budget = _region_bytes;
   }
   _young_budget_bytes = young_budget;
+  _soft_target_bytes = MAX2(target, MIN2(max_capacity(), live + young_budget));
   _young_allocated_bytes.store_relaxed(0);
 }
 

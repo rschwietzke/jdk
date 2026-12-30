@@ -47,6 +47,11 @@ inline TinyRegion* TinyHeap::region_at(uint32_t idx) const {
   return &_regions[idx];
 }
 
+inline uint8_t TinyHeap::fast_attr_for(const void* addr) const {
+  assert(is_in_reserved(addr), "addr " PTR_FORMAT " not in reserved heap", p2i(addr));
+  return _fast_attr_biased[uintptr_t(addr) >> _region_shift];
+}
+
 inline bool TinyHeap::is_young_humongous(const TinyRegion* start_r) const {
   assert(start_r->is_starts_humongous(), "precondition");
   if (start_r->age() >= TinyHumongousTenuringThreshold) {

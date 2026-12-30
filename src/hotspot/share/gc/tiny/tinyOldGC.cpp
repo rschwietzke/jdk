@@ -750,6 +750,7 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
 
   size_t used_before = used();
   size_t cap_before = capacity();
+  jlong gc_start_ns = os::javaTimeNanos();
   increment_total_collections(true);
 
   gc_prologue();
@@ -1088,6 +1089,7 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
   // Eagerly return freed regions outside the warm cushions to OS.
   return_free_regions_to_os(true /* eager_all */);
   update_old_pacing();
+  update_gc_cpu_pacing(gc_start_ns, os::javaTimeNanos());
   recompute_pacing();
 
   // If a phase ended and live data dropped sharply, re-enable Survivor aging.

@@ -81,6 +81,10 @@ private:
   // Region descriptor array (length _num_regions)
   TinyRegion* _regions;
 
+  // Compact 1-byte-per-region biased fast-test array for Young GC hot loop (L1-resident).
+  uint8_t*    _fast_attr;
+  uint8_t*    _fast_attr_biased;
+
   // Active allocation region for Eden (accessed lock-free by mutators via CAS)
   Atomic<TinyRegion*> _current_eden;
 
@@ -89,6 +93,11 @@ private:
 
   // Current ToSurvivor destination region during young evacuation
   TinyRegion* _current_survivor_alloc;
+
+  // Monotonic scan cursors during Young GC (O(newly evacuated) instead of O(depth * all Old))
+  TinyRegion* _young_pre_old_alloc;
+  int         _young_surv_scan_idx;
+  int         _young_old_scan_idx;
 
   // Region index lists (maintained under Heap_lock or at safepoint)
   GrowableArrayCHeap<uint32_t, mtGC> _eden_regions;
@@ -113,6 +122,11 @@ private:
   size_t _soft_target_bytes;
   size_t _young_budget_bytes;
   Atomic<size_t> _young_allocated_bytes; // Eden + newly allocated humongous since last GC
+
+  // GC-CPU-adaptive Eden expansion (0..32 MB) for tiny-live / high-alloc workloads
+  jlong  _last_gc_end_ns;
+  double _gc_cpu_ewma_pct;
+  size_t _adaptive_eden_extra_bytes;
 
   // Survivor aging & dynamic tenuring
   AgeTable _age_table;
@@ -162,6 +176,7 @@ private:
   void free_region(TinyRegion* r);
   void free_humongous_span(TinyRegion* start_region);
   void return_free_regions_to_os(bool eager_all);
+  void update_gc_cpu_pacing(jlong gc_start_ns, jlong gc_end_ns);
   void recompute_pacing();
   void update_old_pacing();
   bool should_trigger_old_gc() const;
@@ -176,7 +191,7 @@ private:
   void scan_dirty_cards_in_old_region(TinyRegion* r, HeapWord* scan_end);
   void scan_dirty_cards_in_objarray_humongous(TinyRegion* r);
   void scan_evacuated_objs();
-  oop  copy_to_survivor_or_old(oop old_obj);
+  oop  copy_to_survivor_or_old(oop old_obj, bool& dst_is_young);
   void handle_promotion_failure(oop old_obj);
   void drain_promo_failure_scan_stack();
   void remove_young_forwarding_pointers();
@@ -216,10 +231,19 @@ public:
   uint32_t num_regions() const   { return _num_regions; }
   size_t   humongous_threshold_words() const { return _humongous_threshold_words; }
 
+  // Fast 1-byte-per-region attribute values during Young GC
+  enum FastAttr : uint8_t {
+    AttrNotInCSet      = 0,
+    AttrInCSet         = 1,
+    AttrToSurvivor     = 2,
+    AttrYoungHumongous = 3
+  };
+
   inline bool is_in_reserved(const void* addr) const;
   inline uint32_t region_index_for(const void* addr) const;
   inline TinyRegion* region_for(const void* addr) const;
   inline TinyRegion* region_at(uint32_t idx) const;
+  inline uint8_t fast_attr_for(const void* addr) const;
 
   inline bool is_young_humongous(const TinyRegion* start_r) const;
   inline bool is_in_young(const void* p) const;
