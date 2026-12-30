@@ -206,13 +206,16 @@ jint TinyHeap::initialize() {
   _young_budget_bytes = MIN2(MAX2(init_young, (size_t)(4 * M)), max_capacity() / 2);
 
   GCInitLogger::print();
-  log_info(gc, init)("TinyGC: region=%zuK, humongous>=%zuK, virtual_max=%zuM, soft_floor=%zuM, cushion=%u/%u regions",
+  log_info(gc, init)("TinyGC: region=%zuK, humongous>=%zuK, virtual_max=%zuM, soft_floor=%zuM, headroom=%u%%, cushion=%u/%u regions, GCTimeRatio=%u (<=%.1f%%)",
                      _region_bytes / K,
                      (_humongous_threshold_words * HeapWordSize) / K,
                      max_capacity() / M,
                      TinyMinSoftTargetBytes / M,
+                     TinyHeapHeadroomPercent,
                      TinyEdenCushionRegions,
-                     TinyHumongousCushionRegions);
+                     TinyHumongousCushionRegions,
+                     GCTimeRatio,
+                     100.0 / (1.0 + (double)GCTimeRatio));
 
   return JNI_OK;
 }
@@ -855,11 +858,26 @@ void TinyHeap::update_gc_cpu_pacing(jlong gc_start_ns, jlong gc_end_ns) {
                        ? sample_pct
                        : (0.75 * _gc_cpu_ewma_pct + 0.25 * sample_pct);
 
-    size_t max_extra = align_down(MIN2((size_t)(32 * M), max_capacity() / 4), _region_bytes);
-    if (_gc_cpu_ewma_pct > 5.0 && _adaptive_eden_extra_bytes < max_extra) {
+    const double target_pct = 100.0 / (1.0 + (double)GCTimeRatio);
+    const double decay_pct  = target_pct * 0.5;
+
+    // Scale adaptive Eden ceiling with GCTimeRatio:
+    // GCTimeRatio <= 1 -> 0 MB (strict min-memory); 4 -> ~6 MB; 9 -> ~15 MB;
+    // 19 (default) -> 32 MB; >= 39 -> up to 64 MB.
+    size_t ratio_cap = 0;
+    if (GCTimeRatio > 1) {
+      size_t scaled = ((size_t)(32 * M) * (size_t)GCTimeRatio) / 19;
+      size_t upper  = (GCTimeRatio >= 39) ? (size_t)(64 * M) : (size_t)(32 * M);
+      ratio_cap = MIN2(upper, scaled);
+    }
+    size_t max_extra = align_down(MIN2(ratio_cap, max_capacity() / 4), _region_bytes);
+
+    if (_adaptive_eden_extra_bytes > max_extra) {
+      _adaptive_eden_extra_bytes = max_extra;
+    } else if (_gc_cpu_ewma_pct > target_pct && _adaptive_eden_extra_bytes < max_extra) {
       size_t step = MAX2(_region_bytes, (size_t)(4 * M));
       _adaptive_eden_extra_bytes = MIN2(max_extra, _adaptive_eden_extra_bytes + step);
-    } else if (_gc_cpu_ewma_pct < 2.5 && _adaptive_eden_extra_bytes > 0) {
+    } else if (_gc_cpu_ewma_pct < decay_pct && _adaptive_eden_extra_bytes > 0) {
       _adaptive_eden_extra_bytes = align_down((_adaptive_eden_extra_bytes * 3) / 4, _region_bytes);
       if (_adaptive_eden_extra_bytes < 2 * M) {
         _adaptive_eden_extra_bytes = 0;
@@ -880,7 +898,10 @@ void TinyHeap::recompute_pacing() {
 
   size_t avail_headroom = (target > live) ? (target - live) : _region_bytes;
   size_t young_budget = (avail_headroom * TinyYoungPercent) / 100;
-  size_t min_young = MAX2((size_t)TinyEdenCushionRegions * _region_bytes, (size_t)(4 * M));
+  size_t floor_young = (GCTimeRatio <= 4)
+                       ? MIN2(TinyMinSoftTargetBytes, (size_t)(2 * M))
+                       : MIN2(TinyMinSoftTargetBytes, (size_t)(4 * M));
+  size_t min_young = MAX2((size_t)TinyEdenCushionRegions * _region_bytes, floor_young);
   young_budget = MAX2(young_budget, min_young) + _adaptive_eden_extra_bytes;
 
   // Always preserve copy reserve (100 - TinyYoungPercent)% of remaining capacity

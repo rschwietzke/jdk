@@ -62,12 +62,13 @@ After each collection, TinyGC computes a soft target size from the live set:
 - Up to **32 MB live**, TinyGC grants **100% headroom** (`2×` live set, floored at 4 MB). Tiny applications and CLIs stay fast with very few collections while still using minimal RAM.
 - Above **32 MB live**, headroom tapers smoothly to **35%** on the excess. A 100 MB live set therefore targets ~156 MB instead of ballooning to 200+ MB—or gigabytes.
 
-### GC-CPU-Adaptive Eden Budget
+### GC-CPU-Adaptive Eden Budget (`-XX:GCTimeRatio`)
 Some workloads (like XML transforms or search engines) have a tiny live set (5–20 MB) paired with a very high temporary allocation rate. Pure live-set pacing would keep Eden too small and trigger thousands of tiny Young GCs.
 
-To solve this without losing memory discipline, TinyGC tracks a rolling exponential moving average (EWMA) of **GC CPU share** (`pause time / interval between GCs`):
-- If GC CPU exceeds **5%**, TinyGC smoothly adds **+4 MB** steps to the Eden budget—strictly capped at **+32 MB** (or 25% of `-Xmx`) so RSS can never run away.
-- If GC CPU drops below **2.5%**, the extra Eden budget decays smoothly back to **0 MB**.
+To solve this without losing memory discipline, TinyGC tracks a rolling exponential moving average (EWMA) of **GC CPU share** (`pause time / interval between GCs`) governed by HotSpot's standard **`-XX:GCTimeRatio`** flag (default **`19`**, meaning `1 / (1 + 19) = 5.0%` target GC CPU):
+- If GC CPU exceeds the target (`5%` by default), TinyGC smoothly adds **+4 MB** steps to the Eden budget—strictly capped at **+32 MB** (or 25% of `-Xmx`) so RSS can never run away.
+- If GC CPU drops below half the target (`2.5%` by default), the extra Eden budget decays smoothly back to **0 MB**.
+- Lowering `-XX:GCTimeRatio` (e.g. `9` → 10% GC CPU, `4` → 20%, `1` → 50%) acts as a single memory-vs-CPU dial: it raises the GC CPU threshold, lowers the adaptive Eden cap (down to `0 MB` at `GCTimeRatio=1`), and ergonomically tightens unset headroom, cushion, and mixed-evacuation defaults while keeping a small warm Eden cushion (4 regions) to avoid kernel page-fault cliffs.
 - Under a tight `-Xmx`, TinyGC always preserves a **25% copy reserve** of remaining free capacity so Young GC does not exhaust free regions and trigger promotion failures.
 
 ### Eager OS Return with Warm Cushions & Hysteresis
@@ -321,9 +322,32 @@ Because CDS heap archives use a coarser alignment than TinyGC's 64 KB / 128 KB r
 
 ---
 
-### 8.6 Key Empirical Conclusions
+### 8.6 Memory-vs-CPU Scaling (`-XX:GCTimeRatio`, Single Flag, No `-Xmx`)
 
-1. **Out-of-the-box RAM savings (`no -Xmx`):** Across DaCapo, DuckDBJ, `javac`, `GCOld`, and `GCBasher`, TinyGC consistently uses **1.5×–15× less peak RSS (HWM)** than G1 and Serial—for example `154 MB` vs. G1 `470 MB` (`xalan`), `171 MB` vs. G1 `820 MB` (`lusearch`), `389 MB` vs. G1 `2,214 MB` (`pmd`), `143 MB` vs. G1 `2,250 MB` (`GCOld 16 MB`), and `711 MB` vs. G1 `1,439 MB` (`TPC-H SF 5.0 stream`).
+Lowering HotSpot's standard `-XX:GCTimeRatio` (default `19` = ≤ 5% GC CPU) smoothly trades additional GC CPU for even smaller peak RSS (HWM) and End RSS across both tiny-live DaCapo workloads and large DuckDBJ workloads:
+
+| Benchmark | Default `GCTR=19` (Time / **HWM**) | **`-XX:GCTimeRatio=4`** (Time / **HWM** / p99) | **`-XX:GCTimeRatio=1`** (Time / **HWM** / p99) | G1GC (Time / HWM) | SerialGC (Time / HWM) |
+|---|---:|---:|---:|---:|---:|
+| **DaCapo `fop`** | 8,672 ms / 203.0 MB | **8,926 ms / 180.2 MB** / 44.1 ms | 12,426 ms / **177.2 MB** / 64.7 ms | 7,818 ms / 413.3 MB | 9,154 ms / 180.7 MB |
+| **DaCapo `xalan`** | 22,921 ms / 153.7 MB | **23,838 ms / 121.0 MB** / 8.2 ms | 55,952 ms / **117.2 MB** / 23.3 ms | 20,457 ms / 470.4 MB | 39,667 ms / 121.8 MB |
+| **DaCapo `lusearch`** | 67,259 ms / 170.7 MB | 76,029 ms / **148.2 MB** / 1.4 ms | 82,336 ms / **142.7 MB** / 1.2 ms | 66,984 ms / 819.6 MB | 69,099 ms / 149.2 MB |
+| **DaCapo `pmd`** | 35,635 ms / 388.9 MB | 52,361 ms / **311.4 MB** / 177.9 ms | 56,820 ms / **290.4 MB** / 155.6 ms | 30,361 ms / 2,213.9 MB | 37,388 ms / 1,487.7 MB |
+| **DaCapo `jython`** | 36,112 ms / 387.1 MB | **36,087 ms / 356.2 MB** / 15.2 ms | **35,921 ms / 349.5 MB** / **6.3 ms** | 39,704 ms / 1,887.2 MB | 40,818 ms / 1,598.6 MB |
+| **DuckDBJ `1brc` (stream)** | 2,205 ms / 116.9 MB | 2,718 ms / **92.0 MB** / 6.2 ms | **2,328 ms / 84.8 MB** / 8.3 ms | 2,242 ms / 328.5 MB | 2,391 ms / 719.6 MB |
+| **DuckDBJ `taxi` (stream)** | 4,712 ms / 337.0 MB | 6,317 ms / **284.0 MB** / 24.4 ms | 5,713 ms / **213.5 MB** / 17.4 ms | 4,712 ms / 588.4 MB | 5,066 ms / 1,129.9 MB |
+| **DuckDBJ `clickbench` (stream)** | 9,588 ms / 409.3 MB | **8,579 ms / 264.7 MB** / 84.5 ms | 9,275 ms / **254.3 MB** / 32.6 ms | 6,663 ms / 836.0 MB | 6,782 ms / 1,452.6 MB |
+| **TPC-H SF 1.0 (`pool-256M`)** | 7,582 ms / 784.7 MB | 10,155 ms / **618.5 MB** / 42.5 ms | 9,610 ms / **542.4 MB** / 42.4 ms | 7,721 ms / 1,117.6 MB | 7,866 ms / 1,641.9 MB |
+| **TPC-H SF 5.0 (`stream`)** | 13,844 ms / 711.3 MB | 22,470 ms / **578.4 MB** / 28.8 ms | 20,850 ms / **545.1 MB** / 22.6 ms | 13,638 ms / 1,439.1 MB | 14,085 ms / 1,533.6 MB |
+| **Writes `W1–W6`** | 4,701 ms / 616.6 MB | 6,589 ms / **530.4 MB** / 160.9 ms | 7,702 ms / **494.7 MB** / 185.1 ms | 3,688 ms / 1,440.7 MB | 5,367 ms / 1,360.7 MB |
+| **`GCOld` 16 MB** | 3,224 ms / 143.0 MB | **4,659 ms / 93.3 MB** / 18.2 ms | **5,902 ms / 83.2 MB** / 4.5 ms | 11,364 ms / 2,249.5 MB | 6,119 ms / 1,359.1 MB |
+| **`GCOld` 64 MB** | 9,168 ms / 253.0 MB | 13,678 ms / **184.2 MB** / 269.4 ms | 17,554 ms / **161.3 MB** / 273.8 ms | 11,372 ms / 2,266.1 MB | 8,589 ms / 1,414.7 MB |
+| **`GCBasher` 2p** | 9,788 ms / 497.8 MB | 15,183 ms / **411.9 MB** / 403.3 ms | 20,224 ms / **366.7 MB** / 498.5 ms | 5,621 ms / 1,466.6 MB | 15,345 ms / 1,803.1 MB |
+
+---
+
+### 8.7 Key Empirical Conclusions
+
+1. **Out-of-the-box RAM savings (`no -Xmx`):** Across DaCapo, DuckDBJ, `javac`, `GCOld`, and `GCBasher`, TinyGC consistently uses **1.5×–15× less peak RSS (HWM)** than G1 and Serial—for example `154 MB` vs. G1 `470 MB` (`xalan`), `171 MB` vs. G1 `820 MB` (`lusearch`), `389 MB` vs. G1 `2,214 MB` (`pmd`), `143 MB` vs. G1 `2,250 MB` (`GCOld 16 MB`), and `711 MB` vs. G1 `1,439 MB` (`TPC-H SF 5.0 stream`). With `-XX:GCTimeRatio=4` or `1`, peak RSS drops even below SerialGC on tiny-live apps (`fop` `180 MB`, `xalan` `121 MB`, `lusearch` `148 MB`, `GCOld 16 MB` `83 MB`).
 2. **Real post-spike memory return (`HWM → End RSS`):** Unlike G1 (where `End RSS ≈ HWM` across every benchmark), TinyGC actively shrinks physical RSS after allocation spikes: `Writes W1–W6` (`617 → 392 MB` vs. G1 `1,441 MB`), `TPC-H SF 5.0 pool` (`1,264 → 869 MB` vs. G1 `2,455 MB`), `h2o stream` (`1,791 → 1,248 MB` vs. G1 `3,104 MB`), and `taxi stream` (`337 → 175 MB` vs. G1 `588 MB`).
 3. **Throughput and pause wins on compact & vectorized workloads:**
    - On **DuckDBJ**, TinyGC won **4/5** open-source in-memory suites on wall time, beat both G1 and Serial across **every metric** on **TPC-H SF 5.0 `pool-256MB`** (`14.9s` wall, `400 ms` GC, `35.3 ms` p95, `65.0 ms` max vs. G1 `15.6s / 978 ms / 123.5 ms / 595.4 ms`), and was **24% faster than G1** on **`h2o (mem)`** at half the max pause (`109.5 ms` vs. `218.8 ms`).
@@ -333,18 +357,19 @@ Because CDS heap archives use a coarser alignment than TinyGC's 64 KB / 128 KB r
 
 ---
 
-## 9. Experimental Tuning Flags
+## 9. Tuning Flags Reference
 
-All TinyGC flags require `-XX:+UnlockExperimentalVMOptions -XX:+UseTinyGC`:
+All TinyGC-specific flags require `-XX:+UnlockExperimentalVMOptions -XX:+UseTinyGC`:
 
 | Flag | Default | Range | Description |
 |---|---:|---|---|
-| `TinyRegionSize` | `128K` | `64K..1M` | Power-of-two region size (humongous threshold = half a region). |
+| `GCTimeRatio` *(standard)* | `19` (≤ 5% GC) | `0..max` | **Primary memory-vs-CPU dial.** Target GC CPU share = `100 / (1 + GCTimeRatio)`. Lowering to `9` (10%), `4` (20%), or `1` (50%) scales down adaptive Eden and ergonomically tightens unset headroom, cushions, and mixed-evacuation threshold without dropping below a 4-region warm Eden cushion. |
+| `TinyRegionSize` | `128K` | `64K..1M` | Power-of-two region size (humongous threshold = half a region). `64K` further reduces RSS and lowers the zero-copy humongous threshold to `32K`. |
 | `TinyMaxHeapSize` | `4G` | `4M..32G` | Default virtual ceiling when `-Xmx` is omitted (clamped to RAM & zero-based compressed oops). |
 | `TinyMinSoftTargetBytes` | `4M` | `1M..1G` | Minimum live-set-driven soft heap target. |
-| `TinyHeapHeadroomPercent` | `100` | `20..1000` | Headroom % above live set (`100` = 2× live up to 32 MB, tapered to 35% of this value above 32 MB). Lowering to `30–50` trades CPU for tighter memory. |
+| `TinyHeapHeadroomPercent` | `100` | `20..1000` | Headroom % above live set (`100` = 2× live up to 32 MB, tapered to 35% of this value above 32 MB). Explicitly setting overrides `GCTimeRatio` ergonomics. |
 | `TinyYoungPercent` | `75` | `10..95` | Share of headroom (and tight-`-Xmx` free space) allocated to young/humongous before triggering Young GC (remaining share stays as copy reserve). |
-| `TinyEdenCushionRegions` | `16` (2 MB) | `0..1024` | Warm free low-end regions kept without `madvise` (`0` disables cushion & 1-GC hysteresis for minimum RSS). |
+| `TinyEdenCushionRegions` | `16` (2 MB) | `0..1024` | Warm free low-end regions kept without `madvise` (`0` disables cushion & 1-GC hysteresis; keep `>= 4` for high-churn allocators). |
 | `TinyHumongousCushionRegions` | `64` (8 MB) | `0..4096` | Warm free high-end humongous regions kept without `madvise` (`0` returns all freed humongous immediately). |
 | `TinyHumongousTenuringThreshold` | `4` | `1..15` | Young GCs a primitive humongous array survives before zero-copy promotion to Old. |
 | `TinyMixedLiveThresholdPercent` | `70` | `10..100` | Live-occupancy threshold below which Old regions are evacuated during Tier 1 Mixed GC (higher = tighter heap, more copying). |

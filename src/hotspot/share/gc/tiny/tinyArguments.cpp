@@ -122,6 +122,29 @@ void TinyArguments::initialize() {
     FLAG_SET_ERGO(MaxTenuringThreshold, TinyMaxTenuringThreshold);
   }
 
+  // Standard HotSpot -XX:GCTimeRatio dial: target GC CPU = 100 / (1 + GCTimeRatio).
+  // Default 19 -> 5.0% GC CPU. Lower values (e.g. 9 -> 10%, 4 -> 20%, 1 -> 50%)
+  // trade more GC CPU for tighter memory while preserving small warm cushions.
+  if (FLAG_IS_DEFAULT(GCTimeRatio)) {
+    FLAG_SET_DEFAULT(GCTimeRatio, 19);
+  } else if (GCTimeRatio < 19) {
+    if (FLAG_IS_DEFAULT(TinyHeapHeadroomPercent)) {
+      uint scaled_headroom = 30 + (70 * GCTimeRatio) / 19;
+      FLAG_SET_ERGO(TinyHeapHeadroomPercent, scaled_headroom);
+    }
+    if (GCTimeRatio <= 4) {
+      if (FLAG_IS_DEFAULT(TinyEdenCushionRegions)) {
+        FLAG_SET_ERGO(TinyEdenCushionRegions, 4);
+      }
+      if (FLAG_IS_DEFAULT(TinyHumongousCushionRegions)) {
+        FLAG_SET_ERGO(TinyHumongousCushionRegions, GCTimeRatio <= 1 ? 8 : 16);
+      }
+      if (FLAG_IS_DEFAULT(TinyMixedLiveThresholdPercent)) {
+        FLAG_SET_ERGO(TinyMixedLiveThresholdPercent, GCTimeRatio <= 1 ? 85 : 80);
+      }
+    }
+  }
+
   FullGCForwarding::initialize_flags(MaxHeapSize);
 }
 
