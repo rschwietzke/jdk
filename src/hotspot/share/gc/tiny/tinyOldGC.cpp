@@ -73,27 +73,15 @@ public:
     _objarray_stack.clear(true);
   }
 
-  inline bool mark_object(oop obj) {
-    if (!_bitmap->mark(obj)) {
-      return false;
-    }
-    ContinuationGCSupport::transform_stack_chunk(obj);
-    TinyRegion* r = _heap->region_for(obj);
-    if (r->is_humongous()) {
-      TinyRegion* sr = _heap->region_at(r->humongous_start());
-      sr->set_live_words(1);
-    } else {
-      r->add_live_words((uint32_t)obj->size());
-    }
-    return true;
-  }
-
   template <typename T>
   inline void mark_and_push(T* p) {
     T heap_oop = RawAccess<>::oop_load(p);
     if (!CompressedOops::is_null(heap_oop)) {
       oop obj = CompressedOops::decode_not_null(heap_oop);
-      if (mark_object(obj)) {
+      if (_bitmap->mark(obj)) {
+        // Defer touching obj's header/klass until drain time so DRAM loads
+        // overlap with scanning the remaining fields of the parent object.
+        Prefetch::read(cast_from_oop<void*>(obj), 0);
         _mark_stack.push(obj);
       }
     }
@@ -129,22 +117,58 @@ class TinyMarkDrainClosure : public VoidClosure {
   TinyMarkContext*    _ctx;
   TinyMarkOopClosure* _mark_cl;
 
+  inline void process_marked_object(oop obj, TinyHeap* heap, uint32_t high_frontier) {
+    Klass* klass = obj->klass();
+    ContinuationGCSupport::transform_stack_chunk(obj, klass);
+
+    uint32_t idx = heap->region_index_for(obj);
+    if (idx >= high_frontier) {
+      TinyRegion* r = heap->region_at(idx);
+      heap->region_at(r->humongous_start())->set_live_words(1);
+    } else {
+      heap->region_at(idx)->add_live_words((uint32_t)obj->size_given_klass(klass));
+    }
+
+    if (klass->is_typeArray_klass()) {
+      return;
+    }
+    if (obj->is_array_with_oops()) {
+      objArrayOop arr = (objArrayOop)obj;
+      if (arr->length() > 0) {
+        _ctx->_objarray_stack.push(ObjArrayTask(arr, 0));
+      }
+    } else {
+      obj->oop_iterate(_mark_cl);
+    }
+  }
+
 public:
   TinyMarkDrainClosure(TinyMarkContext* ctx, TinyMarkOopClosure* mark_cl)
     : _ctx(ctx), _mark_cl(mark_cl) {}
 
   void do_void() override {
+    TinyHeap* const heap = _ctx->_heap;
+    const uint32_t high_frontier = heap->high_frontier();
+
+    // Small 8-slot prefetch ring buffer to hide DRAM latency on pointer-heavy graphs.
+    constexpr uint RING_SIZE = 8;
+    constexpr uint RING_MASK = RING_SIZE - 1;
+    oop ring[RING_SIZE];
+    uint head = 0;
+    uint count = 0;
+
     do {
-      while (!_ctx->_mark_stack.is_empty()) {
-        oop obj = _ctx->_mark_stack.pop();
-        if (obj->is_array_with_oops()) {
-          objArrayOop arr = (objArrayOop)obj;
-          if (arr->length() > 0) {
-            _ctx->_objarray_stack.push(ObjArrayTask(arr, 0));
-          }
-        } else if (!obj->is_typeArray()) {
-          obj->oop_iterate(_mark_cl);
+      while (!_ctx->_mark_stack.is_empty() || count > 0) {
+        while (count < RING_SIZE && !_ctx->_mark_stack.is_empty()) {
+          oop next = _ctx->_mark_stack.pop();
+          Prefetch::read(cast_from_oop<void*>(next), 0);
+          ring[(head + count) & RING_MASK] = next;
+          count++;
         }
+        oop obj = ring[head];
+        head = (head + 1) & RING_MASK;
+        count--;
+        process_marked_object(obj, heap, high_frontier);
       }
       if (!_ctx->_objarray_stack.is_empty()) {
         ObjArrayTask task = _ctx->_objarray_stack.pop();
@@ -195,7 +219,7 @@ class TinyAdjustPointerClosure : public BasicOopIterateClosure {
     }
     oop obj = CompressedOops::decode_not_null(heap_oop);
     if (_check_cset_only) {
-      if (!_heap->region_for(obj)->in_cset()) {
+      if (_heap->fast_attr_for(obj) != TinyHeap::AttrInCSet) {
         return;
       }
     }
@@ -218,15 +242,18 @@ void TinyHeap::mark_live_objects(bool clear_soft_refs) {
   HeapWord* high_start = _reserved.start() + ((size_t)_high_frontier << (_region_shift - LogHeapWordSize));
   _mark_bitmap->ensure_committed(low_end, high_start);
 
-  // Reset live counters & cset flags on all committed regions.
-  for (uint32_t i = 0; i < _low_frontier; i++) {
-    _regions[i].set_live_words(0);
-    _regions[i].set_in_cset(false);
-  }
-  for (uint32_t i = _high_frontier; i < _num_regions; i++) {
-    _regions[i].set_live_words(0);
-    _regions[i].set_in_cset(false);
-  }
+  // Reset live counters & cset flags on active regions only (skip freed/OS-returned gaps).
+  auto reset_list = [&](const GrowableArrayCHeap<uint32_t, mtGC>& list) {
+    for (int i = 0; i < list.length(); i++) {
+      TinyRegion* r = &_regions[list.at(i)];
+      r->set_live_words(0);
+      r->set_in_cset(false);
+    }
+  };
+  reset_list(_eden_regions);
+  reset_list(_survivor_regions);
+  reset_list(_old_regions);
+  reset_list(_humongous_regions);
 
   _full_ref_processor->start_discovery(clear_soft_refs);
 
@@ -925,6 +952,11 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
           }
         }
 
+        // Tag evac_set in L1 _fast_attr table for single-byte cset checks during pointer adjustment.
+        for (int i = 0; i < evac_set.length(); i++) {
+          _fast_attr[evac_set.at(i)] = AttrInCSet;
+        }
+
         // Single-pass pointer adjustment across roots, archive span, kept Old/Humongous, and destination Old.
         {
           COMPILER2_PRESENT(DerivedPointerTable::set_active(false));
@@ -988,9 +1020,12 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
             }
           }
 
-          // Kept objArray Humongous objects.
+          // Kept objArray Humongous objects (skip already-classified primitive arrays).
           for (int i = 0; i < _humongous_regions.length(); i++) {
             TinyRegion* sr = &_regions[_humongous_regions.at(i)];
+            if (!sr->fresh_humongous() && !sr->is_objarray_humongous()) {
+              continue;
+            }
             oop obj = cast_to_oop(sr->bottom());
             if (!obj->is_typeArray()) {
               obj->oop_iterate(&adjust_cl);
@@ -1000,9 +1035,11 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
           COMPILER2_PRESENT(DerivedPointerTable::set_active(true));
         }
 
-        // Free all evacuated regions and prune region lists.
+        // Clear _fast_attr and free all evacuated regions.
         for (int i = 0; i < evac_set.length(); i++) {
-          free_region(&_regions[evac_set.at(i)]);
+          uint32_t idx = evac_set.at(i);
+          _fast_attr[idx] = AttrNotInCSet;
+          free_region(&_regions[idx]);
         }
         _eden_regions.clear();
         _survivor_regions.clear();

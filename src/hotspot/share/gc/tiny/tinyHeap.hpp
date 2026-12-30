@@ -241,6 +241,7 @@ public:
   size_t   region_words() const  { return _region_words; }
   uint     region_shift() const  { return _region_shift; }
   uint32_t num_regions() const   { return _num_regions; }
+  uint32_t high_frontier() const { return _high_frontier; }
   size_t   humongous_threshold_words() const { return _humongous_threshold_words; }
 
   // Fast 1-byte-per-region attribute values during Young GC
