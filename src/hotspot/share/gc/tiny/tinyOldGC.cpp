@@ -1,0 +1,1057 @@
+/*
+ * Copyright (c) 2026, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ *
+ */
+
+#include "classfile/classLoaderData.inline.hpp"
+#include "classfile/classLoaderDataGraph.hpp"
+#include "code/codeCache.hpp"
+#include "compiler/oopMap.hpp"
+#include "gc/shared/collectedHeap.inline.hpp"
+#include "gc/shared/continuationGCSupport.inline.hpp"
+#include "gc/shared/fullGCForwarding.inline.hpp"
+#include "gc/shared/gcId.hpp"
+#include "gc/shared/gcTraceTime.inline.hpp"
+#include "gc/shared/isGCActiveMark.hpp"
+#include "gc/shared/oopStorageSet.inline.hpp"
+#include "gc/shared/preservedMarks.inline.hpp"
+#include "gc/shared/referenceProcessorPhaseTimes.hpp"
+#include "gc/shared/scavengableNMethods.hpp"
+#include "gc/shared/taskqueue.hpp"
+#include "gc/shared/weakProcessor.hpp"
+#include "gc/tiny/tinyHeap.inline.hpp"
+#include "logging/log.hpp"
+#include "memory/iterator.inline.hpp"
+#include "memory/metaspaceUtils.hpp"
+#include "oops/access.inline.hpp"
+#include "oops/compressedOops.inline.hpp"
+#include "oops/objArrayKlass.inline.hpp"
+#include "oops/oop.inline.hpp"
+#include "runtime/prefetch.inline.hpp"
+#include "runtime/threads.hpp"
+#include "services/memoryManager.hpp"
+#include "utilities/copy.hpp"
+#include "utilities/growableArray.hpp"
+#include "utilities/stack.inline.hpp"
+
+class TinyMarkContext {
+public:
+  TinyHeap*                 _heap;
+  TinyMarkBitMap*           _bitmap;
+  Stack<oop, mtGC>          _mark_stack;
+  Stack<ObjArrayTask, mtGC> _objarray_stack;
+
+  explicit TinyMarkContext(TinyHeap* heap)
+    : _heap(heap),
+      _bitmap(heap->mark_bitmap()),
+      _mark_stack(),
+      _objarray_stack() {}
+
+  ~TinyMarkContext() {
+    _mark_stack.clear(true);
+    _objarray_stack.clear(true);
+  }
+
+  inline bool mark_object(oop obj) {
+    if (!_bitmap->mark(obj)) {
+      return false;
+    }
+    ContinuationGCSupport::transform_stack_chunk(obj);
+    TinyRegion* r = _heap->region_for(obj);
+    if (r->is_humongous()) {
+      TinyRegion* sr = _heap->region_at(r->humongous_start());
+      sr->set_live_words(1);
+    } else {
+      r->add_live_words((uint32_t)obj->size());
+    }
+    return true;
+  }
+
+  template <typename T>
+  inline void mark_and_push(T* p) {
+    T heap_oop = RawAccess<>::oop_load(p);
+    if (!CompressedOops::is_null(heap_oop)) {
+      oop obj = CompressedOops::decode_not_null(heap_oop);
+      if (mark_object(obj)) {
+        _mark_stack.push(obj);
+      }
+    }
+  }
+};
+
+class TinyMarkOopClosure : public BasicOopIterateClosure {
+  TinyMarkContext* _ctx;
+
+  template <typename T>
+  void do_oop_work(T* p) {
+    _ctx->mark_and_push(p);
+  }
+
+public:
+  TinyMarkOopClosure(TinyMarkContext* ctx, ReferenceProcessor* rp)
+    : BasicOopIterateClosure(rp), _ctx(ctx) {}
+
+  void do_oop(oop* p) override       { do_oop_work(p); }
+  void do_oop(narrowOop* p) override { do_oop_work(p); }
+};
+
+class TinyMarkIsAliveClosure : public BoolObjectClosure {
+  TinyMarkBitMap* _bitmap;
+public:
+  explicit TinyMarkIsAliveClosure(TinyMarkBitMap* bm) : _bitmap(bm) {}
+  bool do_object_b(oop p) override {
+    return _bitmap->is_marked(p);
+  }
+};
+
+class TinyMarkDrainClosure : public VoidClosure {
+  TinyMarkContext*    _ctx;
+  TinyMarkOopClosure* _mark_cl;
+
+public:
+  TinyMarkDrainClosure(TinyMarkContext* ctx, TinyMarkOopClosure* mark_cl)
+    : _ctx(ctx), _mark_cl(mark_cl) {}
+
+  void do_void() override {
+    do {
+      while (!_ctx->_mark_stack.is_empty()) {
+        oop obj = _ctx->_mark_stack.pop();
+        if (obj->is_array_with_oops()) {
+          objArrayOop arr = (objArrayOop)obj;
+          if (arr->length() > 0) {
+            _ctx->_objarray_stack.push(ObjArrayTask(arr, 0));
+          }
+        } else if (!obj->is_typeArray()) {
+          obj->oop_iterate(_mark_cl);
+        }
+      }
+      if (!_ctx->_objarray_stack.is_empty()) {
+        ObjArrayTask task = _ctx->_objarray_stack.pop();
+        objArrayOop arr = (objArrayOop)task.obj();
+        int beg = (int)task.index();
+        int len = arr->length();
+        int stride = MIN2(len - beg, (int)ObjArrayMarkingStride);
+        int end = beg + stride;
+        arr->oop_iterate_elements_range(_mark_cl, beg, end);
+        if (end < len) {
+          _ctx->_objarray_stack.push(ObjArrayTask(arr, end));
+        }
+      }
+    } while (!_ctx->_mark_stack.is_empty() || !_ctx->_objarray_stack.is_empty());
+  }
+};
+
+class TinyFullRefProcProxyTask : public RefProcProxyTask {
+  BoolObjectClosure& _is_alive;
+  OopClosure&        _keep_alive;
+  VoidClosure&       _complete_gc;
+
+public:
+  TinyFullRefProcProxyTask(BoolObjectClosure& is_alive,
+                           OopClosure& keep_alive,
+                           VoidClosure& complete_gc)
+    : RefProcProxyTask("TinyFullRefProcProxyTask", 1),
+      _is_alive(is_alive),
+      _keep_alive(keep_alive),
+      _complete_gc(complete_gc) {}
+
+  void work(uint worker_id) override {
+    assert(worker_id < _max_workers, "sanity");
+    BarrierEnqueueDiscoveredFieldClosure enqueue;
+    _rp_task->rp_work(worker_id, &_is_alive, &_keep_alive, &enqueue, &_complete_gc);
+  }
+};
+
+class TinyAdjustPointerClosure : public BasicOopIterateClosure {
+  TinyHeap* _heap;
+  bool      _check_cset_only;
+
+  template <typename T>
+  void do_oop_work(T* p) {
+    T heap_oop = RawAccess<>::oop_load(p);
+    if (CompressedOops::is_null(heap_oop)) {
+      return;
+    }
+    oop obj = CompressedOops::decode_not_null(heap_oop);
+    if (_check_cset_only) {
+      if (!_heap->region_for(obj)->in_cset()) {
+        return;
+      }
+    }
+    if (FullGCForwarding::is_forwarded(obj)) {
+      oop new_obj = FullGCForwarding::forwardee(obj);
+      RawAccess<IS_NOT_NULL>::oop_store(p, new_obj);
+    }
+  }
+
+public:
+  TinyAdjustPointerClosure(TinyHeap* heap, bool check_cset_only)
+    : _heap(heap), _check_cset_only(check_cset_only) {}
+
+  void do_oop(oop* p) override       { do_oop_work(p); }
+  void do_oop(narrowOop* p) override { do_oop_work(p); }
+};
+
+void TinyHeap::mark_live_objects(bool clear_soft_refs) {
+  HeapWord* low_end = _reserved.start() + ((size_t)_low_frontier << (_region_shift - LogHeapWordSize));
+  HeapWord* high_start = _reserved.start() + ((size_t)_high_frontier << (_region_shift - LogHeapWordSize));
+  _mark_bitmap->ensure_committed(low_end, high_start);
+
+  // Reset live counters & cset flags on all committed regions.
+  for (uint32_t i = 0; i < _low_frontier; i++) {
+    _regions[i].set_live_words(0);
+    _regions[i].set_in_cset(false);
+  }
+  for (uint32_t i = _high_frontier; i < _num_regions; i++) {
+    _regions[i].set_live_words(0);
+    _regions[i].set_in_cset(false);
+  }
+
+  _full_ref_processor->start_discovery(clear_soft_refs);
+
+  TinyMarkContext ctx(this);
+  TinyMarkOopClosure mark_cl(&ctx, _full_ref_processor);
+  TinyMarkDrainClosure drain_cl(&ctx, &mark_cl);
+
+  // 1. Strong roots (all CLDs and all nmethods are strong because v1 skips class unloading).
+  {
+    CLDToOopClosure cld_cl(&mark_cl, ClassLoaderData::_claim_none);
+    ClassLoaderDataGraph::cld_do(&cld_cl);
+
+    Threads::oops_do(&mark_cl, nullptr);
+
+    NMethodToOopClosure nm_cl(&mark_cl, !NMethodToOopClosure::FixRelocations);
+    CodeCache::nmethods_do(&nm_cl);
+
+    OopStorageSet::strong_oops_do(&mark_cl);
+  }
+
+  drain_cl.do_void();
+
+  // 2. Reference processing.
+  TinyMarkIsAliveClosure is_alive(_mark_bitmap);
+  {
+    ReferenceProcessorPhaseTimes pt(_old_timer, _full_ref_processor->max_num_queues());
+    TinyFullRefProcProxyTask task(is_alive, mark_cl, drain_cl);
+    _full_ref_processor->process_discovered_references(task, nullptr, pt);
+  }
+
+  // 3. Weak root clearing (StringTable, ResolvedMethodTable, JNIWeak, etc.).
+  {
+    WeakProcessor::weak_oops_do(&is_alive, &do_nothing_cl);
+  }
+}
+
+void TinyHeap::free_completely_dead_regions() {
+  auto prune_small_list = [&](GrowableArrayCHeap<uint32_t, mtGC>& list, size_t& bytes_out) {
+    int w = 0;
+    for (int i = 0; i < list.length(); i++) {
+      uint32_t idx = list.at(i);
+      TinyRegion* r = &_regions[idx];
+      if (r->live_words() == 0 && !r->is_archive()) {
+        free_region(r);
+      } else {
+        list.at_put(w++, idx);
+      }
+    }
+    list.trunc_to(w);
+    bytes_out = (size_t)w * _region_bytes;
+  };
+
+  prune_small_list(_eden_regions, _eden_bytes);
+  prune_small_list(_survivor_regions, _survivor_bytes);
+  prune_small_list(_old_regions, _old_bytes);
+
+  int hw = 0;
+  size_t new_hum_bytes = 0;
+  for (int i = 0; i < _humongous_regions.length(); i++) {
+    uint32_t idx = _humongous_regions.at(i);
+    TinyRegion* sr = &_regions[idx];
+    if (sr->live_words() == 0) {
+      free_humongous_span(sr);
+    } else {
+      _humongous_regions.at_put(hw++, idx);
+      new_hum_bytes += (size_t)sr->humongous_span() * _region_bytes;
+    }
+  }
+  _humongous_regions.trunc_to(hw);
+  _humongous_bytes = new_hum_bytes;
+  _current_old_alloc = nullptr;
+}
+
+static bool has_contiguous_high_span(TinyRegion* regions,
+                                     uint32_t low_frontier,
+                                     uint32_t high_frontier,
+                                     uint32_t num_regions,
+                                     uint32_t needed_span) {
+  if (needed_span == 0) {
+    return true;
+  }
+  uint32_t run = 0;
+  for (int64_t i = (int64_t)num_regions - 1; i >= (int64_t)high_frontier; i--) {
+    if (regions[i].is_free()) {
+      run++;
+      if (run >= needed_span) {
+        return true;
+      }
+    } else {
+      run = 0;
+    }
+  }
+  uint32_t edge_free = 0;
+  for (uint32_t i = high_frontier; i < num_regions && regions[i].is_free(); i++) {
+    edge_free++;
+  }
+  uint32_t middle_free = high_frontier - low_frontier;
+  return (edge_free + middle_free) >= needed_span;
+}
+
+static void adjust_all_roots(TinyAdjustPointerClosure* adjust_cl) {
+  CLDToOopClosure cld_cl(adjust_cl, ClassLoaderData::_claim_none);
+  ClassLoaderDataGraph::cld_do(&cld_cl);
+
+  Threads::oops_do(adjust_cl, nullptr);
+
+  NMethodToOopClosure nm_cl(adjust_cl, NMethodToOopClosure::FixRelocations);
+  CodeCache::nmethods_do(&nm_cl);
+
+  OopStorageSet::strong_oops_do(adjust_cl);
+  WeakProcessor::oops_do(adjust_cl);
+}
+
+static void adjust_and_fill_archive_span(TinyHeap* heap,
+                                         TinyRegion* regions,
+                                         uint32_t archive_start_idx,
+                                         uint32_t archive_region_count,
+                                         HeapWord* archive_end,
+                                         TinyMarkBitMap* bitmap,
+                                         TinyBlockOffsetTable* bot,
+                                         TinyAdjustPointerClosure* adjust_cl) {
+  if (archive_region_count == 0) {
+    return;
+  }
+
+  for (uint32_t i = 0; i < archive_region_count; i++) {
+    regions[archive_start_idx + i].set_first_obj_offset(0);
+  }
+
+  auto record_span_offsets = [&](HeapWord* obj_start, HeapWord* obj_end) {
+    uint32_t r_start = heap->region_index_for(obj_start);
+    uint32_t r_last  = heap->region_index_for(obj_end - 1);
+    if (r_last > r_start) {
+      for (uint32_t r = r_start + 1; r < r_last; r++) {
+        regions[r].set_first_obj_offset((uint32_t)heap->region_words());
+      }
+      TinyRegion* last_r = &regions[r_last];
+      uint32_t off = (obj_end < last_r->top())
+                     ? (uint32_t)pointer_delta(obj_end, last_r->bottom())
+                     : (uint32_t)pointer_delta(last_r->top(), last_r->bottom());
+      last_r->set_first_obj_offset(off);
+    }
+  };
+
+  auto fill_gap = [&](HeapWord* gap_start, HeapWord* gap_end) {
+    if (gap_start >= gap_end) {
+      return;
+    }
+    CollectedHeap::fill_with_objects(gap_start, pointer_delta(gap_end, gap_start));
+    HeapWord* f = gap_start;
+    while (f < gap_end) {
+      size_t fsz = cast_to_oop(f)->size();
+      bot->update_for_block(f, f + fsz);
+      record_span_offsets(f, f + fsz);
+      f += fsz;
+    }
+  };
+
+  HeapWord* start = regions[archive_start_idx].bottom();
+  HeapWord* prev_end = start;
+  HeapWord* p = start;
+
+  while (p < archive_end) {
+    p = bitmap->get_next_marked_addr(p, archive_end);
+    if (p >= archive_end) {
+      break;
+    }
+    fill_gap(prev_end, p);
+    oop obj = cast_to_oop(p);
+    size_t sz = obj->size();
+    if (adjust_cl != nullptr && !obj->is_typeArray()) {
+      obj->oop_iterate(adjust_cl);
+    }
+    record_span_offsets(p, p + sz);
+    prev_end = p + sz;
+    p = prev_end;
+  }
+  fill_gap(prev_end, archive_end);
+}
+
+void TinyHeap::do_emergency_compact(bool mark_already_done, bool clear_soft_refs) {
+  if (!mark_already_done) {
+    mark_live_objects(clear_soft_refs);
+    free_completely_dead_regions();
+  }
+
+  PreservedMarksSet preserved_marks(false /* in_c_heap */);
+  preserved_marks.init(1);
+
+  // Skip leading contiguous prefix of CDS archive or >=95%-live dense Old regions
+  // (unless clear_soft_refs is set for extreme OOM compaction, where we squeeze all holes).
+  const size_t dense_threshold = (_region_words * 95) / 100;
+  uint32_t dense_prefix_end = 0;
+  if (!clear_soft_refs) {
+    while (dense_prefix_end < _low_frontier) {
+      TinyRegion* r = &_regions[dense_prefix_end];
+      if (r->is_archive() || (r->is_old() && r->live_words() >= dense_threshold)) {
+        dense_prefix_end++;
+      } else {
+        break;
+      }
+    }
+  }
+
+  // Collect all non-empty non-archive small regions after dense_prefix_end in ascending order.
+  GrowableArrayCHeap<uint32_t, mtGC> small_live(32);
+  for (uint32_t i = dense_prefix_end; i < _low_frontier; i++) {
+    TinyRegion* r = &_regions[i];
+    if (!r->is_free() && !r->is_uncommitted() && !r->is_archive() && r->live_words() > 0) {
+      small_live.append(i);
+    }
+  }
+
+  // Collect all live StartsHumongous regions in descending index order [_num_regions-1 .. _high_frontier].
+  GrowableArrayCHeap<uint32_t, mtGC> hum_live(16);
+  for (int64_t i = (int64_t)_num_regions - 1; i >= (int64_t)_high_frontier; i--) {
+    TinyRegion* r = &_regions[i];
+    if (r->is_starts_humongous() && r->live_words() > 0) {
+      hum_live.append((uint32_t)i);
+    }
+  }
+
+  auto next_non_archive = [&](uint32_t idx) -> uint32_t {
+    while (idx < _low_frontier && _regions[idx].is_archive()) {
+      idx++;
+    }
+    return idx;
+  };
+
+  // Phase 2a: Assign compacted destinations for non-archive small objects bottom-up.
+  GrowableArrayCHeap<uint32_t, mtGC>  dst_reg_indices(small_live.length() + 1);
+  GrowableArrayCHeap<HeapWord*, mtGC> new_small_tops(small_live.length() + 1);
+  uint32_t dst_reg = next_non_archive(dense_prefix_end);
+  HeapWord* dst_top = (dst_reg < _low_frontier) ? _regions[dst_reg].bottom() : nullptr;
+  bool any_small_live = false;
+
+  for (int i = 0; i < small_live.length(); i++) {
+    TinyRegion* r = &_regions[small_live.at(i)];
+    HeapWord* p = r->bottom();
+    HeapWord* limit = r->top();
+    while (p < limit) {
+      p = _mark_bitmap->get_next_marked_addr(p, limit);
+      if (p >= limit) {
+        break;
+      }
+      oop obj = cast_to_oop(p);
+      size_t sz = obj->size();
+      any_small_live = true;
+
+      if (pointer_delta(_regions[dst_reg].end(), dst_top) < sz) {
+        dst_reg_indices.append(dst_reg);
+        new_small_tops.append(dst_top);
+        dst_reg = next_non_archive(dst_reg + 1);
+        assert(dst_reg < _low_frontier, "compaction cannot exceed low_frontier");
+        dst_top = _regions[dst_reg].bottom();
+      }
+
+      HeapWord* new_addr = dst_top;
+      dst_top += sz;
+
+      if (new_addr != p) {
+        markWord m = obj->mark();
+        if (obj->mark_must_be_preserved(m)) {
+          preserved_marks.get()->push_always(obj, m);
+        }
+        FullGCForwarding::forward_to(obj, cast_to_oop(new_addr));
+      }
+      p += sz;
+    }
+  }
+  if (any_small_live) {
+    dst_reg_indices.append(dst_reg);
+    new_small_tops.append(dst_top);
+  }
+
+  // Phase 2b: Assign compacted destinations for humongous spans top-down ending at _num_regions.
+  struct HumMove {
+    uint32_t src_idx;
+    uint32_t dst_idx;
+    uint32_t span;
+    size_t   obj_words;
+  };
+  GrowableArrayCHeap<HumMove, mtGC> hum_moves(hum_live.length());
+  uint32_t dst_high_end = _num_regions;
+
+  for (int i = 0; i < hum_live.length(); i++) {
+    uint32_t src_idx = hum_live.at(i);
+    TinyRegion* sr = &_regions[src_idx];
+    uint32_t span = sr->humongous_span();
+    assert(dst_high_end >= _high_frontier + span, "humongous compaction cannot cross high_frontier");
+    uint32_t dst_idx = dst_high_end - span;
+    dst_high_end = dst_idx;
+
+    oop obj = cast_to_oop(sr->bottom());
+    size_t sz = obj->size();
+    hum_moves.append({ src_idx, dst_idx, span, sz });
+
+    if (dst_idx != src_idx) {
+      HeapWord* new_addr = _regions[dst_idx].bottom();
+      markWord m = obj->mark();
+      if (obj->mark_must_be_preserved(m)) {
+        preserved_marks.get()->push_always(obj, m);
+      }
+      FullGCForwarding::forward_to(obj, cast_to_oop(new_addr));
+    }
+  }
+
+  // Phase 3: Adjust all roots, preserved marks, archive span, dense prefix, and compacted objects.
+  {
+    COMPILER2_PRESENT(DerivedPointerTable::set_active(false));
+    TinyAdjustPointerClosure adjust_cl(this, false /* check_cset_only */);
+
+    adjust_all_roots(&adjust_cl);
+    preserved_marks.get()->adjust_during_full_gc();
+
+    adjust_and_fill_archive_span(this, _regions, _archive_start_idx, _archive_region_count,
+                                 _archive_end, _mark_bitmap, _bot, &adjust_cl);
+
+    // Adjust live objects and fill tiny (<5%) dead gaps in skipped dense-prefix Old regions.
+    for (uint32_t i = 0; i < dense_prefix_end; i++) {
+      TinyRegion* r = &_regions[i];
+      if (r->is_archive()) {
+        continue;
+      }
+      HeapWord* prev_end = r->bottom();
+      HeapWord* p = r->bottom();
+      HeapWord* limit = r->top();
+      while (p < limit) {
+        p = _mark_bitmap->get_next_marked_addr(p, limit);
+        if (p >= limit) {
+          break;
+        }
+        if (p > prev_end) {
+          CollectedHeap::fill_with_objects(prev_end, pointer_delta(p, prev_end));
+          HeapWord* f = prev_end;
+          while (f < p) {
+            size_t fsz = cast_to_oop(f)->size();
+            _bot->update_for_block(f, f + fsz);
+            f += fsz;
+          }
+        }
+        oop obj = cast_to_oop(p);
+        size_t sz = obj->size();
+        if (!obj->is_typeArray()) {
+          obj->oop_iterate(&adjust_cl);
+        }
+        prev_end = p + sz;
+        p = prev_end;
+      }
+      if (prev_end < limit) {
+        r->set_top(prev_end);
+        r->set_saved_top(prev_end);
+      }
+    }
+
+    for (int i = 0; i < small_live.length(); i++) {
+      TinyRegion* r = &_regions[small_live.at(i)];
+      HeapWord* p = r->bottom();
+      HeapWord* limit = r->top();
+      while (p < limit) {
+        p = _mark_bitmap->get_next_marked_addr(p, limit);
+        if (p >= limit) {
+          break;
+        }
+        oop obj = cast_to_oop(p);
+        size_t sz = obj->size();
+        if (!obj->is_typeArray()) {
+          obj->oop_iterate(&adjust_cl);
+        }
+        p += sz;
+      }
+    }
+
+    for (int i = 0; i < hum_live.length(); i++) {
+      TinyRegion* sr = &_regions[hum_live.at(i)];
+      oop obj = cast_to_oop(sr->bottom());
+      if (!obj->is_typeArray()) {
+        obj->oop_iterate(&adjust_cl);
+      }
+    }
+
+    COMPILER2_PRESENT(DerivedPointerTable::set_active(true));
+  }
+
+  // Phase 4a: Relocate non-archive small objects bottom-up (ascending source order -> safe conjoint copy).
+  for (int i = 0; i < small_live.length(); i++) {
+    TinyRegion* r = &_regions[small_live.at(i)];
+    HeapWord* p = r->bottom();
+    HeapWord* limit = r->top();
+    while (p < limit) {
+      p = _mark_bitmap->get_next_marked_addr(p, limit);
+      if (p >= limit) {
+        break;
+      }
+      oop obj = cast_to_oop(p);
+      size_t sz = obj->size();
+      if (FullGCForwarding::is_forwarded(obj)) {
+        oop new_obj = FullGCForwarding::forwardee(obj);
+        HeapWord* new_addr = cast_from_oop<HeapWord*>(new_obj);
+        Copy::aligned_conjoint_words(p, new_addr, sz);
+        new_obj->init_mark();
+      }
+      p += sz;
+    }
+  }
+
+  // Phase 4b: Relocate humongous spans top-down (descending source order -> safe conjoint copy).
+  for (int i = 0; i < hum_moves.length(); i++) {
+    const HumMove& hm = hum_moves.at(i);
+    if (hm.dst_idx != hm.src_idx) {
+      HeapWord* src = _regions[hm.src_idx].bottom();
+      HeapWord* dst = _regions[hm.dst_idx].bottom();
+      Copy::aligned_conjoint_words(src, dst, hm.obj_words);
+      cast_to_oop(dst)->init_mark();
+    }
+  }
+
+  // Restore preserved marks on moved objects.
+  preserved_marks.restore(nullptr);
+  preserved_marks.reclaim();
+
+  // Rebuild low-end region descriptors + BOT, preserving pinned CDS archive and dense prefix regions.
+  _eden_regions.clear();
+  _survivor_regions.clear();
+  _old_regions.clear();
+  _eden_bytes = 0;
+  _survivor_bytes = 0;
+
+  for (uint32_t i = 0; i < _low_frontier; i++) {
+    TinyRegion* r = &_regions[i];
+    if (r->is_archive() || i < dense_prefix_end) {
+      r->set_in_cset(false);
+      r->set_live_words(0);
+      _card_table->clear_range(r->bottom(), r->end());
+      _old_regions.append(i);
+    } else {
+      free_region(r);
+    }
+  }
+
+  for (int i = 0; i < dst_reg_indices.length(); i++) {
+    uint32_t idx = dst_reg_indices.at(i);
+    TinyRegion* r = &_regions[idx];
+    if (r->os_returned()) {
+      r->set_os_returned(false);
+      assert(_os_returned_regions > 0, "accounting");
+      _os_returned_regions--;
+    }
+    r->set_state(TinyRegion::Old);
+    r->set_first_obj_offset(0);
+    r->reset_free_idle_gcs();
+    r->set_top(new_small_tops.at(i));
+    r->set_saved_top(r->top());
+    r->set_in_cset(false);
+    r->set_live_words(0);
+    _card_table->clear_range(r->bottom(), r->end());
+
+    // Rebuild BOT entries for compacted Old region.
+    HeapWord* p = r->bottom();
+    HeapWord* t = r->top();
+    while (p < t) {
+      size_t sz = cast_to_oop(p)->size();
+      _bot->update_for_block(p, p + sz);
+      p += sz;
+    }
+    _old_regions.append(idx);
+  }
+  _old_bytes = (size_t)_old_regions.length() * _region_bytes;
+  _current_old_alloc = (dst_reg_indices.length() > 0)
+                       ? &_regions[dst_reg_indices.at(dst_reg_indices.length() - 1)]
+                       : nullptr;
+
+  // Rebuild high-end region descriptors for compacted humongous spans.
+  for (uint32_t i = _high_frontier; i < _num_regions; i++) {
+    free_region(&_regions[i]);
+  }
+  _humongous_regions.clear();
+  size_t new_hum_bytes = 0;
+  for (int i = 0; i < hum_moves.length(); i++) {
+    const HumMove& hm = hum_moves.at(i);
+    for (uint32_t k = 0; k < hm.span; k++) {
+      TinyRegion* r = &_regions[hm.dst_idx + k];
+      if (r->os_returned()) {
+        r->set_os_returned(false);
+        assert(_os_returned_regions > 0, "accounting");
+        _os_returned_regions--;
+      }
+      r->reset_free_idle_gcs();
+      r->set_humongous_start(hm.dst_idx);
+      r->set_humongous_span(hm.span);
+      r->set_age(TinyHumongousTenuringThreshold); // Promoted after full GC
+      r->set_fresh_humongous(false);
+      r->set_in_cset(false);
+      r->set_live_words(0);
+      if (k == 0) {
+        r->set_state(TinyRegion::StartsHumongous);
+        r->set_top(r->bottom() + hm.obj_words);
+      } else {
+        r->set_state(TinyRegion::ContinuesHumongous);
+        r->set_top(r->end());
+      }
+    }
+    oop obj = cast_to_oop(_regions[hm.dst_idx].bottom());
+    if (!obj->is_typeArray()) {
+      _card_table->clear_range(_regions[hm.dst_idx].bottom(), _regions[hm.dst_idx].top());
+    }
+    _humongous_regions.append(hm.dst_idx);
+    new_hum_bytes += (size_t)hm.span * _region_bytes;
+  }
+  _humongous_bytes = new_hum_bytes;
+  _young_humongous_bytes = 0;
+}
+
+bool TinyHeap::do_old_collection(bool clear_soft_refs,
+                                 bool force_compact,
+                                 uint32_t needed_humongous_span) {
+  IsSTWGCActiveMark gc_active_mark;
+  SvcGCMarker sgcm(SvcGCMarker::FULL);
+  GCIdMark gc_id_mark;
+  GCTraceTime(Info, gc) tm(force_compact ? "Pause Full (Tiny Compact)" : "Pause Old (Tiny Mixed)",
+                           nullptr, gc_cause(), true);
+  TraceMemoryManagerStats tmms(_old_manager, gc_cause(), "end of major GC");
+
+  size_t used_before = used();
+  size_t cap_before = capacity();
+  increment_total_collections(true);
+
+  gc_prologue();
+  COMPILER2_PRESENT(DerivedPointerTable::clear());
+  _old_timer->register_gc_start();
+
+  // Phase 1: STW mark into lazy bitmap + immediately reclaim 100%-dead regions.
+  mark_live_objects(clear_soft_refs);
+  free_completely_dead_regions();
+
+  // If a requested humongous span still cannot fit contiguously, escalate to Tier 2.
+  if (!force_compact &&
+      !has_contiguous_high_span(_regions, _low_frontier, _high_frontier,
+                                _num_regions, needed_humongous_span)) {
+    force_compact = true;
+  }
+
+  bool ran_tier2 = false;
+  uint32_t evacuated_regions = 0;
+
+  if (force_compact) {
+    do_emergency_compact(true /* mark_already_done */, clear_soft_refs);
+    ran_tier2 = true;
+  } else {
+    // Tier 1: Budgeted Garbage-First evacuation of live Eden/Survivor + sparsest
+    // non-archive Old regions that safely fit inside available copy reserve.
+    uint32_t free_low_and_middle = _high_frontier - _low_frontier;
+    for (uint32_t i = 0; i < _low_frontier; i++) {
+      if (_regions[i].is_free()) {
+        free_low_and_middle++;
+      }
+    }
+
+    const size_t half_reg = _region_words / 2;
+    auto worst_case_dst_for = [&](size_t live_words) -> uint32_t {
+      return (uint32_t)(((live_words + half_reg - 1) / half_reg) + 2);
+    };
+
+    GrowableArrayCHeap<uint32_t, mtGC> evac_set(16);
+    size_t evac_live_words = 0;
+
+    for (int i = 0; i < _eden_regions.length(); i++) {
+      uint32_t idx = _eden_regions.at(i);
+      _regions[idx].set_in_cset(true);
+      evac_set.append(idx);
+      evac_live_words += _regions[idx].live_words();
+    }
+    for (int i = 0; i < _survivor_regions.length(); i++) {
+      uint32_t idx = _survivor_regions.at(i);
+      _regions[idx].set_in_cset(true);
+      evac_set.append(idx);
+      evac_live_words += _regions[idx].live_words();
+    }
+
+    // Bucket sparse non-archive Old regions into 10 live-ratio deciles (sparsest first)
+    // and greedily pack as many as safely fit into free_low_and_middle.
+    if (free_low_and_middle >= worst_case_dst_for(evac_live_words)) {
+      const size_t sparse_word_limit = (_region_words * TinyMixedLiveThresholdPercent) / 100;
+      constexpr int NUM_BUCKETS = 10;
+      GrowableArrayCHeap<uint32_t, mtGC> buckets[NUM_BUCKETS];
+
+      for (int i = 0; i < _old_regions.length(); i++) {
+        uint32_t idx = _old_regions.at(i);
+        TinyRegion* r = &_regions[idx];
+        if (!r->is_archive() && r->live_words() < sparse_word_limit) {
+          int b = (int)((r->live_words() * NUM_BUCKETS) / _region_words);
+          if (b >= NUM_BUCKETS) b = NUM_BUCKETS - 1;
+          buckets[b].append(idx);
+        }
+      }
+
+      for (int b = 0; b < NUM_BUCKETS; b++) {
+        for (int i = 0; i < buckets[b].length(); i++) {
+          uint32_t idx = buckets[b].at(i);
+          size_t next_live = evac_live_words + _regions[idx].live_words();
+          if (worst_case_dst_for(next_live) > free_low_and_middle) {
+            break;
+          }
+          _regions[idx].set_in_cset(true);
+          evac_set.append(idx);
+          evac_live_words = next_live;
+        }
+      }
+    }
+
+    if (evac_set.length() > 0) {
+      if (free_low_and_middle < worst_case_dst_for(evac_live_words)) {
+        for (int i = 0; i < evac_set.length(); i++) {
+          _regions[evac_set.at(i)].set_in_cset(false);
+        }
+        do_emergency_compact(true /* mark_already_done */, clear_soft_refs);
+        ran_tier2 = true;
+      } else {
+        evacuated_regions = (uint32_t)evac_set.length();
+        // Record count of pre-existing Old regions so we know which ones are new destinations.
+        int pre_old_count = _old_regions.length();
+        for (int i = 0; i < pre_old_count; i++) {
+          TinyRegion* r = &_regions[_old_regions.at(i)];
+          r->set_saved_top(r->top());
+        }
+        _current_old_alloc = nullptr;
+
+        // Evacuate all live objects out of evac_set into fresh destination Old regions.
+        for (int i = 0; i < evac_set.length(); i++) {
+          TinyRegion* r = &_regions[evac_set.at(i)];
+          HeapWord* p = r->bottom();
+          HeapWord* limit = r->top();
+          while (p < limit) {
+            p = _mark_bitmap->get_next_marked_addr(p, limit);
+            if (p >= limit) {
+              break;
+            }
+            oop obj = cast_to_oop(p);
+            Klass* klass = obj->klass();
+            size_t sz = obj->size_given_klass(klass);
+            HeapWord* dst = allocate_in_old(sz);
+            guarantee(dst != nullptr, "destination reserve check guarantees space");
+            Copy::aligned_disjoint_words(p, dst, sz);
+            oop new_obj = cast_to_oop(dst);
+            ContinuationGCSupport::transform_stack_chunk(new_obj, klass);
+            FullGCForwarding::forward_to(obj, new_obj);
+            p += sz;
+          }
+        }
+
+        // Single-pass pointer adjustment across roots, archive span, kept Old/Humongous, and destination Old.
+        {
+          COMPILER2_PRESENT(DerivedPointerTable::set_active(false));
+          TinyAdjustPointerClosure adjust_cl(this, true /* check_cset_only */);
+
+          adjust_all_roots(&adjust_cl);
+
+          adjust_and_fill_archive_span(this, _regions, _archive_start_idx, _archive_region_count,
+                                       _archive_end, _mark_bitmap, _bot, &adjust_cl);
+
+          // Kept pre-existing non-archive Old regions: adjust live objects and fill dead gaps
+          // with zero-oop filler objects (updating BOT) so future card scans never visit dead oops.
+          for (int i = 0; i < pre_old_count; i++) {
+            TinyRegion* r = &_regions[_old_regions.at(i)];
+            if (r->in_cset() || r->is_archive()) {
+              continue;
+            }
+            HeapWord* prev_end = r->bottom();
+            HeapWord* p = r->bottom();
+            HeapWord* limit = r->saved_top();
+            while (p < limit) {
+              p = _mark_bitmap->get_next_marked_addr(p, limit);
+              if (p >= limit) {
+                break;
+              }
+              if (p > prev_end) {
+                CollectedHeap::fill_with_objects(prev_end, pointer_delta(p, prev_end));
+                HeapWord* f = prev_end;
+                while (f < p) {
+                  size_t fsz = cast_to_oop(f)->size();
+                  _bot->update_for_block(f, f + fsz);
+                  f += fsz;
+                }
+              }
+              oop obj = cast_to_oop(p);
+              size_t sz = obj->size();
+              if (!obj->is_typeArray()) {
+                obj->oop_iterate(&adjust_cl);
+              }
+              prev_end = p + sz;
+              p = prev_end;
+            }
+            if (prev_end < limit) {
+              r->set_top(prev_end);
+              r->set_saved_top(prev_end);
+            }
+          }
+
+          // Newly evacuated destination Old regions (100% live from bottom to top).
+          for (int i = pre_old_count; i < _old_regions.length(); i++) {
+            TinyRegion* r = &_regions[_old_regions.at(i)];
+            HeapWord* p = r->bottom();
+            HeapWord* limit = r->top();
+            while (p < limit) {
+              oop obj = cast_to_oop(p);
+              size_t sz = obj->size();
+              if (!obj->is_typeArray()) {
+                obj->oop_iterate(&adjust_cl);
+              }
+              p += sz;
+            }
+          }
+
+          // Kept objArray Humongous objects.
+          for (int i = 0; i < _humongous_regions.length(); i++) {
+            TinyRegion* sr = &_regions[_humongous_regions.at(i)];
+            oop obj = cast_to_oop(sr->bottom());
+            if (!obj->is_typeArray()) {
+              obj->oop_iterate(&adjust_cl);
+            }
+          }
+
+          COMPILER2_PRESENT(DerivedPointerTable::set_active(true));
+        }
+
+        // Free all evacuated regions and prune region lists.
+        for (int i = 0; i < evac_set.length(); i++) {
+          free_region(&_regions[evac_set.at(i)]);
+        }
+        _eden_regions.clear();
+        _survivor_regions.clear();
+        _eden_bytes = 0;
+        _survivor_bytes = 0;
+
+        int ow = 0;
+        for (int i = 0; i < _old_regions.length(); i++) {
+          uint32_t idx = _old_regions.at(i);
+          if (_regions[idx].is_old()) {
+            _old_regions.at_put(ow++, idx);
+          }
+        }
+        _old_regions.trunc_to(ow);
+        _old_bytes = (size_t)ow * _region_bytes;
+      }
+    } else {
+      // No regions evacuated, but 100%-dead regions may have been freed.
+      // Still fill dead gaps inside archive span and kept Old regions.
+      adjust_and_fill_archive_span(this, _regions, _archive_start_idx, _archive_region_count,
+                                   _archive_end, _mark_bitmap, _bot, nullptr);
+
+      for (int i = 0; i < _old_regions.length(); i++) {
+        TinyRegion* r = &_regions[_old_regions.at(i)];
+        if (r->is_archive() || r->live_words() >= r->used_words()) {
+          continue;
+        }
+        HeapWord* prev_end = r->bottom();
+        HeapWord* p = r->bottom();
+        HeapWord* limit = r->top();
+        while (p < limit) {
+          p = _mark_bitmap->get_next_marked_addr(p, limit);
+          if (p >= limit) {
+            break;
+          }
+          if (p > prev_end) {
+            CollectedHeap::fill_with_objects(prev_end, pointer_delta(p, prev_end));
+            HeapWord* f = prev_end;
+            while (f < p) {
+              size_t fsz = cast_to_oop(f)->size();
+              _bot->update_for_block(f, f + fsz);
+              f += fsz;
+            }
+          }
+          size_t sz = cast_to_oop(p)->size();
+          prev_end = p + sz;
+          p = prev_end;
+        }
+        if (prev_end < limit) {
+          r->set_top(prev_end);
+          r->set_saved_top(prev_end);
+        }
+      }
+    }
+
+    if (!ran_tier2) {
+      // Promote all surviving YoungHumongous spans to OldHumongous so no young objects
+      // remain anywhere in the heap, then clean all Old and objArray Humongous cards.
+      for (int i = 0; i < _humongous_regions.length(); i++) {
+        TinyRegion* sr = &_regions[_humongous_regions.at(i)];
+        sr->set_age(TinyHumongousTenuringThreshold);
+        sr->set_fresh_humongous(false);
+        oop obj = cast_to_oop(sr->bottom());
+        if (!obj->is_typeArray()) {
+          _card_table->clear_range(sr->bottom(), sr->top());
+        }
+      }
+      _young_humongous_bytes = 0;
+
+      for (int i = 0; i < _old_regions.length(); i++) {
+        TinyRegion* r = &_regions[_old_regions.at(i)];
+        _card_table->clear_range(r->bottom(), r->end());
+      }
+    }
+  }
+
+  // Zero and return mark bitmap pages to OS (0 bytes steady-state RSS).
+  _mark_bitmap->clear_and_release();
+
+  ScavengableNMethods::prune_nmethods_not_into_young();
+
+  // Eagerly return freed regions outside the warm cushions to OS.
+  return_free_regions_to_os(true /* eager_all */);
+  update_old_pacing();
+  recompute_pacing();
+
+  update_capacity_and_used_at_gc();
+  record_whole_heap_examined_timestamp();
+  MetaspaceGC::compute_new_size();
+
+  _old_timer->register_gc_end();
+  COMPILER2_PRESENT(DerivedPointerTable::update_pointers());
+
+  log_info(gc, heap)("Tiny %s: %zuK->%zuK(%zuK->%zuK) old=%zuK hum=%zuK evac=%u os_ret=%zu",
+                     ran_tier2 ? "Compact" : "Mixed",
+                     used_before / K, used() / K, cap_before / K, capacity() / K,
+                     _old_bytes / K, _humongous_bytes / K, evacuated_regions,
+                     _os_returned_regions);
+
+  gc_epilogue();
+  return true;
+}

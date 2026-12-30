@@ -45,6 +45,9 @@
 #if INCLUDE_ZGC
 #include "gc/z/z_globals.hpp"
 #endif
+#if INCLUDE_TINYGC
+#include "gc/tiny/tiny_globals.hpp"
+#endif
 
 constexpr uint MaxGCCardSizeInBytes = NOT_LP64(512) LP64_ONLY(1024);
 
@@ -103,6 +106,14 @@ constexpr uint MaxGCCardSizeInBytes = NOT_LP64(512) LP64_ONLY(1024);
     range,                                                                  \
     constraint))                                                            \
                                                                             \
+  TINYGC_ONLY(GC_TINY_FLAGS(                                                \
+    develop,                                                                \
+    develop_pd,                                                             \
+    product,                                                                \
+    product_pd,                                                             \
+    range,                                                                  \
+    constraint))                                                            \
+                                                                            \
   /* gc */                                                                  \
                                                                             \
   product(bool, UseSerialGC, false,                                         \
@@ -122,6 +133,9 @@ constexpr uint MaxGCCardSizeInBytes = NOT_LP64(512) LP64_ONLY(1024);
                                                                             \
   product(bool, UseShenandoahGC, false,                                     \
           "Use the Shenandoah garbage collector")                           \
+                                                                            \
+  product(bool, UseTinyGC, false, EXPERIMENTAL,                             \
+          "Use the Tiny regional generational garbage collector")           \
                                                                             \
   /* notice: the max range value here is INT_MAX not UINT_MAX  */           \
   /* to protect from overflows                                 */           \

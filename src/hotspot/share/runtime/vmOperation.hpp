@@ -51,6 +51,8 @@
   template(GC_HeapInspection)                     \
   template(SerialCollectForAllocation)            \
   template(SerialGCCollect)                       \
+  template(TinyCollectForAllocation)              \
+  template(TinyGCCollect)                         \
   template(ParallelCollectForAllocation)          \
   template(ParallelGCCollect)                     \
   template(G1CollectForAllocation)                \

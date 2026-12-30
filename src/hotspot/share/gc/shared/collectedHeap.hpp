@@ -192,7 +192,8 @@ protected:
     G1,
     Epsilon,
     Z,
-    Shenandoah
+    Shenandoah,
+    Tiny
   };
 
  protected:

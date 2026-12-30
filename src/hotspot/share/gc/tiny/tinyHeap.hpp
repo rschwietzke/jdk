@@ -1,0 +1,282 @@
+/*
+ * Copyright (c) 2026, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ *
+ */
+
+#ifndef SHARE_GC_TINY_TINYHEAP_HPP
+#define SHARE_GC_TINY_TINYHEAP_HPP
+
+#include "gc/shared/ageTable.hpp"
+#include "gc/shared/collectedHeap.hpp"
+#include "gc/shared/gcTimer.hpp"
+#include "gc/shared/gcTrace.hpp"
+#include "gc/shared/referenceProcessor.hpp"
+#include "gc/tiny/tinyCardTable.hpp"
+#include "gc/tiny/tinyMarkBitMap.hpp"
+#include "gc/tiny/tinyRegion.hpp"
+#include "memory/reservedSpace.hpp"
+#include "runtime/atomic.hpp"
+#include "services/memoryManager.hpp"
+#include "utilities/growableArray.hpp"
+#include "utilities/stack.hpp"
+
+class TinyMemoryPool;
+
+// TinyHeap: A zero-background-thread, single-card-table, region-based
+// generational garbage collector optimized for fast startup, tiny RSS,
+// and predictable compact workloads.
+//
+// Virtual address layout (<= 3 VMAs, zero VMA splitting):
+//
+//   low_base                                                           high_end
+//   +-------------------------+--------------------+--------------------------+
+//   | Small regions (grow up) |  Uncommitted gap   | Humongous (grow down)    |
+//   | Eden / Survivor / Old   |    (PROT_NONE)     | Starts/ContinuesHumongous|
+//   +-------------------------+--------------------+--------------------------+
+//   0                     _low_frontier        _high_frontier      _num_regions
+//
+// Freed regions outside the warm Eden cushion are eagerly returned to the OS
+// via batched madvise(MADV_DONTNEED), dropping physical RSS immediately.
+class TinyHeap : public CollectedHeap {
+  friend class VMStructs;
+  friend class TinyYoungGC;
+  friend class TinyOldGC;
+
+private:
+  // Region geometry
+  size_t     _region_bytes;
+  size_t     _region_words;
+  uint       _region_shift;
+  size_t     _humongous_threshold_words;
+  uint32_t   _num_regions;
+
+  // Monotonic two-ended commit frontiers: 0 <= _low_frontier <= _high_frontier <= _num_regions
+  uint32_t   _low_frontier;
+  uint32_t   _high_frontier;
+
+  // Optional CDS archived heap contiguous span in Old regions
+  uint32_t   _archive_start_idx;
+  uint32_t   _archive_region_count;
+  HeapWord*  _archive_end;
+
+  // Region descriptor array (length _num_regions)
+  TinyRegion* _regions;
+
+  // Active allocation region for Eden (accessed lock-free by mutators via CAS)
+  Atomic<TinyRegion*> _current_eden;
+
+  // Current Old destination region during evacuation / promotion
+  TinyRegion* _current_old_alloc;
+
+  // Current ToSurvivor destination region during young evacuation
+  TinyRegion* _current_survivor_alloc;
+
+  // Region index lists (maintained under Heap_lock or at safepoint)
+  GrowableArrayCHeap<uint32_t, mtGC> _eden_regions;
+  GrowableArrayCHeap<uint32_t, mtGC> _survivor_regions;
+  GrowableArrayCHeap<uint32_t, mtGC> _to_survivor_regions;
+  GrowableArrayCHeap<uint32_t, mtGC> _old_regions;
+  GrowableArrayCHeap<uint32_t, mtGC> _humongous_regions; // StartsHumongous indices
+
+  // Accounting (bytes)
+  size_t _eden_bytes;
+  size_t _survivor_bytes;
+  size_t _old_bytes;
+  size_t _humongous_bytes;
+  size_t _young_humongous_bytes;
+  size_t _committed_regions;
+  size_t _os_returned_regions;
+
+  // Live-set-driven soft pacing (no -Xmx / -Xms required)
+  size_t _last_live_bytes;
+  size_t _last_old_live_bytes;
+  size_t _old_gc_trigger_bytes;
+  size_t _soft_target_bytes;
+  size_t _young_budget_bytes;
+  Atomic<size_t> _young_allocated_bytes; // Eden + newly allocated humongous since last GC
+
+  // Survivor aging
+  AgeTable _age_table;
+  uint     _tenuring_threshold;
+
+  // Card table, BOT, and lazy mark bitmap
+  TinyCardTable*        _card_table;
+  TinyBlockOffsetTable* _bot;
+  TinyMarkBitMap*       _mark_bitmap;
+
+  // Reference processors (young-only discovery vs full-heap discovery)
+  ReferenceProcessor* _young_ref_processor;
+  ReferenceProcessor* _full_ref_processor;
+
+  // Serviceability
+  GCMemoryManager* _young_manager;
+  GCMemoryManager* _old_manager;
+  TinyMemoryPool*  _pool;
+
+  // GC timers
+  STWGCTimer* _young_timer;
+  STWGCTimer* _old_timer;
+
+  // Promotion failure state during Young GC
+  bool _promotion_failed;
+  Stack<oop, mtGC> _promo_failure_scan_stack;
+  bool _promo_failure_drain_in_progress;
+
+  // Internal allocation helpers (caller holds Heap_lock or is at safepoint)
+  TinyRegion* allocate_low_region(TinyRegion::State new_state);
+  TinyRegion* allocate_humongous_span(uint32_t num_regions, size_t word_size);
+  bool commit_low_regions(uint32_t target_frontier);
+  bool commit_high_regions(uint32_t target_frontier);
+
+  HeapWord* allocate_small_fast(size_t word_size);
+  HeapWord* allocate_small_locked(size_t word_size, bool is_tlab, bool allow_exceed_budget);
+  HeapWord* allocate_humongous_locked(size_t word_size, bool allow_exceed_budget);
+  HeapWord* mem_allocate_work(size_t word_size, bool is_tlab);
+
+  // Allocation inside Old/Survivor during GC
+  HeapWord* allocate_in_to_survivor(size_t word_size);
+  HeapWord* allocate_in_old(size_t word_size);
+
+  // Region lifecycle & OS memory return
+  void free_region(TinyRegion* r);
+  void free_humongous_span(TinyRegion* start_region);
+  void return_free_regions_to_os(bool eager_all);
+  void recompute_pacing();
+  void update_old_pacing();
+  bool should_trigger_old_gc() const;
+
+  // Collection entry points (at safepoint)
+  bool do_young_collection(bool clear_soft_refs);
+  bool do_old_collection(bool clear_soft_refs, bool force_compact, uint32_t needed_humongous_span = 0);
+  void do_emergency_compact(bool mark_already_done, bool clear_soft_refs);
+
+  // Young GC helpers
+  void scan_dirty_old_and_humongous_cards();
+  void scan_dirty_cards_in_old_region(TinyRegion* r, HeapWord* scan_end);
+  void scan_dirty_cards_in_objarray_humongous(TinyRegion* r);
+  void scan_evacuated_objs();
+  oop  copy_to_survivor_or_old(oop old_obj);
+  void handle_promotion_failure(oop old_obj);
+  void drain_promo_failure_scan_stack();
+  void remove_young_forwarding_pointers();
+
+  // Old/Full GC helpers
+  void mark_live_objects(bool clear_soft_refs);
+  void free_completely_dead_regions();
+  void adjust_all_roots_and_kept_objects(bool full_compact);
+
+  void gc_prologue();
+  void gc_epilogue();
+
+  void print_tracing_info() const override {}
+  void stop() override {}
+
+public:
+  TinyHeap();
+
+  static TinyHeap* heap() {
+    return named_heap<TinyHeap>(CollectedHeap::Tiny);
+  }
+
+  Name kind() const override { return CollectedHeap::Tiny; }
+  const char* name() const override { return "Tiny"; }
+
+  jint initialize() override;
+  void post_initialize() override;
+  void initialize_serviceability() override;
+
+  GrowableArray<GCMemoryManager*> memory_managers() override;
+  GrowableArray<MemoryPool*> memory_pools() override;
+
+  // Geometry & lookups
+  size_t   region_bytes() const  { return _region_bytes; }
+  size_t   region_words() const  { return _region_words; }
+  uint     region_shift() const  { return _region_shift; }
+  uint32_t num_regions() const   { return _num_regions; }
+  size_t   humongous_threshold_words() const { return _humongous_threshold_words; }
+
+  inline bool is_in_reserved(const void* addr) const;
+  inline uint32_t region_index_for(const void* addr) const;
+  inline TinyRegion* region_for(const void* addr) const;
+  inline TinyRegion* region_at(uint32_t idx) const;
+
+  inline bool is_young_humongous(const TinyRegion* start_r) const;
+  inline bool is_in_young(const void* p) const;
+
+  TinyCardTable* card_table() const { return _card_table; }
+  TinyBlockOffsetTable* bot() const { return _bot; }
+  TinyMarkBitMap* mark_bitmap() const { return _mark_bitmap; }
+
+  // Capacity & usage
+  size_t max_capacity() const override { return _reserved.byte_size(); }
+  size_t capacity() const override;
+  size_t used() const override;
+
+  bool is_in(const void* p) const override;
+  bool requires_barriers(stackChunkOop obj) const override;
+
+  // Allocation
+  HeapWord* mem_allocate(size_t size) override;
+  HeapWord* allocate_new_tlab(size_t min_size,
+                              size_t requested_size,
+                              size_t* actual_size) override;
+
+  size_t tlab_capacity() const override;
+  size_t tlab_used() const override;
+  size_t max_tlab_size() const override;
+  size_t unsafe_max_tlab_alloc() const override;
+
+  // Collection callbacks
+  HeapWord* satisfy_failed_allocation(size_t word_size, bool is_tlab);
+  void collect_at_safepoint(bool full);
+  void collect(GCCause::Cause cause) override;
+  void do_full_collection(bool clear_all_soft_refs) override;
+
+  // Object iteration & block parsing
+  void object_iterate(ObjectClosure* cl) override;
+  HeapWord* block_start(const void* addr) const;
+  bool block_is_obj(const HeapWord* addr) const;
+
+  // Pinning (GCLocker)
+  void pin_object(JavaThread* thread, oop obj) override;
+  void unpin_object(JavaThread* thread, oop obj) override;
+
+  // NMethod hooks
+  void register_nmethod(nmethod* nm) override;
+  void unregister_nmethod(nmethod* nm) override;
+  void verify_nmethod(nmethod* nm) override;
+
+  // CDS archived heap support
+  bool can_load_archived_objects() const override { return true; }
+  HeapWord* allocate_loaded_archive_space(size_t word_size) override;
+  void complete_loaded_archive_space(MemRegion archive_space) override;
+
+  // Verification & printing
+  void prepare_for_verify() override;
+  void verify(VerifyOption option) override;
+  void print_heap_on(outputStream* st) const override;
+  void print_gc_on(outputStream* st) const override;
+  bool print_location(outputStream* st, void* addr) const override;
+  void gc_threads_do(ThreadClosure* tc) const override {}
+};
+
+#endif // SHARE_GC_TINY_TINYHEAP_HPP

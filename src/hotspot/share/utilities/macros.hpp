@@ -215,6 +215,24 @@
 #define NOT_SERIALGC_RETURN_(code) { return code; }
 #endif // INCLUDE_SERIALGC
 
+#ifndef INCLUDE_TINYGC
+#define INCLUDE_TINYGC 1
+#endif // INCLUDE_TINYGC
+
+#if INCLUDE_TINYGC
+#define TINYGC_ONLY(x) x
+#define TINYGC_ONLY_ARG(arg) arg,
+#define NOT_TINYGC(x)
+#define NOT_TINYGC_RETURN        /* next token must be ; */
+#define NOT_TINYGC_RETURN_(code) /* next token must be ; */
+#else
+#define TINYGC_ONLY(x)
+#define TINYGC_ONLY_ARG(arg)
+#define NOT_TINYGC(x) x
+#define NOT_TINYGC_RETURN        {}
+#define NOT_TINYGC_RETURN_(code) { return code; }
+#endif // INCLUDE_TINYGC
+
 #ifndef INCLUDE_SHENANDOAHGC
 #define INCLUDE_SHENANDOAHGC 1
 #endif // INCLUDE_SHENANDOAHGC

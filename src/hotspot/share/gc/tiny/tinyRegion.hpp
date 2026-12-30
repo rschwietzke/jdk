@@ -1,0 +1,248 @@
+/*
+ * Copyright (c) 2026, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ *
+ */
+
+#ifndef SHARE_GC_TINY_TINYREGION_HPP
+#define SHARE_GC_TINY_TINYREGION_HPP
+
+#include "gc/shared/blockOffsetTable.hpp"
+#include "gc/shared/cardTable.hpp"
+#include "memory/allocation.hpp"
+#include "memory/memRegion.hpp"
+#include "oops/oop.hpp"
+#include "runtime/atomic.hpp"
+#include "utilities/align.hpp"
+#include "utilities/globalDefinitions.hpp"
+
+// Lazy-committed Block Offset Table for TinyGC low-end Old regions.
+// Humongous regions (at the high end) never need BOT entries because
+// block_start jumps directly to the StartsHumongous region bottom.
+class TinyBlockOffsetTable : public CHeapObj<mtGC> {
+private:
+  MemRegion _reserved;
+  size_t    _page_size;
+  size_t    _byte_size;
+  uint8_t*  _array;
+  uint8_t*  _offset_base;
+  uint8_t*  _committed_end;
+
+  uint8_t* entry_for_addr(const void* p) const {
+    return &_offset_base[uintptr_t(p) >> CardTable::card_shift()];
+  }
+
+  HeapWord* addr_for_entry(const uint8_t* p) const {
+    size_t delta = (size_t)(p - _offset_base);
+    return (HeapWord*)(delta << CardTable::card_shift());
+  }
+
+  static HeapWord* align_up_by_card_size(HeapWord* addr) {
+    return align_up(addr, CardTable::card_size());
+  }
+
+  void update_for_block_work(HeapWord* blk_start, HeapWord* blk_end);
+
+public:
+  explicit TinyBlockOffsetTable(MemRegion reserved);
+
+  void initialize();
+  void ensure_committed_low(HeapWord* end_addr);
+
+  static bool is_crossing_card_boundary(HeapWord* obj_start, HeapWord* obj_end) {
+    return obj_end > align_up_by_card_size(obj_start);
+  }
+
+  void update_for_block(HeapWord* blk_start, HeapWord* blk_end) {
+    if (is_crossing_card_boundary(blk_start, blk_end)) {
+      update_for_block_work(blk_start, blk_end);
+    }
+  }
+
+  HeapWord* block_start_reaching_into_card(const void* addr) const;
+};
+
+// Fixed-size heap region descriptor (default 128 KB).
+// Small regions (Eden/Survivor/Old) allocate bottom-up from index 0;
+// Humongous spans allocate top-down from num_regions - 1.
+class TinyRegion {
+public:
+  enum State : uint8_t {
+    Uncommitted = 0,
+    Free,
+    Eden,
+    Survivor,          // Active from-space survivor
+    ToSurvivor,        // Destination survivor during evacuation
+    Old,
+    StartsHumongous,
+    ContinuesHumongous
+  };
+
+private:
+  HeapWord*        _bottom;
+  HeapWord*        _end;
+  Atomic<HeapWord*> _top;
+  HeapWord*        _saved_top;          // Scan watermark during evacuation
+  uint32_t         _index;
+  uint32_t         _humongous_start;    // StartsHumongous region index
+  uint32_t         _humongous_span;     // Number of regions in humongous span
+  uint32_t         _live_words;         // Populated during STW mark
+  uint32_t         _first_obj_offset;   // Word offset of first object starting in this region (CDS straddle support)
+  State            _state;
+  uint8_t          _age;                // For YoungHumongous tenuring
+  uint8_t          _free_idle_gcs;      // Consecutive GCs spent Free without reuse
+  bool             _in_cset;            // Selected for evacuation in current GC
+  bool             _young_humongous_alive; // Referenced during Young GC
+  bool             _fresh_humongous;    // True until first GC inspects objArray humongous
+  bool             _os_returned;        // True if MADV_DONTNEED already issued
+  bool             _is_archive;         // Part of loaded CDS archived heap prefix
+
+public:
+  void init(uint32_t index, HeapWord* bottom, HeapWord* end) {
+    _bottom = bottom;
+    _end = end;
+    _top.store_relaxed(bottom);
+    _saved_top = bottom;
+    _index = index;
+    _humongous_start = index;
+    _humongous_span = 0;
+    _live_words = 0;
+    _first_obj_offset = 0;
+    _state = Uncommitted;
+    _age = 0;
+    _free_idle_gcs = 0;
+    _in_cset = false;
+    _young_humongous_alive = false;
+    _fresh_humongous = false;
+    _os_returned = false;
+    _is_archive = false;
+  }
+
+  HeapWord* bottom() const       { return _bottom; }
+  HeapWord* end() const          { return _end; }
+  HeapWord* top() const          { return _top.load_relaxed(); }
+  void set_top(HeapWord* t)      { _top.store_relaxed(t); }
+
+  HeapWord* saved_top() const    { return _saved_top; }
+  void set_saved_top(HeapWord* t){ _saved_top = t; }
+
+  uint32_t index() const         { return _index; }
+  State state() const            { return _state; }
+  void set_state(State s)        { _state = s; }
+
+  bool is_uncommitted() const    { return _state == Uncommitted; }
+  bool is_free() const           { return _state == Free; }
+  bool is_eden() const           { return _state == Eden; }
+  bool is_survivor() const       { return _state == Survivor; }
+  bool is_to_survivor() const    { return _state == ToSurvivor; }
+  bool is_old() const            { return _state == Old; }
+  bool is_starts_humongous() const    { return _state == StartsHumongous; }
+  bool is_continues_humongous() const { return _state == ContinuesHumongous; }
+  bool is_humongous() const      { return _state == StartsHumongous || _state == ContinuesHumongous; }
+  bool is_young_small() const    { return _state == Eden || _state == Survivor || _state == ToSurvivor; }
+
+  size_t capacity_words() const  { return pointer_delta(_end, _bottom); }
+  size_t capacity_bytes() const  { return capacity_words() * HeapWordSize; }
+  size_t used_words() const      { return pointer_delta(top(), _bottom); }
+  size_t used_bytes() const      { return used_words() * HeapWordSize; }
+  size_t free_words() const      { return pointer_delta(_end, top()); }
+  bool   is_empty() const        { return top() == _bottom; }
+
+  uint32_t humongous_start() const       { return _humongous_start; }
+  void set_humongous_start(uint32_t idx) { _humongous_start = idx; }
+  uint32_t humongous_span() const        { return _humongous_span; }
+  void set_humongous_span(uint32_t n)    { _humongous_span = n; }
+
+  uint32_t live_words() const            { return _live_words; }
+  void set_live_words(uint32_t w)        { _live_words = w; }
+  void add_live_words(uint32_t w)        { _live_words += w; }
+
+  uint8_t age() const                    { return _age; }
+  void set_age(uint8_t a)                { _age = a; }
+  void incr_age()                        { if (_age < 255) _age++; }
+
+  bool in_cset() const                   { return _in_cset; }
+  void set_in_cset(bool v)               { _in_cset = v; }
+
+  bool young_humongous_alive() const     { return _young_humongous_alive; }
+  void set_young_humongous_alive(bool v) { _young_humongous_alive = v; }
+
+  bool fresh_humongous() const           { return _fresh_humongous; }
+  void set_fresh_humongous(bool v)       { _fresh_humongous = v; }
+
+  bool os_returned() const               { return _os_returned; }
+  void set_os_returned(bool v)           { _os_returned = v; }
+
+  bool is_archive() const                { return _is_archive; }
+  void set_archive(bool v)               { _is_archive = v; }
+
+  uint32_t first_obj_offset() const      { return _first_obj_offset; }
+  void set_first_obj_offset(uint32_t w)  { _first_obj_offset = w; }
+  HeapWord* parse_start() const          { return _bottom + _first_obj_offset; }
+
+  uint8_t free_idle_gcs() const          { return _free_idle_gcs; }
+  void reset_free_idle_gcs()             { _free_idle_gcs = 0; }
+  void incr_free_idle_gcs()              { if (_free_idle_gcs < 255) _free_idle_gcs++; }
+
+  // Single-threaded bump allocation (during GC or under Heap_lock)
+  HeapWord* allocate(size_t word_size) {
+    HeapWord* obj = top();
+    if (pointer_delta(_end, obj) >= word_size) {
+      _top.store_relaxed(obj + word_size);
+      return obj;
+    }
+    return nullptr;
+  }
+
+  // Lock-free CAS bump allocation (for concurrent mutators in Eden)
+  HeapWord* par_allocate(size_t word_size) {
+    HeapWord* obj = _top.load_relaxed();
+    while (true) {
+      if (pointer_delta(_end, obj) < word_size) {
+        return nullptr;
+      }
+      HeapWord* new_top = obj + word_size;
+      HeapWord* prev = _top.compare_exchange(obj, new_top);
+      if (prev == obj) {
+        return obj;
+      }
+      obj = prev;
+    }
+  }
+
+  void reset_to_free() {
+    _top.store_relaxed(_bottom);
+    _saved_top = _bottom;
+    _humongous_start = _index;
+    _humongous_span = 0;
+    _live_words = 0;
+    _first_obj_offset = 0;
+    _state = Free;
+    _age = 0;
+    _free_idle_gcs = 0;
+    _in_cset = false;
+    _young_humongous_alive = false;
+    _fresh_humongous = false;
+    _is_archive = false;
+  }
+};
+
+#endif // SHARE_GC_TINY_TINYREGION_HPP
