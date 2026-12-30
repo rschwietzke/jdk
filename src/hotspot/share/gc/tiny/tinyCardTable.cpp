@@ -114,36 +114,6 @@ void TinyCardTable::dirty_range(HeapWord* start, HeapWord* end) {
   memset(c_start, dirty_card_val(), pointer_delta(c_end, c_start, sizeof(CardValue)));
 }
 
-CardTable::CardValue* TinyCardTable::find_first_dirty_card(CardValue* start_card,
-                                                           CardValue* end_card) {
-  using Word = uintptr_t;
-  CardValue* cur = start_card;
-
-  while (!is_aligned(cur, sizeof(Word))) {
-    if (cur >= end_card) {
-      return end_card;
-    }
-    if (is_dirty(cur)) {
-      return cur;
-    }
-    ++cur;
-  }
-
-  while (cur + sizeof(Word) <= end_card) {
-    if (*reinterpret_cast<const Word*>(cur) != (Word)clean_card_row_val()) {
-      break;
-    }
-    cur += sizeof(Word);
-  }
-
-  for (; cur < end_card; ++cur) {
-    if (is_dirty(cur)) {
-      return cur;
-    }
-  }
-  return end_card;
-}
-
 bool TinyCardTable::is_in_young(const void* p) const {
   return TinyHeap::heap()->is_in_young(p);
 }

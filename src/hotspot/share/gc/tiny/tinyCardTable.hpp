@@ -28,6 +28,7 @@
 #include "gc/shared/cardTable.hpp"
 #include "memory/memRegion.hpp"
 #include "oops/oop.hpp"
+#include "utilities/align.hpp"
 
 class TinyCardTable : public CardTable {
   friend class VMStructs;
@@ -58,8 +59,45 @@ public:
   void clear_range(HeapWord* start, HeapWord* end);
   void dirty_range(HeapWord* start, HeapWord* end);
 
-  // Word-at-a-time scan for first dirty card in [start_card, end_card).
-  static CardValue* find_first_dirty_card(CardValue* start_card, CardValue* end_card);
+  // 32-byte (4-word) unrolled scan for first dirty card in [start_card, end_card).
+  static inline CardValue* find_first_dirty_card(CardValue* start_card, CardValue* end_card) {
+    using Word = uintptr_t;
+    const Word clean_row = (Word)clean_card_row_val();
+    CardValue* cur = start_card;
+
+    while (!is_aligned(cur, sizeof(Word))) {
+      if (cur >= end_card) {
+        return end_card;
+      }
+      if (is_dirty(cur)) {
+        return cur;
+      }
+      ++cur;
+    }
+
+    while (cur + 4 * sizeof(Word) <= end_card) {
+      const Word* wp = reinterpret_cast<const Word*>(cur);
+      if (((wp[0] ^ clean_row) | (wp[1] ^ clean_row) |
+           (wp[2] ^ clean_row) | (wp[3] ^ clean_row)) != 0) {
+        break;
+      }
+      cur += 4 * sizeof(Word);
+    }
+
+    while (cur + sizeof(Word) <= end_card) {
+      if (*reinterpret_cast<const Word*>(cur) != clean_row) {
+        break;
+      }
+      cur += sizeof(Word);
+    }
+
+    for (; cur < end_card; ++cur) {
+      if (is_dirty(cur)) {
+        return cur;
+      }
+    }
+    return end_card;
+  }
 
   bool is_in_young(const void* p) const override;
 };
