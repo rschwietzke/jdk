@@ -992,7 +992,13 @@ void TinyHeap::recompute_pacing() {
   size_t live = _survivor_bytes + _old_bytes + _humongous_bytes;
   _last_live_bytes = live;
 
-  size_t headroom = compute_tapered_headroom(live);
+  // Exclude ephemeral YoungHumongous buffers from the headroom multiplier so
+  // short-lived streaming arrays do not inflate the soft heap target.
+  size_t old_humongous = (_humongous_bytes > _young_humongous_bytes)
+                         ? (_humongous_bytes - _young_humongous_bytes) : 0;
+  size_t stable_live = _survivor_bytes + _old_bytes + old_humongous;
+
+  size_t headroom = compute_tapered_headroom(stable_live);
   size_t target = live + headroom;
   target = MAX2(target, TinyMinSoftTargetBytes);
   target = MIN2(target, max_capacity());
