@@ -106,6 +106,7 @@ TinyHeap::TinyHeap()
     _young_hum_objarr_queue(8),
     _pending_os_returns(8),
     _pending_os_returns_lock(new Mutex(Mutex::nosafepoint, "TinyPendingReturn_lock")),
+    _pending_bitmap_release(false),
     _eden_bytes(0),
     _survivor_bytes(0),
     _old_bytes(0),
@@ -805,25 +806,30 @@ void TinyHeap::reclaim_pending_os_returns_at_safepoint() {
 }
 
 void TinyHeap::drain_pending_os_returns() {
-#ifdef LINUX
-  if (!TinyReturnMemoryToOS) {
-    return;
-  }
   // Never hit a safepoint poll here: callers in mem_allocate_work() may hold an
   // uninitialized raw HeapWord* op.result() returned from VM_TinyCollectForAllocation.
   NoSafepointVerifier nsv;
+  bool release_bitmap = false;
   GrowableArrayCHeap<PendingReturnBatch, mtGC> local(8);
   {
     MutexLocker ml(_pending_os_returns_lock, Mutex::_no_safepoint_check_flag);
-    if (_pending_os_returns.is_empty()) {
-      return;
+    release_bitmap = _pending_bitmap_release;
+    _pending_bitmap_release = false;
+#ifdef LINUX
+    if (TinyReturnMemoryToOS && !_pending_os_returns.is_empty()) {
+      for (int i = 0; i < _pending_os_returns.length(); i++) {
+        local.append(_pending_os_returns.at(i));
+      }
+      _pending_os_returns.clear();
     }
-    for (int i = 0; i < _pending_os_returns.length(); i++) {
-      local.append(_pending_os_returns.at(i));
-    }
-    _pending_os_returns.clear();
+#endif
   }
 
+  if (release_bitmap) {
+    _mark_bitmap->clear_and_release();
+  }
+
+#ifdef LINUX
   // Issue batched madvise(MADV_DONTNEED) outside locks and outside the STW safepoint.
   for (int i = 0; i < local.length(); i++) {
     PendingReturnBatch b = local.at(i);

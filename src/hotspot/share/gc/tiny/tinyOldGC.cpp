@@ -238,6 +238,10 @@ public:
 };
 
 void TinyHeap::mark_live_objects(bool clear_soft_refs) {
+  if (_pending_bitmap_release) {
+    _mark_bitmap->clear_and_release();
+    _pending_bitmap_release = false;
+  }
   HeapWord* low_end = _reserved.start() + ((size_t)_low_frontier << (_region_shift - LogHeapWordSize));
   HeapWord* high_start = _reserved.start() + ((size_t)_high_frontier << (_region_shift - LogHeapWordSize));
   _mark_bitmap->ensure_committed(low_end, high_start);
@@ -856,6 +860,7 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
       _old_bytes += _region_bytes;
     };
 
+    const int orig_old_count = _old_regions.length();
     GrowableArrayCHeap<uint32_t, mtGC> evac_set(16);
     size_t evac_live_words = 0;
 
@@ -888,7 +893,7 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
       constexpr int NUM_BUCKETS = 10;
       GrowableArrayCHeap<uint32_t, mtGC> buckets[NUM_BUCKETS];
 
-      for (int i = 0; i < _old_regions.length(); i++) {
+      for (int i = 0; i < orig_old_count; i++) {
         uint32_t idx = _old_regions.at(i);
         TinyRegion* r = &_regions[idx];
         if (!r->is_archive() && r->live_words() < sparse_word_limit) {
@@ -909,6 +914,28 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
           evac_set.append(idx);
           evac_live_words = next_live;
         }
+      }
+    }
+
+    // Learned ROI gate: if evacuating evac_set would reclaim < 4 regions (512 KB)
+    // and < 5% of Old while plenty of heap headroom remains, promote any remaining
+    // sparse Young regions in-place and skip copying + full-heap pointer adjustment.
+    if (evac_set.length() > 0 &&
+        used() < (max_capacity() * 80) / 100 &&
+        free_low_and_middle >= 16) {
+      uint32_t est_dst_regs = (uint32_t)((evac_live_words + _region_words - 1) / _region_words);
+      uint32_t net_reclaim_regs = ((uint32_t)evac_set.length() > est_dst_regs)
+                                  ? ((uint32_t)evac_set.length() - est_dst_regs) : 0;
+      if (net_reclaim_regs < 4 && (net_reclaim_regs * 20) < (uint32_t)_old_regions.length()) {
+        for (int i = 0; i < evac_set.length(); i++) {
+          TinyRegion* r = &_regions[evac_set.at(i)];
+          r->set_in_cset(false);
+          if (r->is_young_small()) {
+            promote_young_in_place(r);
+          }
+        }
+        evac_set.clear();
+        evac_live_words = 0;
       }
     }
 
@@ -1068,7 +1095,7 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
       adjust_and_fill_archive_span(this, _regions, _archive_start_idx, _archive_region_count,
                                    _archive_end, _mark_bitmap, _bot, nullptr);
 
-      for (int i = 0; i < _old_regions.length(); i++) {
+      for (int i = 0; i < orig_old_count; i++) {
         TinyRegion* r = &_regions[_old_regions.at(i)];
         if (r->is_archive() || r->live_words() >= r->used_words()) {
           continue;
@@ -1124,8 +1151,9 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
     }
   }
 
-  // Zero and return mark bitmap pages to OS (0 bytes steady-state RSS).
-  _mark_bitmap->clear_and_release();
+  // Defer mark bitmap madvise(MADV_DONTNEED) to post-safepoint drain (0 bytes steady-state RSS,
+  // zero STW TLB shootdown).
+  _pending_bitmap_release = true;
 
   ScavengableNMethods::prune_nmethods_not_into_young();
 

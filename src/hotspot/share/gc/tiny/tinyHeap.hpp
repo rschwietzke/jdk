@@ -114,6 +114,7 @@ private:
   };
   GrowableArrayCHeap<PendingReturnBatch, mtGC> _pending_os_returns;
   Mutex* _pending_os_returns_lock;
+  bool   _pending_bitmap_release;
 
   // Accounting (bytes)
   size_t _eden_bytes;
