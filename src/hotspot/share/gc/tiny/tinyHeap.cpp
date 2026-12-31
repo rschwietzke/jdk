@@ -882,12 +882,13 @@ void TinyHeap::return_free_regions_to_os(bool eager_all) {
     batch_len = 0;
   };
 
-  // Cap total warm-hysteresis free regions retained across a Young GC so hot
-  // loops avoid zero-page re-faults while post-spike excess returns immediately.
-  uint32_t low_budget_regs = (uint32_t)MIN2((size_t)512,
-      MAX2((size_t)32, _young_budget_bytes >> _region_shift));
-  uint32_t high_budget_regs = (uint32_t)MIN2((size_t)256,
-      MAX2((size_t)32, _young_budget_bytes >> _region_shift));
+  // Cap total warm-hysteresis free regions at the active young budget so hot
+  // cycles avoid MADV_DONTNEED -> zero-page-fault ping-pong when _young_budget_bytes
+  // grows above 64 MB, while post-spike excess above the budget (or idle for >=2 GCs)
+  // is still returned immediately.
+  uint32_t young_budget_regs = (uint32_t)MAX2((size_t)32, _young_budget_bytes >> _region_shift);
+  uint32_t low_budget_regs   = young_budget_regs;
+  uint32_t high_budget_regs  = young_budget_regs;
   uint32_t low_hyst_cap  = (TinyEdenCushionRegions == 0)
                            ? 0 : MAX2((uint32_t)TinyEdenCushionRegions, low_budget_regs);
   uint32_t high_hyst_cap = (TinyHumongousCushionRegions == 0)
