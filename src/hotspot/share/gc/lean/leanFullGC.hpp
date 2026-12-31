@@ -21,6 +21,7 @@
 #define SHARE_GC_LEAN_LEANFULLGC_HPP
 
 #include "gc/shared/collectedHeap.hpp"
+#include "gc/shared/partialArraySplitter.hpp"
 #include "gc/shared/preservedMarks.hpp"
 #include "gc/shared/referenceProcessor.hpp"
 #include "gc/shared/taskqueue.hpp"
@@ -54,9 +55,8 @@ public:
   ReferenceIterationMode reference_iteration_mode() override { return DO_FIELDS; }
 };
 
-typedef OverflowTaskQueue<oop, mtGC, 16384>                  LeanMarkTaskQueue;
+typedef OverflowTaskQueue<ScannerTask, mtGC, 16384>          LeanMarkTaskQueue;
 typedef GenericTaskQueueSet<LeanMarkTaskQueue, mtGC>         LeanMarkTaskQueueSet;
-typedef Stack<ObjArrayTask, mtGC>                            LeanObjArrayStack;
 
 class LeanFullGC : AllStatic {
   class FollowRootClosure : public BasicOopIterateClosure {
@@ -97,7 +97,7 @@ class LeanFullGC : AllStatic {
   static uint                      _max_workers;
   static LeanMarkTaskQueueSet*     _task_queues;
   static LeanMarkTaskQueue**       _worker_queues;
-  static LeanObjArrayStack*        _worker_objarray_stacks;
+  static PartialArraySplitter*     _worker_splitters;
   static size_t*                   _worker_live_words;
 
   static KeepAliveClosure          keep_alive;
@@ -106,7 +106,7 @@ class LeanFullGC : AllStatic {
   static void phase1_mark_parallel(bool clear_all_softrefs);
   static void phase1_class_unloading();
 
-  static void mark_object(oop obj);
+  static void mark_object(oop obj, Klass* k);
   template <class T> static inline void follow_root(T* p);
   static inline void push_objarray(objArrayOop obj, size_t index);
   static void follow_object(oop obj);
@@ -137,7 +137,7 @@ public:
   static PreservedMarksSet* preserved_marks_set() { return &_preserved_marks_set; }
   static LeanMarkTaskQueueSet* task_queues()      { return _task_queues; }
   static LeanMarkTaskQueue* worker_queue(uint id) { return _worker_queues[id]; }
-  static LeanObjArrayStack* worker_objarray_stack(uint id) { return &_worker_objarray_stacks[id]; }
+  static PartialArraySplitter* worker_splitter(uint id) { return &_worker_splitters[id]; }
 
   static void follow_stack();
   template <class T> static void mark_and_push(T* p);
