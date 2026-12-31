@@ -45,7 +45,9 @@
 #if INCLUDE_ZGC
 #include "gc/z/z_globals.hpp"
 #endif
+#if INCLUDE_LEANGC
 #include "gc/lean/lean_globals.hpp"
+#endif
 
 constexpr uint MaxGCCardSizeInBytes = NOT_LP64(512) LP64_ONLY(1024);
 
@@ -56,13 +58,13 @@ constexpr uint MaxGCCardSizeInBytes = NOT_LP64(512) LP64_ONLY(1024);
                  range,                                                     \
                  constraint)                                                \
                                                                             \
-  GC_LEAN_FLAGS(                                                            \
+  LEANGC_ONLY(GC_LEAN_FLAGS(                                                \
     develop,                                                                \
     develop_pd,                                                             \
     product,                                                                \
     product_pd,                                                             \
     range,                                                                  \
-    constraint)                                                             \
+    constraint))                                                            \
                                                                             \
   EPSILONGC_ONLY(GC_EPSILON_FLAGS(                                          \
     develop,                                                                \

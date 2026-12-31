@@ -95,6 +95,7 @@ requires.properties= \
     vm.gc.Shenandoah \
     vm.gc.Epsilon \
     vm.gc.Z \
+    vm.gc.Lean \
     vm.compiler1.enabled \
     vm.compiler2.enabled \
     vm.cds \

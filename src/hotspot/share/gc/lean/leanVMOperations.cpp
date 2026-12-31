@@ -51,11 +51,11 @@ bool VM_LeanIdleCollect::doit_prologue() {
 }
 
 void VM_LeanIdleCollect::doit() {
-  if (CollectedHeap::is_shutting_down() || GCLocker::is_active()) {
+  if (GCLocker::is_active()) {
     return;
   }
   LeanHeap* heap = LeanHeap::heap();
-  GCCauseSetter gccs(heap, GCCause::_g1_periodic_collection);
+  GCCauseSetter gccs(heap, GCCause::_lean_periodic_collection);
   heap->do_idle_full_collection();
   _executed = true;
 }

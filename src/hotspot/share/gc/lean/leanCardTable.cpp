@@ -113,7 +113,8 @@ void LeanCardTable::scan_old_to_young_refs(LeanHeap* heap, MemRegion mr, OopIter
     CardValue* const dirty_r = find_first_clean_card(dirty_l + 1, end_card, object_start);
     HeapWord* const addr_r = (dirty_r == end_card) ? mr.end() : addr_for(dirty_r);
 
-    // Clear the scanned dirty cards (no live objects stay in nursery).
+    // Clear the scanned dirty cards; LeanMinorOldScanClosure re-dirties any
+    // card whose evacuated target remains in young (To-space).
     memset(dirty_l, clean_card_val(), pointer_delta(dirty_r, dirty_l, sizeof(CardValue)));
 
     while (true) {

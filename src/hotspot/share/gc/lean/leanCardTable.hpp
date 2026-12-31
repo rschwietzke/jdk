@@ -29,14 +29,6 @@ class LeanHeap;
 class LeanCardTable : public CardTable {
   HeapWord* _old_start;
 
-  static bool is_clean(const CardValue* const v) {
-    return *v == clean_card_val();
-  }
-
-  static bool is_dirty(const CardValue* const v) {
-    return !is_clean(v);
-  }
-
   static CardValue* find_first_dirty_card(CardValue* start_card, CardValue* end_card);
 
   template<typename Func>
@@ -48,8 +40,16 @@ public:
   LeanCardTable(MemRegion whole_heap, HeapWord* old_start)
     : CardTable(whole_heap), _old_start(old_start) {}
 
+  static bool is_clean(const CardValue* const v) {
+    return *v == clean_card_val();
+  }
+
+  static bool is_dirty(const CardValue* const v) {
+    return !is_clean(v);
+  }
+
   bool is_in_young(const void* p) const override {
-    return p < _old_start;
+    return p >= _whole_heap.start() && p < _old_start;
   }
 
   void inline_write_ref_field_gc(void* field) {

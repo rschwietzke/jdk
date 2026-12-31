@@ -45,7 +45,9 @@
 #if INCLUDE_ZGC
 #include "gc/z/zArguments.hpp"
 #endif
+#if INCLUDE_LEANGC
 #include "gc/lean/leanArguments.hpp"
+#endif
 
 struct IncludedGC {
   bool&               _flag;
@@ -63,7 +65,7 @@ struct IncludedGC {
     SERIALGC_ONLY(static SerialArguments     serialArguments;)
 SHENANDOAHGC_ONLY(static ShenandoahArguments shenandoahArguments;)
          ZGC_ONLY(static ZArguments          zArguments;)
-                  static LeanArguments       leanArguments;
+      LEANGC_ONLY(static LeanArguments       leanArguments;)
 
 // Table of included GCs, for translating between command
 // line flag, CollectedHeap::Name and GCArguments instance.
@@ -74,7 +76,7 @@ static const IncludedGC IncludedGCs[] = {
     SERIALGC_ONLY_ARG(IncludedGC(UseSerialGC,        CollectedHeap::Serial,     serialArguments,     "serial gc"))
 SHENANDOAHGC_ONLY_ARG(IncludedGC(UseShenandoahGC,    CollectedHeap::Shenandoah, shenandoahArguments, "shenandoah gc"))
          ZGC_ONLY_ARG(IncludedGC(UseZGC,             CollectedHeap::Z,          zArguments,          "z gc"))
-                      IncludedGC(UseLeanGC,          CollectedHeap::Lean,       leanArguments,       "lean gc")
+      LEANGC_ONLY_ARG(IncludedGC(UseLeanGC,          CollectedHeap::Lean,       leanArguments,       "lean gc"))
 };
 
 #define FOR_EACH_INCLUDED_GC(var)                                            \
@@ -95,6 +97,7 @@ void GCConfig::fail_if_non_included_gc_is_selected() {
   NOT_SERIALGC(    FAIL_IF_SELECTED(UseSerialGC));
   NOT_SHENANDOAHGC(FAIL_IF_SELECTED(UseShenandoahGC));
   NOT_ZGC(         FAIL_IF_SELECTED(UseZGC));
+  NOT_LEANGC(      FAIL_IF_SELECTED(UseLeanGC));
 }
 
 void GCConfig::select_gc_ergonomically() {

@@ -92,6 +92,9 @@ private:
   size_t                _old_used_at_periodic_check;
 
   size_t align_commit(size_t bytes) const;
+  size_t humongous_threshold_bytes() const {
+    return _eden_max_bytes / 2;
+  }
   size_t compute_base_eden_bytes(size_t old_live_bytes) const;
   size_t compute_desired_old_bytes(size_t old_live_bytes, size_t extra_needed_bytes) const;
 
@@ -157,7 +160,9 @@ public:
   WorkerThreads*        workers() const     { return _workers; }
 
   bool is_in_reserved(const void* p) const { return _reserved.contains(p); }
-  bool is_in_young(const void* p) const    { return p < _old_reserved.start(); }
+  bool is_in_young(const void* p) const {
+    return (uintptr_t)((const char*)p - (const char*)_young_reserved.start()) < _young_reserved.byte_size();
+  }
   bool is_in_eden(const void* p) const     { return _eden_space->is_in_reserved(p); }
   bool is_in(const void* p) const override;
 

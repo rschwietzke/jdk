@@ -156,6 +156,11 @@ ifneq ($(call check-jvm-feature, shenandoahgc), true)
   JVM_EXCLUDE_PATTERNS += gc/shenandoah
 endif
 
+ifneq ($(call check-jvm-feature, leangc), true)
+  JVM_CFLAGS_FEATURES += -DINCLUDE_LEANGC=0
+  JVM_EXCLUDE_PATTERNS += gc/lean
+endif
+
 ifneq ($(call check-jvm-feature, jfr), true)
   JVM_CFLAGS_FEATURES += -DINCLUDE_JFR=0
   JVM_EXCLUDE_PATTERNS += jfr

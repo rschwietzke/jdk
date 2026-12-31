@@ -251,6 +251,24 @@
 #define NOT_ZGC_RETURN_(code) { return code; }
 #endif // INCLUDE_ZGC
 
+#ifndef INCLUDE_LEANGC
+#define INCLUDE_LEANGC 1
+#endif // INCLUDE_LEANGC
+
+#if INCLUDE_LEANGC
+#define LEANGC_ONLY(x) x
+#define LEANGC_ONLY_ARG(arg) arg,
+#define NOT_LEANGC(x)
+#define NOT_LEANGC_RETURN        /* next token must be ; */
+#define NOT_LEANGC_RETURN_(code) /* next token must be ; */
+#else
+#define LEANGC_ONLY(x)
+#define LEANGC_ONLY_ARG(arg)
+#define NOT_LEANGC(x) x
+#define NOT_LEANGC_RETURN        {}
+#define NOT_LEANGC_RETURN_(code) { return code; }
+#endif // INCLUDE_LEANGC
+
 #ifndef INCLUDE_JFR
 #define INCLUDE_JFR 1
 #endif

@@ -127,6 +127,9 @@
 #if INCLUDE_SERIALGC
 #include "gc/serial/serialHeap.hpp"
 #endif // INCLUDE_SERIALGC
+#if INCLUDE_LEANGC
+#include "gc/lean/leanHeap.hpp"
+#endif // INCLUDE_LEANGC
 #if INCLUDE_SHENANDOAHGC
 #include "gc/shenandoah/shenandoahGenerationalHeap.hpp"
 #include "gc/shenandoah/shenandoahHeap.hpp"
@@ -474,6 +477,11 @@ WB_ENTRY(jboolean, WB_isObjectInOldGen(JNIEnv* env, jobject o, jobject obj))
 #if INCLUDE_SERIALGC
   if (UseSerialGC) {
     return !SerialHeap::heap()->is_in_young(p);
+  }
+#endif
+#if INCLUDE_LEANGC
+  if (UseLeanGC) {
+    return !LeanHeap::heap()->is_in_young(p);
   }
 #endif
   ShouldNotReachHere();

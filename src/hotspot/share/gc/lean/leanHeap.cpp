@@ -51,6 +51,7 @@
 #include "oops/access.inline.hpp"
 #include "oops/compressedOops.inline.hpp"
 #include "oops/oop.inline.hpp"
+#include "runtime/globals_extension.hpp"
 #include "runtime/init.hpp"
 #include "runtime/java.hpp"
 #include "runtime/mutexLocker.hpp"
@@ -425,7 +426,12 @@ jint LeanHeap::initialize() {
   _eden_target_bytes = _eden_min_bytes;
 
   size_t init_young = 2 * _survivor_bytes + _eden_min_bytes;
-  size_t init_old   = MIN2(align_commit((size_t)(1 * M)), old_res_bytes);
+  size_t default_init_old = MIN2(align_commit((size_t)(1 * M)), old_res_bytes);
+  size_t init_old = default_init_old;
+  if ((FLAG_IS_CMDLINE(InitialHeapSize) || FLAG_IS_CMDLINE(MinHeapSize)) &&
+      InitialHeapSize > init_young) {
+    init_old = clamp(align_commit(InitialHeapSize - init_young), default_init_old, old_res_bytes);
+  }
 
   if (!_young_vs.initialize(young_rs, init_young)) {
     vm_shutdown_during_initialization("Could not commit initial LeanGC young space");
@@ -472,7 +478,7 @@ jint LeanHeap::initialize() {
   _last_periodic_check_ns = now_ns;
   _last_native_trim_ns = now_ns;
   _last_gc_activity_ns.store_relaxed(now_ns);
-  _old_gc_threshold = _old_vs.committed_size();
+  _old_gc_threshold = MAX2(_old_vs.committed_size(), compute_desired_old_bytes(0, 0));
   _old_used_at_periodic_check = 0;
 
   if (LeanParallelFullGC) {
@@ -665,8 +671,9 @@ bool LeanHeap::expand_old_to(size_t target_bytes) {
 }
 
 void LeanHeap::shrink_old_to(size_t target_bytes) {
-  size_t min_needed = align_commit(MAX2(_old_space->used(), _commit_granularity));
-  target_bytes = clamp(align_commit(target_bytes), min_needed, _old_reserved.byte_size());
+  size_t max_old = _old_reserved.byte_size();
+  size_t min_needed = MIN2(align_commit(MAX2(_old_space->used(), _commit_granularity)), max_old);
+  target_bytes = clamp(align_commit(target_bytes), min_needed, max_old);
   size_t cur = _old_vs.committed_size();
   if (target_bytes >= cur) {
     return;
@@ -684,6 +691,9 @@ void LeanHeap::ensure_old_capacity_for_compaction(size_t live_words) {
   if (needed_bytes > _old_vs.committed_size()) {
     expand_old_to(needed_bytes);
   }
+  if (needed_bytes > _old_vs.committed_size() && _eden_space->capacity() < _eden_max_bytes) {
+    resize_eden_to(_eden_max_bytes);
+  }
 }
 
 size_t LeanHeap::compute_desired_old_bytes(size_t old_live_bytes, size_t extra_needed_bytes) const {
@@ -698,9 +708,10 @@ size_t LeanHeap::compute_desired_old_bytes(size_t old_live_bytes, size_t extra_n
     headroom = 0;
   }
 
+  size_t max_old = _old_reserved.byte_size();
   size_t target = align_commit(old_live_bytes + extra_needed_bytes + headroom);
-  size_t floor_sz = align_commit(MAX2(old_live_bytes + extra_needed_bytes, _commit_granularity));
-  return clamp(target, floor_sz, _old_reserved.byte_size());
+  size_t floor_sz = MIN2(align_commit(MAX2(old_live_bytes + extra_needed_bytes, _commit_granularity)), max_old);
+  return clamp(target, floor_sz, max_old);
 }
 
 void LeanHeap::resize_after_full_gc(size_t extra_needed_bytes) {
@@ -739,13 +750,14 @@ HeapWord* LeanHeap::allocate_in_old_locked(size_t word_size, bool allow_expand) 
 }
 
 HeapWord* LeanHeap::mem_allocate_noexpand(size_t word_size, bool is_tlab, bool heap_lock_held) {
-  if (is_tlab || word_size * HeapWordSize <= _eden_space->capacity() / 2) {
+  const size_t humongous_bytes = humongous_threshold_bytes();
+  if (is_tlab || word_size * HeapWordSize <= humongous_bytes) {
     HeapWord* res = _eden_space->par_allocate(word_size);
     if (res != nullptr) {
       return res;
     }
   }
-  if (!is_tlab && word_size * HeapWordSize > _eden_space->capacity() / 2) {
+  if (!is_tlab && word_size * HeapWordSize > humongous_bytes) {
     ConditionalMutexLocker ml(Heap_lock, !heap_lock_held);
     return allocate_in_old_locked(word_size, false /* allow_expand */);
   }
@@ -768,7 +780,11 @@ HeapWord* LeanHeap::expand_and_allocate_during_init(size_t word_size, bool is_tl
     }
   }
   if (!is_tlab) {
-    return allocate_in_old_locked(word_size, true /* allow_expand */);
+    HeapWord* res = allocate_in_old_locked(word_size, true /* allow_expand */);
+    if (res != nullptr) {
+      _old_gc_threshold = MAX2(_old_gc_threshold, compute_desired_old_bytes(_old_space->used(), 0));
+    }
+    return res;
   }
   return nullptr;
 }
@@ -871,7 +887,7 @@ bool LeanHeap::should_do_minor_gc(size_t word_size, bool is_tlab) {
   if (!_to_space->is_empty()) {
     return false;
   }
-  if (!is_tlab && word_size * HeapWordSize > _eden_space->capacity() / 2) {
+  if (!is_tlab && word_size * HeapWordSize > humongous_threshold_bytes()) {
     return false;
   }
   // Use the full committed headroom before triggering Full GC.
@@ -908,6 +924,7 @@ void LeanHeap::do_minor_collection(bool clear_soft_refs) {
   SvcGCMarker sgcm(SvcGCMarker::MINOR);
   GCIdMark gc_id_mark;
   size_t used_before = used();
+  const MetaspaceCombinedStats prev_meta_stats = MetaspaceUtils::get_combined_statistics();
   GCTraceTime(Info, gc) t("Pause Young (Lean)", nullptr, gc_cause(), true);
   TraceMemoryManagerStats tmms(_minor_manager, gc_cause(), "end of minor GC");
 
@@ -979,6 +996,7 @@ void LeanHeap::do_minor_collection(bool clear_soft_refs) {
   log_info(gc, heap)("Lean Minor: %zuM->%zuM(%zuM) [eden=%zuK,surv=%zuK]",
                      used_before / M, used() / M, capacity() / M,
                      _eden_space->capacity() / K, _from_space->used() / K);
+  MetaspaceUtils::print_metaspace_change(prev_meta_stats);
   MemoryService::track_memory_usage();
   gc_epilogue();
 }
@@ -992,6 +1010,7 @@ void LeanHeap::do_full_collection_internal(bool clear_all_soft_refs,
   GCIdMark gc_id_mark;
   size_t used_before = used();
   size_t cap_before  = capacity();
+  const MetaspaceCombinedStats prev_meta_stats = MetaspaceUtils::get_combined_statistics();
   GCTraceTime(Info, gc) t("Pause Full (Lean)", nullptr, gc_cause(), true);
   TraceMemoryManagerStats tmms(_full_manager, gc_cause(), "end of major GC");
 
@@ -1031,6 +1050,7 @@ void LeanHeap::do_full_collection_internal(bool clear_all_soft_refs,
 
   log_info(gc, heap)("Lean Full: %zuM(%zuM)->%zuM(%zuM)",
                      used_before / M, cap_before / M, used() / M, capacity() / M);
+  MetaspaceUtils::print_metaspace_change(prev_meta_stats);
   MemoryService::track_memory_usage();
   gc_epilogue();
 }
@@ -1043,7 +1063,8 @@ void LeanHeap::do_idle_full_collection() {
 }
 
 void LeanHeap::service_tick() {
-  if (CollectedHeap::is_shutting_down() || SafepointSynchronize::is_at_safepoint()) {
+  if ((_service_thread != nullptr && _service_thread->should_terminate()) ||
+      SafepointSynchronize::is_at_safepoint()) {
     return;
   }
 
@@ -1062,6 +1083,9 @@ void LeanHeap::service_tick() {
       size_t cur_young;
       {
         MutexLocker ml(Heap_lock);
+        if (CollectedHeap::is_shutting_down()) {
+          return;
+        }
         gc_count_before = total_collections();
         cur_old = _old_space->used();
         cur_young = nursery_used();
@@ -1082,10 +1106,16 @@ void LeanHeap::service_tick() {
   // 2. Post-shrink native C-heap trim (glibc malloc_trim(0)) safely outside safepoints.
   if (_trim_native_requested.load_relaxed() &&
       os::can_trim_native_heap() &&
-      !CollectedHeap::is_shutting_down() &&
+      (_service_thread == nullptr || !_service_thread->should_terminate()) &&
       !SafepointSynchronize::is_at_safepoint()) {
     jlong since_trim_ms = (now_ns - _last_native_trim_ns) / NANOSECS_PER_MILLISEC;
     if (_idle_gc_done.load_relaxed() || since_trim_ms >= 2000) {
+      {
+        MutexLocker ml(Heap_lock);
+        if (CollectedHeap::is_shutting_down()) {
+          return;
+        }
+      }
       _trim_native_requested.store_relaxed(false);
       _last_native_trim_ns = now_ns;
       os::trim_native_heap();
@@ -1112,16 +1142,22 @@ HeapWord* LeanHeap::satisfy_failed_allocation(size_t word_size, bool is_tlab) {
   if (should_do_minor_gc(word_size, is_tlab)) {
     do_minor_collection(clear_soft);
     HeapWord* res = _eden_space->allocate(word_size);
+    if (res == nullptr && !is_tlab && req_bytes <= humongous_threshold_bytes()) {
+      size_t needed_eden = _eden_space->used() + req_bytes;
+      if (needed_eden <= _eden_max_bytes && resize_eden_to(MAX2(_eden_target_bytes, needed_eden))) {
+        res = _eden_space->allocate(word_size);
+      }
+    }
     if (res != nullptr) {
       return res;
     }
   }
 
-  size_t extra_old = (!is_tlab && req_bytes > _eden_space->capacity() / 2) ? req_bytes : 0;
+  size_t extra_old = (!is_tlab && req_bytes > humongous_threshold_bytes()) ? req_bytes : 0;
   do_full_collection_internal(clear_soft, false /* force_full_compact */, extra_old);
 
   HeapWord* res = nullptr;
-  if (is_tlab || req_bytes <= _eden_space->capacity() / 2) {
+  if (is_tlab || req_bytes <= humongous_threshold_bytes()) {
     res = _eden_space->allocate(word_size);
     if (res == nullptr && !is_tlab) {
       res = allocate_in_old_locked(word_size, true);
@@ -1138,7 +1174,7 @@ HeapWord* LeanHeap::satisfy_failed_allocation(size_t word_size, bool is_tlab) {
   if (is_tlab) {
     res = _eden_space->allocate(word_size);
   } else {
-    if (req_bytes <= _eden_space->capacity() / 2) {
+    if (req_bytes <= humongous_threshold_bytes()) {
       res = _eden_space->allocate(word_size);
     }
     if (res == nullptr) {
@@ -1150,9 +1186,14 @@ HeapWord* LeanHeap::satisfy_failed_allocation(size_t word_size, bool is_tlab) {
 
 void LeanHeap::collect_at_safepoint(bool full) {
   bool clear_soft = GCCause::should_clear_all_soft_refs(_gc_cause);
-  if (!full && should_do_minor_gc(1, true)) {
-    do_minor_collection(clear_soft);
-    return;
+  if (!full) {
+    bool force_young = (_gc_cause == GCCause::_wb_young_gc) &&
+                       _to_space->is_empty() &&
+                       (_old_space->free() + _old_vs.uncommitted_size() >= nursery_used());
+    if (force_young || should_do_minor_gc(1, true)) {
+      do_minor_collection(clear_soft);
+      return;
+    }
   }
   do_full_collection_internal(clear_soft, true /* force_full_compact */, 0);
 }
@@ -1198,10 +1239,92 @@ void LeanHeap::object_iterate(ObjectClosure* cl) {
   _old_space->object_iterate(cl);
 }
 
+class LeanVerifyRefsClosure : public BasicOopIterateClosure {
+  const LeanHeap*      _heap;
+  const LeanCardTable* _card_table;
+  HeapWord*            _cur_obj;
+  bool                 _check_cards;
+  bool                 _is_obj_array;
+
+  template <typename T>
+  void check_field(T* p) {
+    T heap_oop = RawAccess<>::oop_load(p);
+    if (!CompressedOops::is_null(heap_oop)) {
+      oop target = CompressedOops::decode_not_null(heap_oop);
+      guarantee(_heap->is_in(target),
+                "Object " PTR_FORMAT " field " PTR_FORMAT " points to invalid oop " PTR_FORMAT,
+                p2i(_cur_obj), p2i(p), p2i(target));
+      if (_check_cards && _heap->is_in_young(target)) {
+        const bool field_card_dirty = !_card_table->is_clean(_card_table->byte_for(p));
+        const bool obj_card_dirty   = !_is_obj_array &&
+                                      !_card_table->is_clean(_card_table->byte_for(_cur_obj));
+        guarantee(field_card_dirty || obj_card_dirty,
+                  "Clean card for old->young reference in %s " PTR_FORMAT " field " PTR_FORMAT " -> " PTR_FORMAT,
+                  _is_obj_array ? "objArray" : "instance", p2i(_cur_obj), p2i(p), p2i(target));
+      }
+    }
+  }
+public:
+  LeanVerifyRefsClosure(const LeanHeap* heap, const LeanCardTable* ct, bool check_cards)
+    : _heap(heap), _card_table(ct), _cur_obj(nullptr), _check_cards(check_cards), _is_obj_array(false) {}
+
+  void set_current_object(HeapWord* addr, oop obj) {
+    _cur_obj = addr;
+    _is_obj_array = obj->is_objArray();
+  }
+
+  void do_oop(oop* p) override       { check_field(p); }
+  void do_oop(narrowOop* p) override { check_field(p); }
+};
+
+static void verify_young_space_refs(const LeanHeap* heap, ContiguousSpace* space) {
+  LeanVerifyRefsClosure verify_young(heap, heap->card_table(), false /* check_cards */);
+  HeapWord* cur = space->bottom();
+  HeapWord* top = space->top();
+  while (cur < top) {
+    oop obj = cast_to_oop(cur);
+    size_t sz = obj->size();
+    if (!obj->is_typeArray()) {
+      verify_young.set_current_object(cur, obj);
+      obj->oop_iterate(&verify_young);
+    }
+    cur += sz;
+  }
+}
+
 void LeanHeap::verify(VerifyOption option) {
+  guarantee(_to_space->is_empty(), "LeanGC to-space must be empty outside minor GC");
   _old_space->verify();
   _eden_space->verify();
   _from_space->verify();
+
+  verify_young_space_refs(this, _eden_space);
+  verify_young_space_refs(this, _from_space);
+
+  // Verify Old-space BOT accuracy and Old->Young CardTable invariant.
+  LeanVerifyRefsClosure verify_old(this, _card_table, true /* check_cards */);
+  HeapWord* cur = _old_space->bottom();
+  HeapWord* top = _old_space->top();
+  const size_t card_words = CardTable::card_size_in_words();
+  while (cur < top) {
+    oop obj = cast_to_oop(cur);
+    size_t sz = obj->size();
+    HeapWord* next = cur + sz;
+
+    HeapWord* first_card = align_up(cur, card_words * HeapWordSize);
+    for (HeapWord* card_addr = first_card; card_addr < next; card_addr += card_words) {
+      HeapWord* bot_start = old_block_start(card_addr);
+      guarantee(bot_start == cur,
+                "BOT mismatch for card " PTR_FORMAT ": expected " PTR_FORMAT ", got " PTR_FORMAT,
+                p2i(card_addr), p2i(cur), p2i(bot_start));
+    }
+
+    if (!obj->is_typeArray()) {
+      verify_old.set_current_object(cur, obj);
+      obj->oop_iterate(&verify_old);
+    }
+    cur = next;
+  }
 }
 
 void LeanHeap::print_heap_on(outputStream* st) const {
@@ -1263,7 +1386,11 @@ GrowableArray<MemoryPool*> LeanHeap::memory_pools() {
 
 HeapWord* LeanHeap::allocate_loaded_archive_space(size_t word_size) {
   MutexLocker ml(Heap_lock);
-  return allocate_in_old_locked(word_size, true /* allow_expand */);
+  HeapWord* res = allocate_in_old_locked(word_size, true /* allow_expand */);
+  if (res != nullptr) {
+    _old_gc_threshold = MAX2(_old_gc_threshold, compute_desired_old_bytes(_old_space->used(), 0));
+  }
+  return res;
 }
 
 void LeanHeap::complete_loaded_archive_space(MemRegion archive_space) {
