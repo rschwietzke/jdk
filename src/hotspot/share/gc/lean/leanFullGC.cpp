@@ -35,32 +35,46 @@
 #include "gc/shared/gcTrace.hpp"
 #include "gc/shared/gcTraceTime.inline.hpp"
 #include "gc/shared/oopStorageSet.inline.hpp"
+#include "gc/shared/oopStorageSetParState.inline.hpp"
 #include "gc/shared/preservedMarks.inline.hpp"
 #include "gc/shared/referenceProcessorPhaseTimes.hpp"
 #include "gc/shared/space.hpp"
-#include "gc/shared/weakProcessor.hpp"
+#include "gc/shared/taskqueue.inline.hpp"
+#include "gc/shared/taskTerminator.hpp"
+#include "gc/shared/weakProcessor.inline.hpp"
+#include "gc/shared/workerThread.hpp"
 #include "memory/iterator.inline.hpp"
 #include "memory/metaspaceUtils.hpp"
+#include "memory/resourceArea.hpp"
 #include "memory/universe.hpp"
 #include "oops/access.inline.hpp"
 #include "oops/compressedOops.inline.hpp"
 #include "oops/markWord.hpp"
 #include "oops/objArrayKlass.inline.hpp"
 #include "oops/oop.inline.hpp"
+#include "runtime/atomic.hpp"
 #include "runtime/prefetch.inline.hpp"
 #include "runtime/threads.hpp"
 #include "utilities/copy.hpp"
+#include "utilities/growableArray.hpp"
 #include "utilities/stack.inline.hpp"
 
-Stack<oop, mtGC>          LeanFullGC::_marking_stack;
-Stack<ObjArrayTask, mtGC> LeanFullGC::_objarray_stack;
-PreservedMarksSet         LeanFullGC::_preserved_marks_set(false /* in_c_heap */);
-size_t                    LeanFullGC::_live_words = 0;
+Stack<oop, mtGC>             LeanFullGC::_marking_stack;
+Stack<ObjArrayTask, mtGC>    LeanFullGC::_objarray_stack;
+PreservedMarksSet            LeanFullGC::_preserved_marks_set(false /* in_c_heap */);
+size_t                       LeanFullGC::_live_words = 0;
 
-AlwaysTrueClosure         LeanFullGC::_always_true_closure;
-ReferenceProcessor*       LeanFullGC::_ref_processor = nullptr;
-STWGCTimer*               LeanFullGC::_gc_timer = nullptr;
-SerialOldTracer*          LeanFullGC::_gc_tracer = nullptr;
+AlwaysTrueClosure            LeanFullGC::_always_true_closure;
+ReferenceProcessor*          LeanFullGC::_ref_processor = nullptr;
+STWGCTimer*                  LeanFullGC::_gc_timer = nullptr;
+SerialOldTracer*             LeanFullGC::_gc_tracer = nullptr;
+
+WorkerThreads*               LeanFullGC::_workers = nullptr;
+uint                         LeanFullGC::_max_workers = 1;
+LeanMarkTaskQueueSet*        LeanFullGC::_task_queues = nullptr;
+LeanMarkTaskQueue**          LeanFullGC::_worker_queues = nullptr;
+LeanObjArrayStack*           LeanFullGC::_worker_objarray_stacks = nullptr;
+size_t*                      LeanFullGC::_worker_live_words = nullptr;
 
 LeanFullGC::FollowRootClosure  LeanFullGC::follow_root_closure;
 LeanFullGC::FollowStackClosure LeanFullGC::follow_stack_closure;
@@ -71,6 +85,10 @@ LeanMarkAndPushClosure   LeanFullGC::mark_and_push_closure(ClassLoaderData::_cla
 CLDToOopClosure          LeanFullGC::follow_cld_closure(&mark_and_push_closure, ClassLoaderData::_claim_stw_fullgc_mark);
 LeanAdjustPointerClosure LeanFullGC::adjust_pointer_closure;
 CLDToOopClosure          LeanFullGC::adjust_cld_closure(&adjust_pointer_closure, ClassLoaderData::_claim_stw_fullgc_adjust);
+
+// ---------------------------------------------------------------------------
+// Serial & Parallel Reference Processing Proxy Tasks
+// ---------------------------------------------------------------------------
 
 class LeanRefProcProxyTask : public RefProcProxyTask {
   BoolObjectClosure& _is_alive;
@@ -89,8 +107,204 @@ public:
   }
 };
 
+class LeanParallelMarkClosure : public ClaimMetadataVisitingOopIterateClosure {
+  uint               _worker_id;
+  LeanMarkTaskQueue* _queue;
+  LeanObjArrayStack* _objarray_stack;
+  PreservedMarks*    _preserved_marks;
+  size_t             _live_words;
+
+public:
+  LeanParallelMarkClosure(uint worker_id, ReferenceDiscoverer* rd)
+    : ClaimMetadataVisitingOopIterateClosure(ClassLoaderData::_claim_stw_fullgc_mark, rd),
+      _worker_id(worker_id),
+      _queue(LeanFullGC::worker_queue(worker_id)),
+      _objarray_stack(LeanFullGC::worker_objarray_stack(worker_id)),
+      _preserved_marks(LeanFullGC::preserved_marks_set()->get(worker_id)),
+      _live_words(0) {}
+
+  inline bool try_mark_object(oop obj) {
+    markWord cur = obj->mark();
+    if (cur.is_marked()) {
+      return false;
+    }
+    do {
+      markWord new_mark = obj->prototype_mark().set_marked();
+      markWord prev = obj->cas_set_mark(new_mark, cur, memory_order_relaxed);
+      if (prev == cur) {
+        _live_words += obj->size();
+        ContinuationGCSupport::transform_stack_chunk(obj);
+        if (obj->mark_must_be_preserved(cur)) {
+          _preserved_marks->push_always(obj, cur);
+        }
+        return true;
+      }
+      cur = prev;
+    } while (!cur.is_marked());
+    return false;
+  }
+
+  inline void mark_and_push_obj(oop obj) {
+    if (try_mark_object(obj)) {
+      _queue->push(obj);
+    }
+  }
+
+  template <typename T>
+  inline void do_oop_work(T* p) {
+    T heap_oop = RawAccess<>::oop_load(p);
+    if (!CompressedOops::is_null(heap_oop)) {
+      oop obj = CompressedOops::decode_not_null(heap_oop);
+      mark_and_push_obj(obj);
+    }
+  }
+
+  void do_oop(oop* p) override       { do_oop_work(p); }
+  void do_oop(narrowOop* p) override { do_oop_work(p); }
+
+  inline void follow_object(oop obj) {
+    assert(obj->is_gc_marked(), "should be marked");
+    if (obj->is_array_with_oops()) {
+      objArrayOop array = (objArrayOop)obj;
+      do_klass(array->klass());
+      const int len = array->length();
+      if (len > 0) {
+        const int stride = MIN2(len, (int)ObjArrayMarkingStride);
+        array->oop_iterate_elements_range(this, 0, stride);
+        if (stride < len) {
+          _objarray_stack->push(ObjArrayTask(array, stride));
+        }
+      }
+    } else {
+      // Pass concrete `this` so HotSpot Devirtualizer inlines do_oop_work.
+      obj->oop_iterate(this);
+    }
+  }
+
+  void drain_local() {
+    do {
+      oop obj = nullptr;
+      while (_queue->pop_overflow(obj) || _queue->pop_local(obj)) {
+        follow_object(obj);
+      }
+      if (!_objarray_stack->is_empty()) {
+        ObjArrayTask task = _objarray_stack->pop();
+        objArrayOop array = objArrayOop(task.obj());
+        const int len = array->length();
+        const int beg = task.index();
+        const int end = beg + MIN2(len - beg, (int)ObjArrayMarkingStride);
+        array->oop_iterate_elements_range(this, beg, end);
+        if (end < len) {
+          _objarray_stack->push(ObjArrayTask(array, end));
+        }
+      }
+    } while (!_queue->is_empty() || !_objarray_stack->is_empty());
+  }
+
+  void flush_live_words() {
+    if (_live_words > 0) {
+      LeanFullGC::add_worker_live_words(_worker_id, _live_words);
+      _live_words = 0;
+    }
+  }
+};
+
+class LeanParallelRefProcProxyTask : public RefProcProxyTask {
+  class ParKeepAliveClosure : public OopClosure {
+    LeanParallelMarkClosure* _mark_cl;
+  public:
+    explicit ParKeepAliveClosure(LeanParallelMarkClosure* mark_cl) : _mark_cl(mark_cl) {}
+    template <typename T>
+    void do_oop_work(T* p) {
+      _mark_cl->do_oop_work(p);
+    }
+    void do_oop(oop* p) override       { do_oop_work(p); }
+    void do_oop(narrowOop* p) override { do_oop_work(p); }
+  };
+
+  class ParCompleteGCClosure : public VoidClosure {
+    LeanParallelMarkClosure* _mark_cl;
+  public:
+    explicit ParCompleteGCClosure(LeanParallelMarkClosure* mark_cl) : _mark_cl(mark_cl) {}
+    void do_void() override {
+      _mark_cl->drain_local();
+    }
+  };
+
+public:
+  explicit LeanParallelRefProcProxyTask(uint max_workers)
+    : RefProcProxyTask("LeanParallelRefProcProxyTask", max_workers) {}
+
+  void work(uint worker_id) override {
+    ResourceMark rm;
+    LeanParallelMarkClosure mark_cl(worker_id, LeanFullGC::ref_processor());
+    ParKeepAliveClosure keep_alive(&mark_cl);
+    ParCompleteGCClosure complete_gc(&mark_cl);
+    BarrierEnqueueDiscoveredFieldClosure enqueue;
+    _rp_task->rp_work(worker_id, &LeanFullGC::is_alive, &keep_alive, &enqueue, &complete_gc);
+    mark_cl.flush_live_words();
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Parallel Phase 1 Mark Task
+// ---------------------------------------------------------------------------
+
+class LeanParallelMarkTask : public WorkerTask {
+  OopStorageSetStrongParState<false, false> _strong_roots_par_state;
+  TaskTerminator                            _terminator;
+public:
+  explicit LeanParallelMarkTask(uint n_workers)
+    : WorkerTask("Lean Parallel Mark"),
+      _strong_roots_par_state(),
+      _terminator(n_workers, LeanFullGC::task_queues()) {}
+
+  void work(uint worker_id) override {
+    ResourceMark rm;
+    LeanParallelMarkClosure mark_cl(worker_id, LeanFullGC::ref_processor());
+    CLDToOopClosure cld_cl(&mark_cl, ClassLoaderData::_claim_stw_fullgc_mark);
+    MarkingNMethodClosure mark_code_cl(&mark_cl);
+
+    // 1. Strong CLDs (parallel-safe via atomic CLD claim)
+    ClassLoaderDataGraph::always_strong_cld_do(&cld_cl);
+
+    // 2. Java threads and active nmethods (parallel-safe via ThreadsClaimTokenScope)
+    Threads::possibly_parallel_oops_do(true, &mark_cl, &mark_code_cl);
+
+    // 3. VM strong OopStorage roots (parallel-safe)
+    _strong_roots_par_state.oops_do(&mark_cl);
+
+    // Drain local queue and steal work until all workers terminate.
+    LeanMarkTaskQueueSet* qset = LeanFullGC::task_queues();
+    while (true) {
+      mark_cl.drain_local();
+      oop stolen = nullptr;
+      if (qset->steal(worker_id, stolen)) {
+        mark_cl.follow_object(stolen);
+        continue;
+      }
+      if (_terminator.offer_termination()) {
+        break;
+      }
+    }
+
+    mark_cl.flush_live_words();
+  }
+};
+
+// ---------------------------------------------------------------------------
+// Compacter (Phase 2 records 256 KiB object-aligned chunks for parallel Phase 3)
+// ---------------------------------------------------------------------------
+
+struct LeanPhase3Chunk {
+  uint      space_idx;
+  HeapWord* start;
+  HeapWord* end;
+};
+
 class LeanCompacter {
   static constexpr uint num_spaces = 3;
+  static constexpr size_t Phase3ChunkWords = (256 * K) / HeapWordSize;
 
   struct CompactionSpace {
     ContiguousSpace* _space;
@@ -104,11 +318,13 @@ class LeanCompacter {
     }
   };
 
-  CompactionSpace       _spaces[num_spaces];
-  uint                  _index;
-  LeanBlockOffsetTable* _old_bot;
-  size_t                _allowed_dead_prefix_words;
-  bool                  _dense_prefix_active;
+  CompactionSpace               _spaces[num_spaces];
+  uint                          _index;
+  LeanBlockOffsetTable*         _old_bot;
+  size_t                        _allowed_dead_prefix_words;
+  bool                          _dense_prefix_active;
+  bool                          _record_chunks;
+  GrowableArray<LeanPhase3Chunk>* _chunks;
 
   HeapWord* alloc(size_t words) {
     while (true) {
@@ -179,11 +395,16 @@ class LeanCompacter {
   }
 
 public:
-  LeanCompacter(LeanHeap* heap, size_t live_words, bool force_full_compact) :
+  LeanCompacter(LeanHeap* heap,
+                size_t live_words,
+                bool force_full_compact,
+                GrowableArray<LeanPhase3Chunk>* chunks) :
     _index(0),
     _old_bot(heap->old_bot()),
     _allowed_dead_prefix_words(0),
-    _dense_prefix_active(false) {
+    _dense_prefix_active(false),
+    _record_chunks(chunks != nullptr),
+    _chunks(chunks) {
     _spaces[0].init(heap->old_space());
     _spaces[1].init(heap->eden_space());
     _spaces[2].init(heap->from_space());
@@ -199,6 +420,10 @@ public:
     }
   }
 
+  HeapWord* first_dead(uint space_idx) const {
+    return _spaces[space_idx]._first_dead;
+  }
+
   void phase2_calculate_new_addr() {
     for (uint i = 0; i < num_spaces; ++i) {
       ContiguousSpace* space = _spaces[i]._space;
@@ -206,7 +431,16 @@ public:
       HeapWord* top = space->top();
       bool record_first_dead_done = false;
 
+      HeapWord* chunk_start = cur_addr;
+      HeapWord* next_chunk_boundary = cur_addr + Phase3ChunkWords;
+
       while (cur_addr < top) {
+        if (_record_chunks && cur_addr >= next_chunk_boundary) {
+          _chunks->append({i, chunk_start, cur_addr});
+          chunk_start = cur_addr;
+          next_chunk_boundary = cur_addr + Phase3ChunkWords;
+        }
+
         oop obj = cast_to_oop(cur_addr);
         size_t obj_size = obj->size();
         if (obj->is_gc_marked()) {
@@ -226,28 +460,34 @@ public:
         }
       }
 
+      if (_record_chunks && chunk_start < top) {
+        _chunks->append({i, chunk_start, top});
+      }
+
       if (!record_first_dead_done) {
         _spaces[i]._first_dead = top;
       }
     }
   }
 
-  void phase3_adjust_pointers() {
+  void adjust_range(uint space_idx, HeapWord* start, HeapWord* end) const {
+    HeapWord* cur_addr = start;
+    HeapWord* const fd = _spaces[space_idx]._first_dead;
+    while (cur_addr < end) {
+      if (cur_addr < fd || cast_to_oop(cur_addr)->is_gc_marked()) {
+        size_t size = cast_to_oop(cur_addr)->oop_iterate_size(&LeanFullGC::adjust_pointer_closure);
+        cur_addr += size;
+      } else {
+        assert(*(HeapWord**)cur_addr > cur_addr, "forward progress");
+        cur_addr = *(HeapWord**)cur_addr;
+      }
+    }
+  }
+
+  void phase3_adjust_pointers_serial() {
     for (uint i = 0; i < num_spaces; ++i) {
       ContiguousSpace* space = _spaces[i]._space;
-      HeapWord* cur_addr = space->bottom();
-      HeapWord* const top = space->top();
-      HeapWord* const first_dead = _spaces[i]._first_dead;
-
-      while (cur_addr < top) {
-        if (cur_addr < first_dead || cast_to_oop(cur_addr)->is_gc_marked()) {
-          size_t size = cast_to_oop(cur_addr)->oop_iterate_size(&LeanFullGC::adjust_pointer_closure);
-          cur_addr += size;
-        } else {
-          assert(*(HeapWord**)cur_addr > cur_addr, "forward progress");
-          cur_addr = *(HeapWord**)cur_addr;
-        }
-      }
+      adjust_range(i, space->bottom(), space->top());
     }
   }
 
@@ -280,11 +520,98 @@ public:
   }
 };
 
-void LeanFullGC::initialize() {
+// ---------------------------------------------------------------------------
+// Parallel Phase 3 Adjust Task
+// ---------------------------------------------------------------------------
+
+class LeanParallelAdjustTask : public WorkerTask {
+  const LeanCompacter*                  _compacter;
+  const GrowableArray<LeanPhase3Chunk>* _chunks;
+  Atomic<size_t>                        _next_chunk;
+  Atomic<bool>                          _code_cache_claimed;
+  OopStorageSetStrongParState<false, false> _strong_roots_par_state;
+  WeakProcessor::Task                   _weak_proc_task;
+
+public:
+  LeanParallelAdjustTask(uint n_workers,
+                         const LeanCompacter* compacter,
+                         const GrowableArray<LeanPhase3Chunk>* chunks)
+    : WorkerTask("Lean Parallel Adjust"),
+      _compacter(compacter),
+      _chunks(chunks),
+      _next_chunk(0),
+      _code_cache_claimed(false),
+      _strong_roots_par_state(),
+      _weak_proc_task(n_workers) {}
+
+  void work(uint worker_id) override {
+    ResourceMark rm;
+
+    // 1. Per-worker preserved marks
+    LeanFullGC::preserved_marks_set()->get(worker_id)->adjust_during_full_gc();
+
+    // 2. Weak roots in parallel
+    {
+      AlwaysTrueClosure always_alive;
+      _weak_proc_task.work(worker_id, &always_alive, &LeanFullGC::adjust_pointer_closure);
+    }
+
+    // 3. CLDs in parallel
+    CLDToOopClosure adjust_cld(&LeanFullGC::adjust_pointer_closure, ClassLoaderData::_claim_stw_fullgc_adjust);
+    ClassLoaderDataGraph::cld_do(&adjust_cld);
+
+    // 4. Thread stacks in parallel
+    Threads::possibly_parallel_oops_do(true, &LeanFullGC::adjust_pointer_closure, nullptr);
+
+    // 5. CodeCache nmethods (claimed once)
+    if (_code_cache_claimed.compare_set(false, true)) {
+      NMethodToOopClosure nmethod_cl(&LeanFullGC::adjust_pointer_closure, NMethodToOopClosure::FixRelocations);
+      CodeCache::nmethods_do(&nmethod_cl);
+    }
+
+    // 6. Strong VM OopStorage roots in parallel
+    _strong_roots_par_state.oops_do(&LeanFullGC::adjust_pointer_closure);
+
+    // 7. Heap object chunks dynamically load-balanced across workers
+    const size_t total = (size_t)_chunks->length();
+    while (true) {
+      size_t idx = _next_chunk.fetch_then_add(1u);
+      if (idx >= total) {
+        break;
+      }
+      const LeanPhase3Chunk& c = _chunks->at((int)idx);
+      _compacter->adjust_range(c.space_idx, c.start, c.end);
+    }
+  }
+};
+
+// ---------------------------------------------------------------------------
+// LeanFullGC implementation
+// ---------------------------------------------------------------------------
+
+void LeanFullGC::initialize(WorkerThreads* workers) {
+  _workers = workers;
+  _max_workers = (workers != nullptr) ? workers->max_workers() : 1;
+
   _gc_timer = new STWGCTimer();
   _gc_tracer = new SerialOldTracer();
-  _ref_processor = new ReferenceProcessor(&_always_true_closure);
+  _ref_processor = new ReferenceProcessor(&_always_true_closure,
+                                          _max_workers /* mt_processing_degree */,
+                                          _max_workers /* mt_discovery_degree */);
   mark_and_push_closure.set_ref_discoverer(_ref_processor);
+
+  if (_max_workers > 1) {
+    _task_queues = new LeanMarkTaskQueueSet(_max_workers);
+    _worker_queues = NEW_C_HEAP_ARRAY(LeanMarkTaskQueue*, _max_workers, mtGC);
+    _worker_objarray_stacks = NEW_C_HEAP_ARRAY(LeanObjArrayStack, _max_workers, mtGC);
+    _worker_live_words = NEW_C_HEAP_ARRAY(size_t, _max_workers, mtGC);
+    for (uint i = 0; i < _max_workers; ++i) {
+      _worker_queues[i] = new LeanMarkTaskQueue();
+      _task_queues->register_queue(i, _worker_queues[i]);
+      ::new (&_worker_objarray_stacks[i]) LeanObjArrayStack();
+      _worker_live_words[i] = 0;
+    }
+  }
 }
 
 void LeanFullGC::push_objarray(objArrayOop obj, size_t index) {
@@ -339,7 +666,7 @@ void LeanFullGC::mark_object(oop obj) {
   obj->set_mark(obj->prototype_mark().set_marked());
   ContinuationGCSupport::transform_stack_chunk(obj);
   if (obj->mark_must_be_preserved(mark)) {
-    _preserved_marks_set.get()->push_always(obj, mark);
+    _preserved_marks_set.get(0)->push_always(obj, mark);
   }
 }
 
@@ -398,11 +725,28 @@ template <class T> void LeanFullGC::KeepAliveClosure::do_oop_work(T* p) {
 void LeanFullGC::KeepAliveClosure::do_oop(oop* p)       { do_oop_work(p); }
 void LeanFullGC::KeepAliveClosure::do_oop(narrowOop* p) { do_oop_work(p); }
 
-void LeanFullGC::phase1_mark(bool clear_all_softrefs) {
+void LeanFullGC::phase1_class_unloading() {
+  LeanHeap* heap = LeanHeap::heap();
+  ClassUnloadingContext* ctx = ClassUnloadingContext::context();
+  bool unloading_occurred;
+  {
+    CodeCache::UnlinkingScope scope(&is_alive);
+    unloading_occurred = SystemDictionary::do_unloading(_gc_timer);
+    CodeCache::do_unloading(unloading_occurred);
+  }
+  ctx->purge_nmethods();
+  heap->prune_unlinked_nmethods();
+  ctx->free_nmethods();
+  Klass::clean_weak_klass_links(unloading_occurred);
+
+  _gc_tracer->report_object_count_after_gc(&is_alive, nullptr);
+}
+
+void LeanFullGC::phase1_mark_serial(bool clear_all_softrefs) {
   GCTraceTime(Debug, gc, phases) tm("Phase 1: Mark live objects", _gc_timer);
 
-  LeanHeap* heap = LeanHeap::heap();
   ClassLoaderDataGraph::verify_claimed_marks_cleared(ClassLoaderData::_claim_stw_fullgc_mark);
+  _ref_processor->set_mt_discovery(false);
   _ref_processor->start_discovery(clear_all_softrefs);
 
   ClassLoaderDataGraph::always_strong_cld_do(&follow_cld_closure);
@@ -421,24 +765,45 @@ void LeanFullGC::phase1_mark(bool clear_all_softrefs) {
   }
 
   CodeCache::on_gc_marking_cycle_finish();
-
   WeakProcessor::weak_oops_do(&is_alive, &do_nothing_cl);
+  phase1_class_unloading();
+}
 
-  {
-    ClassUnloadingContext* ctx = ClassUnloadingContext::context();
-    bool unloading_occurred;
-    {
-      CodeCache::UnlinkingScope scope(&is_alive);
-      unloading_occurred = SystemDictionary::do_unloading(_gc_timer);
-      CodeCache::do_unloading(unloading_occurred);
-    }
-    ctx->purge_nmethods();
-    heap->prune_unlinked_nmethods();
-    ctx->free_nmethods();
-    Klass::clean_weak_klass_links(unloading_occurred);
+void LeanFullGC::phase1_mark_parallel(bool clear_all_softrefs) {
+  GCTraceTime(Debug, gc, phases) tm("Phase 1: Mark live objects", _gc_timer);
+
+  uint n_workers = _workers->active_workers();
+  for (uint i = 0; i < n_workers; ++i) {
+    _worker_live_words[i] = 0;
   }
 
-  _gc_tracer->report_object_count_after_gc(&is_alive, nullptr);
+  ClassLoaderDataGraph::verify_claimed_marks_cleared(ClassLoaderData::_claim_stw_fullgc_mark);
+  _ref_processor->set_mt_discovery(true);
+  _ref_processor->start_discovery(clear_all_softrefs);
+
+  {
+    NMethodMarkingScope nmethod_marking_scope;
+    ThreadsClaimTokenScope threads_claim_scope;
+    LeanParallelMarkTask mark_task(n_workers);
+    _workers->run_task(&mark_task, n_workers);
+  }
+
+  {
+    ReferenceProcessorPhaseTimes pt(_gc_timer, _ref_processor->max_num_queues());
+    LeanParallelRefProcProxyTask task(n_workers);
+    const ReferenceProcessorStats& stats = _ref_processor->process_discovered_references(task, _workers, pt);
+    _gc_tracer->report_gc_reference_stats(stats);
+  }
+
+  CodeCache::on_gc_marking_cycle_finish();
+  WeakProcessor::weak_oops_do(_workers, &is_alive, &do_nothing_cl, 1);
+  phase1_class_unloading();
+
+  _live_words = 0;
+  for (uint i = 0; i < n_workers; ++i) {
+    _live_words += _worker_live_words[i];
+    _worker_objarray_stacks[i].clear(true);
+  }
 }
 
 void LeanFullGC::invoke_at_safepoint(bool clear_all_softrefs, bool force_full_compact) {
@@ -449,18 +814,25 @@ void LeanFullGC::invoke_at_safepoint(bool clear_all_softrefs, bool force_full_co
 
   MemRegion prev_old_used = heap->old_space()->used_region();
 
+  const bool use_parallel = (_workers != nullptr && _workers->active_workers() > 1);
+  const uint n_workers = use_parallel ? _workers->active_workers() : 1;
+
   _live_words = 0;
-  _preserved_marks_set.init(1);
+  _preserved_marks_set.init(n_workers);
 
   ClassUnloadingContext ctx(1, false, false);
 
-  phase1_mark(clear_all_softrefs);
+  if (use_parallel) {
+    phase1_mark_parallel(clear_all_softrefs);
+  } else {
+    phase1_mark_serial(clear_all_softrefs);
+  }
 
-  // Ensure old space is large enough to receive all live objects from both
-  // old and nursery so nursery becomes 100% empty after compaction.
   heap->ensure_old_capacity_for_compaction(_live_words);
 
-  LeanCompacter compacter(heap, _live_words, force_full_compact);
+  ResourceMark rm;
+  GrowableArray<LeanPhase3Chunk> chunks;
+  LeanCompacter compacter(heap, _live_words, force_full_compact, use_parallel ? &chunks : nullptr);
 
   {
     GCTraceTime(Debug, gc, phases) tm("Phase 2: Compute new object addresses", _gc_timer);
@@ -475,14 +847,21 @@ void LeanFullGC::invoke_at_safepoint(bool clear_all_softrefs, bool force_full_co
   {
     GCTraceTime(Debug, gc, phases) tm("Phase 3: Adjust pointers", _gc_timer);
     ClassLoaderDataGraph::verify_claimed_marks_cleared(ClassLoaderData::_claim_stw_fullgc_adjust);
-    ClassLoaderDataGraph::cld_do(&adjust_cld_closure);
-    Threads::oops_do(&adjust_pointer_closure, nullptr);
-    NMethodToOopClosure nmethod_cl(&adjust_pointer_closure, NMethodToOopClosure::FixRelocations);
-    CodeCache::nmethods_do(&nmethod_cl);
-    OopStorageSet::strong_oops_do(&adjust_pointer_closure);
-    WeakProcessor::oops_do(&adjust_pointer_closure);
-    _preserved_marks_set.get()->adjust_during_full_gc();
-    compacter.phase3_adjust_pointers();
+
+    if (use_parallel) {
+      ThreadsClaimTokenScope threads_claim_scope;
+      LeanParallelAdjustTask adjust_task(n_workers, &compacter, &chunks);
+      _workers->run_task(&adjust_task, n_workers);
+    } else {
+      ClassLoaderDataGraph::cld_do(&adjust_cld_closure);
+      Threads::oops_do(&adjust_pointer_closure, nullptr);
+      NMethodToOopClosure nmethod_cl(&adjust_pointer_closure, NMethodToOopClosure::FixRelocations);
+      CodeCache::nmethods_do(&nmethod_cl);
+      OopStorageSet::strong_oops_do(&adjust_pointer_closure);
+      WeakProcessor::oops_do(&adjust_pointer_closure);
+      _preserved_marks_set.get(0)->adjust_during_full_gc();
+      compacter.phase3_adjust_pointers_serial();
+    }
   }
 
   {
@@ -493,12 +872,11 @@ void LeanFullGC::invoke_at_safepoint(bool clear_all_softrefs, bool force_full_co
   ClassLoaderDataGraph::purge(true /* at_safepoint */);
   ClassLoaderDataGraph::clear_claimed_marks();
 
-  _preserved_marks_set.restore(nullptr);
+  _preserved_marks_set.restore(_workers);
   _preserved_marks_set.reclaim();
   _marking_stack.clear(true);
   _objarray_stack.clear(true);
 
-  // Re-establish old-to-young card table invariant.
   MemRegion new_old_used = heap->old_space()->used_region();
   if (heap->nursery_used() == 0) {
     MemRegion clear_mr(prev_old_used.start(), MAX2(prev_old_used.end(), new_old_used.end()));

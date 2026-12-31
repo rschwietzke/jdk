@@ -62,6 +62,15 @@
   product(uint, LeanDensePrefixPercent, 2,                                  \
           "Allowed dead space percentage in old-space dense prefix "        \
           "during non-emergency Full GC.")                                  \
-          range(0, 20)
+          range(0, 20)                                                      \
+                                                                            \
+  product(bool, LeanParallelFullGC, true,                                   \
+          "Use parallel worker threads for LeanGC Full GC marking and "     \
+          "pointer adjustment.")                                            \
+                                                                            \
+  product(uint, LeanParallelGCThreads, 0,                                   \
+          "Number of worker threads for LeanParallelFullGC "                \
+          "(0 = auto, capped at 4).")                                       \
+          range(0, INT_MAX)
 
 #endif // SHARE_GC_LEAN_LEAN_GLOBALS_HPP

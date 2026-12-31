@@ -40,6 +40,7 @@
 #include "gc/shared/referenceProcessorPhaseTimes.hpp"
 #include "gc/shared/scavengableNMethods.hpp"
 #include "gc/shared/weakProcessor.hpp"
+#include "gc/shared/workerThread.hpp"
 #include "logging/log.hpp"
 #include "memory/iterator.inline.hpp"
 #include "memory/metaspaceCounters.hpp"
@@ -302,6 +303,7 @@ LeanHeap::LeanHeap() :
   _eden_target_bytes(512 * K),
   _card_table(nullptr),
   _old_bot(nullptr),
+  _workers(nullptr),
   _young_ref_processor(nullptr),
   _minor_gc_timer(nullptr),
   _minor_manager(new GCMemoryManager("Lean Minor")),
@@ -421,6 +423,18 @@ jint LeanHeap::initialize() {
   _old_gc_threshold = _old_vs.committed_size();
   _old_used_at_periodic_check = 0;
 
+  if (LeanParallelFullGC) {
+    uint n = (LeanParallelGCThreads > 0)
+             ? LeanParallelGCThreads
+             : MIN2((uint)os::active_processor_count(), 4u);
+    if (n > 1) {
+      _workers = new WorkerThreads("LeanGC Worker", n);
+      _workers->initialize_workers();
+      _workers->set_active_workers(n);
+      log_info(gc, init)("LeanGC Parallel Full GC: Enabled (%u workers)", n);
+    }
+  }
+
   GCInitLogger::print();
   FullGCForwarding::initialize(_reserved);
 
@@ -431,7 +445,7 @@ void LeanHeap::post_initialize() {
   CollectedHeap::post_initialize();
   _young_ref_discoverer.set_span(_young_reserved);
   _young_ref_processor = new ReferenceProcessor(&_young_ref_discoverer);
-  LeanFullGC::initialize();
+  LeanFullGC::initialize(_workers);
   ScavengableNMethods::initialize(&_lean_is_scavengable);
 }
 
@@ -1091,6 +1105,12 @@ bool LeanHeap::print_location(outputStream* st, void* addr) const {
     return true;
   }
   return false;
+}
+
+void LeanHeap::gc_threads_do(ThreadClosure* tc) const {
+  if (_workers != nullptr) {
+    _workers->threads_do(tc);
+  }
 }
 
 GrowableArray<GCMemoryManager*> LeanHeap::memory_managers() {

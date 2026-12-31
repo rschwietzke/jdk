@@ -31,6 +31,7 @@
 
 class STWGCTimer;
 class SerialOldTracer;
+class WorkerThreads;
 
 class LeanMarkAndPushClosure : public ClaimMetadataVisitingOopIterateClosure {
 public:
@@ -52,6 +53,10 @@ public:
   void do_oop(narrowOop* p) override;
   ReferenceIterationMode reference_iteration_mode() override { return DO_FIELDS; }
 };
+
+typedef OverflowTaskQueue<oop, mtGC, 16384>                  LeanMarkTaskQueue;
+typedef GenericTaskQueueSet<LeanMarkTaskQueue, mtGC>         LeanMarkTaskQueueSet;
+typedef Stack<ObjArrayTask, mtGC>                            LeanObjArrayStack;
 
 class LeanFullGC : AllStatic {
   class FollowRootClosure : public BasicOopIterateClosure {
@@ -87,9 +92,20 @@ class LeanFullGC : AllStatic {
   static STWGCTimer*               _gc_timer;
   static SerialOldTracer*          _gc_tracer;
 
+  // Parallel Full GC state (allocated only when LeanParallelFullGC is enabled)
+  static WorkerThreads*            _workers;
+  static uint                      _max_workers;
+  static LeanMarkTaskQueueSet*     _task_queues;
+  static LeanMarkTaskQueue**       _worker_queues;
+  static LeanObjArrayStack*        _worker_objarray_stacks;
+  static size_t*                   _worker_live_words;
+
   static KeepAliveClosure          keep_alive;
 
-  static void phase1_mark(bool clear_all_softrefs);
+  static void phase1_mark_serial(bool clear_all_softrefs);
+  static void phase1_mark_parallel(bool clear_all_softrefs);
+  static void phase1_class_unloading();
+
   static void mark_object(oop obj);
   template <class T> static inline void follow_root(T* p);
   static inline void push_objarray(objArrayOop obj, size_t index);
@@ -98,7 +114,7 @@ class LeanFullGC : AllStatic {
   static void follow_array_chunk(objArrayOop array, int index);
 
 public:
-  static void initialize();
+  static void initialize(WorkerThreads* workers);
 
   static IsAliveClosure           is_alive;
   static FollowRootClosure        follow_root_closure;
@@ -113,6 +129,15 @@ public:
   static ReferenceProcessor* ref_processor() { return _ref_processor; }
   static STWGCTimer*         gc_timer()      { return _gc_timer; }
   static SerialOldTracer*    gc_tracer()     { return _gc_tracer; }
+
+  // Parallel marking helpers
+  static void add_worker_live_words(uint worker_id, size_t words) {
+    _worker_live_words[worker_id] += words;
+  }
+  static PreservedMarksSet* preserved_marks_set() { return &_preserved_marks_set; }
+  static LeanMarkTaskQueueSet* task_queues()      { return _task_queues; }
+  static LeanMarkTaskQueue* worker_queue(uint id) { return _worker_queues[id]; }
+  static LeanObjArrayStack* worker_objarray_stack(uint id) { return &_worker_objarray_stacks[id]; }
 
   static void follow_stack();
   template <class T> static void mark_and_push(T* p);

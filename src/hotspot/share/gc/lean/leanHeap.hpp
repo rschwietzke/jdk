@@ -30,6 +30,7 @@
 
 class LeanMemoryPool;
 class STWGCTimer;
+class WorkerThreads;
 
 // Young generation layout inside _young_reserved (4 MiB default):
 //   [ surv0 (512K) | surv1 (512K) | eden (dynamic 512K..3M, commits/uncommits at high end) ]
@@ -64,6 +65,7 @@ private:
 
   LeanCardTable*        _card_table;
   LeanBlockOffsetTable* _old_bot;
+  WorkerThreads*        _workers;
 
   SpanSubjectToDiscoveryClosure _young_ref_discoverer;
   ReferenceProcessor*   _young_ref_processor;
@@ -141,6 +143,7 @@ public:
   ContiguousSpace*      old_space() const   { return _old_space; }
   LeanCardTable*        card_table() const  { return _card_table; }
   LeanBlockOffsetTable* old_bot() const     { return _old_bot; }
+  WorkerThreads*        workers() const     { return _workers; }
 
   bool is_in_reserved(const void* p) const { return _reserved.contains(p); }
   bool is_in_young(const void* p) const    { return p < _old_reserved.start(); }
@@ -182,7 +185,7 @@ public:
   void print_heap_on(outputStream* st) const override;
   void print_gc_on(outputStream* st) const override;
   bool print_location(outputStream* st, void* addr) const override;
-  void gc_threads_do(ThreadClosure* tc) const override {}
+  void gc_threads_do(ThreadClosure* tc) const override;
 
   GrowableArray<GCMemoryManager*> memory_managers() override;
   GrowableArray<MemoryPool*> memory_pools() override;
