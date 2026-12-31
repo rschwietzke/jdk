@@ -247,7 +247,12 @@ void RegionHeap::update_os_memory_pressure() {
   uint avail_pct = (uint)MIN2<uint64_t>(100, (uint64_t(avail) * 100) / uint64_t(phys));
   size_t active = _region_manager.active_bytes();
 
-  if (avail_pct < 10 || avail < 128 * M) {
+  // Trigger OS memory pressure only when free host/container RAM is genuinely tight
+  // (avoid false triggers on large hosts that still have gigabytes of free RAM).
+  const bool high_pressure     = (avail < 256 * M) || (avail_pct < 5  && avail < 1 * G);
+  const bool moderate_pressure = (avail < 512 * M) || (avail_pct < 10 && avail < 2 * G);
+
+  if (high_pressure) {
     // High OS/container memory pressure: tighten headroom, cap Young, compact aggressively,
     // and dynamically lower soft-max so RegionGC returns pages before the OS OOM killer fires.
     _effective_headroom_percent = MIN2<uint>(RegionGCHeadroomPercent, 15);
@@ -261,7 +266,7 @@ void RegionHeap::update_os_memory_pressure() {
                         (size_t)(avail / M), (size_t)(phys / M), avail_pct,
                         _effective_headroom_percent, _effective_compact_threshold_percent,
                         _dynamic_young_max_bytes / M, _dynamic_soft_max_bytes / M);
-  } else if (avail_pct < 25 || avail < 256 * M) {
+  } else if (moderate_pressure) {
     // Moderate OS/container memory pressure: keep heap extra lean.
     _effective_headroom_percent = MIN2<uint>(RegionGCHeadroomPercent, 25);
     _effective_compact_threshold_percent = MAX2<uint>(RegionGCCompactThresholdPercent, 85);
