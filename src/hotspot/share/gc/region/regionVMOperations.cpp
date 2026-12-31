@@ -35,6 +35,10 @@ void VM_RegionCollectForAllocation::doit() {
 void VM_RegionGCCollect::doit() {
   RegionHeap* heap = RegionHeap::heap();
   GCCauseSetter gccs(heap, _gc_cause);
+  if (_gc_cause == GCCause::_wb_young_gc && RegionGCGenerational) {
+    heap->collect_minor_at_safepoint();
+    return;
+  }
   bool clear_soft_refs = heap->should_clear_all_soft_refs();
   heap->collect_at_safepoint(clear_soft_refs);
 }

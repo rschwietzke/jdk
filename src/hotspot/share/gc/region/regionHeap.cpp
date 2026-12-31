@@ -1051,7 +1051,6 @@ void RegionHeap::print_heap_on(outputStream* st) const {
                _region_manager.disclaimed_granules(),
                _region_manager.committed_granules(),
                _region_manager.max_granules());
-  MetaspaceUtils::print_on(st);
 }
 
 void RegionHeap::print_gc_on(outputStream* st) const {

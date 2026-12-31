@@ -188,6 +188,10 @@ void RegionArguments::initialize() {
     if (FLAG_IS_DEFAULT(RegionGCHeadroomPercent)) {
       FLAG_SET_ERGO(RegionGCHeadroomPercent, 50);
     }
+    if (!FLAG_IS_DEFAULT(MaxTenuringThreshold) && FLAG_IS_DEFAULT(RegionGCTenuringThreshold)) {
+      uint tt = (uint)clamp<uintx>(MaxTenuringThreshold, 1, 15);
+      FLAG_SET_ERGO(RegionGCTenuringThreshold, tt);
+    }
   }
 
   // RegionGC does not support StringDedup yet.

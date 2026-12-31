@@ -928,6 +928,7 @@ void RegionCollector::collect(bool clear_all_soft_refs) {
 
   size_t used_before = _heap->used();
   size_t cap_before  = _heap->capacity();
+  const MetaspaceCombinedStats pre_metaspace = MetaspaceUtils::get_combined_statistics();
 
   const bool should_verify = _heap->total_collections() >= VerifyGCStartAt;
   if (should_verify && VerifyBeforeGC) {
@@ -998,6 +999,7 @@ void RegionCollector::collect(bool clear_all_soft_refs) {
 
   _heap->update_after_full_gc(live_after);
   MetaspaceGC::compute_new_size();
+  MetaspaceUtils::print_metaspace_change(pre_metaspace);
   _heap->resize_all_tlabs();
   MemoryService::track_memory_usage();
 
