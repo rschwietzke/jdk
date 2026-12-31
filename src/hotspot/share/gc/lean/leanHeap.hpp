@@ -26,14 +26,16 @@
 #include "gc/shared/referenceProcessor.hpp"
 #include "gc/shared/space.hpp"
 #include "memory/virtualspace.hpp"
+#include "runtime/atomic.hpp"
 #include "services/memoryManager.hpp"
 
 class LeanMemoryPool;
+class LeanServiceThread;
 class STWGCTimer;
 class WorkerThreads;
 
-// Young generation layout inside _young_reserved (4 MiB default):
-//   [ surv0 (512K) | surv1 (512K) | eden (dynamic 512K..3M, commits/uncommits at high end) ]
+// Young generation layout inside _young_reserved:
+//   [ surv0 (fixed) | surv1 (fixed) | eden (dynamic, commits/uncommits at high end) ]
 //
 // 1-age survivor policy (encoded purely by address, zero markWord age bits):
 //   - Live objects in eden -> evacuate to _to_space (spill to _old_space if full).
@@ -66,6 +68,7 @@ private:
   LeanCardTable*        _card_table;
   LeanBlockOffsetTable* _old_bot;
   WorkerThreads*        _workers;
+  LeanServiceThread*    _service_thread;
 
   SpanSubjectToDiscoveryClosure _young_ref_discoverer;
   ReferenceProcessor*   _young_ref_processor;
@@ -79,6 +82,10 @@ private:
   jlong                 _last_full_gc_time_ns;
   jlong                 _last_minor_gc_time_ns;
   jlong                 _last_periodic_check_ns;
+  jlong                 _last_native_trim_ns;
+  Atomic<jlong>         _last_gc_activity_ns;
+  Atomic<bool>          _idle_gc_done;
+  Atomic<bool>          _trim_native_requested;
   uint                  _minor_gcs_since_full_gc;
   size_t                _commit_granularity;
   size_t                _old_gc_threshold;
@@ -105,16 +112,20 @@ private:
   void do_minor_collection(bool clear_soft_refs);
   void do_full_collection_internal(bool clear_all_soft_refs,
                                    bool force_full_compact,
-                                   size_t extra_needed_bytes);
+                                   size_t extra_needed_bytes,
+                                   bool is_idle = false);
 
   void gc_prologue();
   void gc_epilogue();
 
   void print_tracing_info() const override {}
-  void stop() override {}
+  void stop() override;
 
 public:
   LeanHeap();
+
+  void service_tick();
+  void do_idle_full_collection();
 
   static LeanHeap* heap();
 

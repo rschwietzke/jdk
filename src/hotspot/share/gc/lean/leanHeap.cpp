@@ -27,6 +27,7 @@
 #include "gc/shared/barrierSetNMethod.hpp"
 #include "gc/shared/cardTableBarrierSet.hpp"
 #include "gc/shared/collectedHeap.inline.hpp"
+#include "gc/shared/concurrentGCThread.hpp"
 #include "gc/shared/continuationGCSupport.inline.hpp"
 #include "gc/shared/fullGCForwarding.hpp"
 #include "gc/shared/gcId.hpp"
@@ -55,6 +56,7 @@
 #include "runtime/mutexLocker.hpp"
 #include "runtime/os.hpp"
 #include "runtime/prefetch.inline.hpp"
+#include "runtime/safepoint.hpp"
 #include "runtime/threads.hpp"
 #include "runtime/vmThread.hpp"
 #include "services/memoryService.hpp"
@@ -286,6 +288,49 @@ public:
 static LeanIsScavengable _lean_is_scavengable;
 
 // ---------------------------------------------------------------------------
+// LeanServiceThread (0% CPU sleeping thread for idle shrink & native trim)
+// ---------------------------------------------------------------------------
+
+class LeanServiceThread : public ConcurrentGCThread {
+  LeanHeap* _heap;
+  Monitor   _monitor;
+
+protected:
+  void run_service() override {
+    while (!should_terminate()) {
+      {
+        MonitorLocker ml(&_monitor, Mutex::_no_safepoint_check_flag);
+        if (should_terminate()) {
+          break;
+        }
+        ml.wait(500);
+      }
+      if (should_terminate()) {
+        break;
+      }
+      if (!is_init_completed()) {
+        continue;
+      }
+      _heap->service_tick();
+    }
+  }
+
+  void stop_service() override {
+    MonitorLocker ml(&_monitor, Mutex::_no_safepoint_check_flag);
+    ml.notify_all();
+  }
+
+public:
+  explicit LeanServiceThread(LeanHeap* heap)
+    : ConcurrentGCThread(),
+      _heap(heap),
+      _monitor(Mutex::nosafepoint, "LeanGCService_lock") {
+    set_name("LeanGC Service");
+    create_and_start();
+  }
+};
+
+// ---------------------------------------------------------------------------
 // LeanHeap implementation
 // ---------------------------------------------------------------------------
 
@@ -304,6 +349,7 @@ LeanHeap::LeanHeap() :
   _card_table(nullptr),
   _old_bot(nullptr),
   _workers(nullptr),
+  _service_thread(nullptr),
   _young_ref_processor(nullptr),
   _minor_gc_timer(nullptr),
   _minor_manager(new GCMemoryManager("Lean Minor")),
@@ -313,6 +359,10 @@ LeanHeap::LeanHeap() :
   _last_full_gc_time_ns(0),
   _last_minor_gc_time_ns(0),
   _last_periodic_check_ns(0),
+  _last_native_trim_ns(0),
+  _last_gc_activity_ns(0),
+  _idle_gc_done(false),
+  _trim_native_requested(false),
   _minor_gcs_since_full_gc(0),
   _commit_granularity(64 * K),
   _old_gc_threshold(1 * M),
@@ -362,7 +412,7 @@ jint LeanHeap::initialize() {
   CardTableBarrierSet* bs = new CardTableBarrierSet(_card_table);
   BarrierSet::set_barrier_set(bs);
 
-  // Partition young: [surv0 | surv1 | dynamic eden]
+  // Partition young: [surv0 | surv1 | dynamic eden] within the same LeanNurseryMaxSize cap.
   if (young_res_bytes >= 8 * M) {
     _survivor_bytes = align_commit((size_t)(1 * M));
   } else if (young_res_bytes >= 4 * M) {
@@ -420,6 +470,8 @@ jint LeanHeap::initialize() {
   _last_full_gc_time_ns = now_ns;
   _last_minor_gc_time_ns = now_ns;
   _last_periodic_check_ns = now_ns;
+  _last_native_trim_ns = now_ns;
+  _last_gc_activity_ns.store_relaxed(now_ns);
   _old_gc_threshold = _old_vs.committed_size();
   _old_used_at_periodic_check = 0;
 
@@ -433,6 +485,12 @@ jint LeanHeap::initialize() {
       _workers->set_active_workers(n);
       log_info(gc, init)("LeanGC Parallel Full GC: Enabled (%u workers)", n);
     }
+  }
+
+  _service_thread = new LeanServiceThread(this);
+  if (_service_thread->osthread() == nullptr) {
+    vm_shutdown_during_initialization("Could not create LeanGC service thread");
+    return JNI_ENOMEM;
   }
 
   GCInitLogger::print();
@@ -828,7 +886,7 @@ bool LeanHeap::should_do_minor_gc(size_t word_size, bool is_tlab) {
   // reclaim any dropped spikes regardless of configured LeanHeadroomPercent.
   if (LeanPeriodicFullGCIntervalMs > 0 &&
       _old_space->used() > 4 * M &&
-      _minor_gcs_since_full_gc >= 4) {
+      _minor_gcs_since_full_gc >= 1) {
     jlong now_ns = os::javaTimeNanos();
     jlong elapsed_ms = (now_ns - _last_periodic_check_ns) / NANOSECS_PER_MILLISEC;
     if (elapsed_ms >= (jlong)LeanPeriodicFullGCIntervalMs) {
@@ -915,6 +973,8 @@ void LeanHeap::do_minor_collection(bool clear_soft_refs) {
   jlong now_ns = os::javaTimeNanos();
   adapt_eden_after_minor_gc(now_ns);
   _last_minor_gc_time_ns = now_ns;
+  _last_gc_activity_ns.store_relaxed(now_ns);
+  _idle_gc_done.store_relaxed(false);
 
   log_info(gc, heap)("Lean Minor: %zuM->%zuM(%zuM) [eden=%zuK,surv=%zuK]",
                      used_before / M, used() / M, capacity() / M,
@@ -925,7 +985,8 @@ void LeanHeap::do_minor_collection(bool clear_soft_refs) {
 
 void LeanHeap::do_full_collection_internal(bool clear_all_soft_refs,
                                            bool force_full_compact,
-                                           size_t extra_needed_bytes) {
+                                           size_t extra_needed_bytes,
+                                           bool is_idle) {
   IsSTWGCActiveMark gc_active_mark;
   SvcGCMarker sgcm(SvcGCMarker::FULL);
   GCIdMark gc_id_mark;
@@ -961,12 +1022,82 @@ void LeanHeap::do_full_collection_internal(bool clear_all_soft_refs,
   jlong now_ns = os::javaTimeNanos();
   _last_full_gc_time_ns = now_ns;
   _last_minor_gc_time_ns = now_ns;
+  _last_gc_activity_ns.store_relaxed(now_ns);
+  _idle_gc_done.store_relaxed(is_idle);
+  if (is_idle || capacity() < cap_before) {
+    _trim_native_requested.store_relaxed(true);
+  }
   _minor_gcs_since_full_gc = 0;
 
   log_info(gc, heap)("Lean Full: %zuM(%zuM)->%zuM(%zuM)",
                      used_before / M, cap_before / M, used() / M, capacity() / M);
   MemoryService::track_memory_usage();
   gc_epilogue();
+}
+
+void LeanHeap::do_idle_full_collection() {
+  do_full_collection_internal(false /* clear_all_soft_refs */,
+                              true  /* force_full_compact */,
+                              0     /* extra_needed_bytes */,
+                              true  /* is_idle */);
+}
+
+void LeanHeap::service_tick() {
+  if (CollectedHeap::is_shutting_down() || SafepointSynchronize::is_at_safepoint()) {
+    return;
+  }
+
+  jlong now_ns = os::javaTimeNanos();
+  uint interval_ms = LeanPeriodicFullGCIntervalMs;
+
+  // 1. True-idle Full GC: if no GC has happened for max(2s, 2 * interval),
+  // compact and uncommit once so completely idle JVMs return memory to the OS.
+  if (interval_ms > 0 && !_idle_gc_done.load_relaxed()) {
+    jlong idle_delay_ms = MAX2((jlong)2000, (jlong)interval_ms * 2);
+    jlong last_ns = _last_gc_activity_ns.load_relaxed();
+    jlong elapsed_ms = (now_ns - last_ns) / NANOSECS_PER_MILLISEC;
+    if (elapsed_ms >= idle_delay_ms) {
+      uint gc_count_before;
+      size_t cur_old;
+      size_t cur_young;
+      {
+        MutexLocker ml(Heap_lock);
+        gc_count_before = total_collections();
+        cur_old = _old_space->used();
+        cur_young = nursery_used();
+      }
+      if (cur_old > 2 * M || cur_young > 1 * M) {
+        VM_LeanIdleCollect op(gc_count_before);
+        VMThread::execute(&op);
+        if (op.executed()) {
+          now_ns = os::javaTimeNanos();
+        }
+      } else {
+        _idle_gc_done.store_relaxed(true);
+        _trim_native_requested.store_relaxed(true);
+      }
+    }
+  }
+
+  // 2. Post-shrink native C-heap trim (glibc malloc_trim(0)) safely outside safepoints.
+  if (_trim_native_requested.load_relaxed() &&
+      os::can_trim_native_heap() &&
+      !CollectedHeap::is_shutting_down() &&
+      !SafepointSynchronize::is_at_safepoint()) {
+    jlong since_trim_ms = (now_ns - _last_native_trim_ns) / NANOSECS_PER_MILLISEC;
+    if (_idle_gc_done.load_relaxed() || since_trim_ms >= 2000) {
+      _trim_native_requested.store_relaxed(false);
+      _last_native_trim_ns = now_ns;
+      os::trim_native_heap();
+      log_debug(gc, heap)("LeanGC: trimmed native C-heap");
+    }
+  }
+}
+
+void LeanHeap::stop() {
+  if (_service_thread != nullptr) {
+    _service_thread->stop();
+  }
 }
 
 void LeanHeap::do_full_collection(bool clear_all_soft_refs) {
@@ -1110,6 +1241,9 @@ bool LeanHeap::print_location(outputStream* st, void* addr) const {
 void LeanHeap::gc_threads_do(ThreadClosure* tc) const {
   if (_workers != nullptr) {
     _workers->threads_do(tc);
+  }
+  if (_service_thread != nullptr) {
+    tc->do_thread(_service_thread);
   }
 }
 

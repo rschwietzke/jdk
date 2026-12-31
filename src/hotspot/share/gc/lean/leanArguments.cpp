@@ -97,6 +97,12 @@ void LeanArguments::initialize() {
     size_t scaled = (cpus >= 4) ? (10 * M) : ((cpus >= 2) ? (6 * M) : (4 * M));
     FLAG_SET_ERGO(LeanNurseryMaxSize, scaled);
   }
+  if (FLAG_IS_DEFAULT(MinMetaspaceFreeRatio)) {
+    FLAG_SET_ERGO(MinMetaspaceFreeRatio, MIN2(10u, (uint)MaxMetaspaceFreeRatio));
+  }
+  if (FLAG_IS_DEFAULT(MaxMetaspaceFreeRatio)) {
+    FLAG_SET_ERGO(MaxMetaspaceFreeRatio, MAX2(20u, (uint)MinMetaspaceFreeRatio));
+  }
   FullGCForwarding::initialize_flags(MaxHeapSize);
 }
 

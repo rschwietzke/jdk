@@ -50,4 +50,21 @@ public:
   void doit() override;
 };
 
+// Idle full-collection VM operation safe to submit from a ConcurrentGCThread
+// (skips cleanly at safepoint if GCLocker is active or another GC already ran).
+class VM_LeanIdleCollect : public VM_Heap_Sync_Operation {
+private:
+  uint _gc_count_before;
+  bool _executed;
+public:
+  explicit VM_LeanIdleCollect(uint gc_count_before)
+    : _gc_count_before(gc_count_before), _executed(false) {}
+
+  VMOp_Type type() const override { return VMOp_LeanGCCollect; }
+  bool doit_prologue() override;
+  void doit() override;
+  void doit_epilogue() override;
+  bool executed() const { return _executed; }
+};
+
 #endif // SHARE_GC_LEAN_LEANVMOPERATIONS_HPP

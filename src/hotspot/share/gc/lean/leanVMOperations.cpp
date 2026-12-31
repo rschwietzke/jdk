@@ -18,7 +18,10 @@
  */
 
 #include "gc/lean/leanVMOperations.hpp"
+#include "gc/shared/gcLocker.hpp"
+#include "memory/universe.hpp"
 #include "runtime/java.hpp"
+#include "runtime/mutexLocker.hpp"
 
 void VM_LeanCollectForAllocation::doit() {
   LeanHeap* heap = LeanHeap::heap();
@@ -35,4 +38,31 @@ void VM_LeanGCCollect::doit() {
   LeanHeap* heap = LeanHeap::heap();
   GCCauseSetter gccs(heap, _gc_cause);
   heap->collect_at_safepoint(_full);
+}
+
+bool VM_LeanIdleCollect::doit_prologue() {
+  VM_Heap_Sync_Operation::doit_prologue();
+  if (CollectedHeap::is_shutting_down() ||
+      Universe::heap()->total_collections() != _gc_count_before) {
+    Heap_lock->unlock();
+    return false;
+  }
+  return true;
+}
+
+void VM_LeanIdleCollect::doit() {
+  if (CollectedHeap::is_shutting_down() || GCLocker::is_active()) {
+    return;
+  }
+  LeanHeap* heap = LeanHeap::heap();
+  GCCauseSetter gccs(heap, GCCause::_g1_periodic_collection);
+  heap->do_idle_full_collection();
+  _executed = true;
+}
+
+void VM_LeanIdleCollect::doit_epilogue() {
+  if (Universe::has_reference_pending_list()) {
+    Heap_lock->notify_all();
+  }
+  VM_Heap_Sync_Operation::doit_epilogue();
 }

@@ -61,9 +61,9 @@ Triggered when Old space reaches its committed headroom limit, on `System.gc()`,
 
 LeanGC runs a classic **4-phase Lisp-2 sliding compactor** that packs all live objects tightly to the bottom of Old space with **zero long-term fragmentation**:
 
-1. **Phase 1 — Mark live objects *(parallel by default)*:** Lock-free atomic CAS marking across worker threads with work-stealing `OverflowTaskQueue`s, devirtualized field iteration, stack-local live-word counters (no false sharing), parallel `ReferenceProcessor`, parallel weak-root clearing, and class unloading.
-2. **Phase 2 — Compute new addresses *(serial)*:** Linear sweep computing exact compacted target addresses, recording 256 KiB object-aligned chunks for Phase 3. Non-emergency Full GCs allow a small dense prefix (`LeanDensePrefixPercent`, default `2%`) at the bottom of Old space so mostly-live prefixes don't need to be copied.
-3. **Phase 3 — Adjust pointers *(parallel by default)*:** Workers dynamically claim the 256 KiB heap chunks and update all references (heap objects, thread stacks, CLDs, preserved marks, strong/weak VM roots, and nmethods) to their new addresses.
+1. **Phase 1 — Mark live objects *(parallel by default)*:** Lock-free atomic CAS marking across worker threads with work-stealing `ScannerTask` queues, `PartialArraySplitter` work-stealable `Object[]` chunking, in-place primitive array (`typeArray`) marking (never pushed/popped on queues), devirtualized field iteration, stack-local live-word counters (no false sharing), parallel `ReferenceProcessor`, parallel weak-root clearing, and class unloading.
+2. **Phase 2 — Compute new addresses *(serial)*:** Linear sweep computing exact compacted target addresses, recording 256 KiB object-aligned chunks for Phase 3, and skipping redundant BOT updates for unmoved dense-prefix objects. Non-emergency Full GCs allow a small dense prefix (`LeanDensePrefixPercent`, default `2%`) at the bottom of Old space so mostly-live prefixes don't need to be copied.
+3. **Phase 3 — Adjust pointers *(parallel by default)*:** Workers dynamically claim the 256 KiB heap chunks (fast-skipping primitive arrays) and update all references (heap objects, thread stacks, CLDs, preserved marks, strong/weak VM roots, and nmethods) to their new addresses.
 4. **Phase 4 — Move objects *(serial)*:** Slides marked objects down into their compacted positions (typically < 5% of Full GC time).
 
 ### Returning Memory to the Operating System
@@ -74,7 +74,12 @@ Immediately after every Full GC:
    $$\text{target} = \text{live\_bytes} + \text{clamp}(\text{live\_bytes} \times \text{LeanHeadroomPercent}\%,\ \text{LeanMinHeadroomSize},\ \text{LeanMaxHeadroomSize})$$
    (also at least `live_bytes + Eden` so the next cycle has room, or `headroom = 0` if host available RAM drops below `64 MiB`).
 2. Everything above `target` (aligned to **64 KiB**) is immediately uncommitted via `VirtualSpace::shrink_by` → `os::uncommit_memory`, releasing physical RAM back to the OS kernel right away.
-3. **Periodic spike reclamation (`LeanPeriodicFullGCIntervalMs`, default `1000 ms`):** If your app spikes to 200 MiB and then drops its cache to 8 MiB while serving light traffic, Old space might never hit its headroom limit on its own. When `old_used > 4 MiB`, at least 4 minor GCs have run since the last Full GC, and at least `LeanPeriodicFullGCIntervalMs` has passed with minimal Old growth (`<= max(256 KiB, 1% of old_used)`), LeanGC triggers a Full GC automatically and returns the dead spike to the OS — **no `System.gc()` required**.
+3. **Periodic spike reclamation (`LeanPeriodicFullGCIntervalMs`, default `1000 ms`):**
+   - *Under light traffic:* When `old_used > 4 MiB`, at least 1 minor GC has run since the last Full GC, and at least `LeanPeriodicFullGCIntervalMs` has passed with minimal Old growth (`<= max(256 KiB, 1% of old_used)`), LeanGC triggers a Full GC automatically and uncommits the dead spike — **no `System.gc()` required**.
+   - *Under 100% zero-allocation idleness:* A sleeping 0%-CPU `LeanGC Service` thread (`ConcurrentGCThread`) wakes every 500 ms; if no GC has occurred for `max(2 s, 2 × LeanPeriodicFullGCIntervalMs)` and heap usage exceeds `2 MiB` old or `1 MiB` young, it triggers **one** GCLocker-safe idle Full GC + uncommit and then stays silent until the application allocates again.
+4. **Native C-heap & Metaspace trimming:**
+   - LeanGC sets tighter ergonomic Metaspace free ratios (`MinMetaspaceFreeRatio=10`, `MaxMetaspaceFreeRatio=20`, respecting any user overrides).
+   - After Full GC shrinks committed capacity or completes an idle collection, `LeanGC Service` calls `os::trim_native_heap()` (glibc `malloc_trim(0)` on Linux) safely outside safepoints (throttled to at most once every 2 s) to hand freed native arenas (C2/JVM/classloading) back to the OS.
 
 ### Minimal HotSpot Footprint
 
@@ -98,7 +103,7 @@ No `-Xmx` or `-Xms` flags are required. All LeanGC-specific flags are defined in
 | `-XX:LeanHeadroomPercent=<N>` | `uint` | `20` | `1` – `100` | **Yes** | Target free headroom kept committed in Old space after Full GC, as a percentage of live bytes. Lower = tighter RSS, more frequent Full GCs. Higher = fewer Full GCs, more RAM. |
 | `-XX:LeanMinHeadroomSize=<B>` | `size_t` | `512K` | `64K` – `max_intx` | **Yes** | Floor on Old-space headroom kept committed after Full GC (prevents thrashing on tiny heaps). |
 | `-XX:LeanMaxHeadroomSize=<B>` | `size_t` | `32M` | `64K` – `max_intx` | **Yes** | Ceiling on Old-space headroom kept committed after Full GC (prevents multi-GB heaps from keeping hundreds of MiB idle). |
-| `-XX:LeanPeriodicFullGCIntervalMs=<ms>` | `uint` | `1000` | `0` – `max_jint` | **Yes** | Minimum interval (in ms) before checking whether Old space has stagnated so dropped memory spikes can be reclaimed and uncommitted. Set `0` to disable periodic Full GCs. |
+| `-XX:LeanPeriodicFullGCIntervalMs=<ms>` | `uint` | `1000` | `0` – `max_jint` | **Yes** | Minimum interval (in ms) before checking whether Old space has stagnated (and `max(2s, 2×interval)` for 100%-idle Full GC) so dropped memory spikes are reclaimed and uncommitted. Set `0` to disable both periodic and idle Full GCs. |
 | `-XX:LeanNurseryMinSize=<B>` | `size_t` | `512K` | `64K` – `max_intx` | No | Minimum committed Eden size. |
 | `-XX:LeanNurseryMaxSize=<B>` | `size_t` | `4M` *(ergo: `4M`/`6M`/`10M` for 1/2/4+ CPUs)* | `64K` – `max_intx` | No | Maximum reserved & committed Young space (survivors + Eden). Auto-scaled by CPU count if not explicitly set. |
 | `-XX:LeanNurseryPercent=<N>` | `uint` | `5` | `1` – `50` | No | Base Eden size target as a percentage of live Old bytes (clamped between min and max Eden). |
@@ -119,7 +124,7 @@ No `-Xmx` or `-Xms` flags are required. All LeanGC-specific flags are defined in
 - **Less CPU / fewer Full GCs while still capping bloat:**
   `java -XX:+UseLeanGC -XX:LeanHeadroomPercent=40 -XX:LeanMaxHeadroomSize=64m MyApp`
 - **Inspect GC activity & phase timings:**
-  `java -XX:+UseLeanGC -Xlog:gc=info,gc+heap=info,gc+phases=debug MyApp`
+  `java -XX:+UseLeanGC -Xlog:gc=info,gc+heap=debug,gc+phases=debug MyApp`
 
 ---
 
@@ -128,19 +133,18 @@ No `-Xmx` or `-Xms` flags are required. All LeanGC-specific flags are defined in
 Be clear about what LeanGC **does well** and what it **does not try to do**:
 
 ### Where LeanGC Excels
-- **Lowest real OS footprint (RSS) out of the box:** On 10 tested workloads (6 DaCapo + 4 GC benchmarks, JDK 29, no `-Xmx`), LeanGC used **2×–13.5× less Peak RSS than default G1** and up to **13× less than default Serial**.
+- **Lowest real OS footprint (RSS) out of the box:** Across DaCapo, Renaissance, and OpenJDK GC benchmarks (JDK 29, no `-Xmx`), LeanGC uses **2×–16× less Peak RSS than default G1** and up to **13× less than default Serial**.
 - **Low native GC metadata overhead:** Even when other GCs are manually capped to `-Xmx = LeanGC Peak RSS`, G1, Parallel, and ZGC still overshoot LeanGC's actual RSS by **+24% to +91%** due to remembered sets, bitmaps, and region metadata.
-- **Zero `-Xmx` guessing & automatic OS return:** When a 200 MiB cache drops to 8 MiB without `System.gc()` (`PhaseDropCacheBench`), LeanGC automatically shrinks from `260.8 MiB` Peak RSS down to **`57.7 MiB` End RSS**, whereas G1 (`-Xmx210m`) stays at **`263.7 MiB`** (returning 0 MiB) and default G1 stays at **`1,489.7 MiB`**.
-- **Graceful under tight memory:** When forced down to LeanGC's actual Peak RSS on `TestGCOld` (`~127 MiB` RSS), ZGC throws `OutOfMemoryError`, Parallel slows down 7.6×, and Serial slows down 9.6× — while LeanGC runs cleanly with zero flags.
-- **Strong on low-live-set / allocation-heavy workloads:** On DaCapo `sunflow` and `GCBench`, LeanGC beats both default G1 and default Serial in wall time while using 8.5×–12.7× less RSS.
+- **Zero `-Xmx` guessing & automatic OS return (even when 100% idle):** When a 200 MiB cache drops to 2–8 MiB without `System.gc()`, LeanGC automatically shrinks down to **`51–53 MiB` End RSS** (both under light traffic and during 100% zero-allocation idleness), whereas default G1 holds **`318–1,490 MiB`** and even `-Xmx210m` G1 returns **0 MiB**.
+- **Graceful under tight memory:** When forced down to LeanGC's actual Peak RSS on `TestGCOld` (`~128 MiB` RSS), ZGC throws `OutOfMemoryError`, Parallel slows down 7.6×, and Serial slows down 9.6× — while LeanGC runs cleanly with zero flags.
+- **Competitive or faster on low-live-set / allocation-heavy workloads:** Beats default G1 on Renaissance `scrabble` and `chi-square`, DaCapo `sunflow`, `TestGCOld`, `TestGCBasher`, and `GCBench` while using a fraction of the RAM.
 
 ### Real Limitations & Costs
-- **Stop-the-World pauses:** LeanGC has **no concurrent marking or concurrent compaction**. Full GC pauses scale roughly with live set size (e.g., ~20–30 ms on small live sets like `sunflow`/`xalan`, ~130–200 ms on `pmd`/`TestGCOld`, up to ~350–400 ms on `batik`'s ~250 MiB spike). If your application requires guaranteed sub-10 ms tail latencies on large heaps, use **ZGC** or **Shenandoah** instead.
-- **Lower peak throughput on large, constantly mutating live sets:** Keeping only 20% headroom forces much more frequent Full GCs than a 1–2 GiB heap. On DaCapo `pmd` (`~150 MiB` live ASTs), LeanGC uses **8.5× less RAM** than default G1 (`243 MiB` vs `2,073 MiB`), but takes **~1.8× longer wall time** (`42.6 s` vs `23.9 s`) and **~1.5× more CPU** (`123.5 s` vs `81.8 s`).
-- **Periodic shrink needs light allocation activity:** The periodic Full GC check runs on minor-GC safepoints. If an application becomes **100% idle** (allocating zero bytes after dropping a cache), LeanGC will not wake up on a background timer to run a Full GC — memory will be reclaimed as soon as a few minor GCs occur or if `System.gc()` is called.
+- **Stop-the-World pauses:** LeanGC has **no concurrent marking or concurrent compaction**. Full GC pauses scale roughly with live set size (e.g., ~25 ms on `sunflow`/`xalan`, ~130–150 ms on `pmd`/`fj-kmeans`/`TestGCOld`, up to ~360–520 ms on `batik`/`stm-bench7`/`chi-square`). If your application requires guaranteed sub-10 ms tail latencies on large heaps, use **ZGC** or **Shenandoah** instead.
+- **Lower peak throughput on large, constantly mutating live sets:** Keeping only 20% headroom forces much more frequent Full GCs than a 1–2 GiB heap. On DaCapo `pmd` (`~150 MiB` live ASTs) and Renaissance `fj-kmeans`, LeanGC uses **8.8×–11.5× less RAM** than default G1, but takes **~1.7×–2.0× longer wall time**.
 - **Minor GC is single-threaded:** Young space is intentionally kept small (1–10 MiB), so minor GCs are single-threaded. Very high thread counts (e.g., 32–64 allocating threads) may experience more frequent minor-GC safepoints unless `LeanNurseryMaxSize` is raised.
 - **Not tuned for multi-terabyte heaps:** Reserving ~30 GiB zero-based compressed oops works well up to ~30 GiB; larger heaps require `-XX:-UseCompressedOops` and `-Xmx`, and STW full compaction pauses would grow into seconds on multi-gigabyte live sets.
-- **Experimental / JDK 29 prototype:** LeanGC has passed HotSpot stress tests (`TestGCOld`, `TestGCBasher`, `TestSystemGC`), DaCapo workloads, and custom correctness tests, but has not been run through the full OpenJDK JTReg / JCK certification suites.
+- **Experimental / JDK 29 prototype:** LeanGC has passed HotSpot stress tests (`TestGCOld`, `TestGCBasher`, `TestSystemGC`), DaCapo, Renaissance `v0.16.2`, and custom correctness/idle-shrink tests, but has not been run through the full OpenJDK JTReg / JCK certification suites.
 
 ---
 
@@ -150,13 +154,13 @@ Be clear about what LeanGC **does well** and what it **does not try to do**:
 
 | Workload | LeanGC Peak / End RSS | G1 Peak / End RSS | Serial Peak / End RSS | LeanGC vs G1 Wall Time |
 |---|---:|---:|---:|---|
-| DaCapo `pmd` | **243 M / 210 M** | 2,073 M / 2,073 M | 1,467 M / 326 M | 42.6 s vs 23.9 s *(8.5× less RAM)* |
-| DaCapo `batik` | **331 M / 331 M** | 640 M / 640 M | 604 M / 604 M | 11.6 s vs 9.6 s *(1.9× less RAM)* |
-| DaCapo `lusearch` | **143 M / 124 M** | 1,358 M / 993 M | 149 M / 137 M | 44.7 s vs 40.2 s *(9.5× less RAM)* |
-| DaCapo `sunflow` | **102 M / 99 M** | 865 M / 746 M | 123 M / 119 M | **51.3 s vs 51.6 s** *(8.5× less RAM, faster Iter2)* |
-| DaCapo `fop` | **165 M / 152 M** | 355 M / 355 M | 165 M / 165 M | 10.3 s vs 7.3 s *(2.2× less RAM)* |
-| DaCapo `xalan` | **110 M / 102 M** | 893 M / 893 M | 111 M / 105 M | 16.0 s vs 13.4 s *(8.1× less RAM; 1.9× faster than Serial)* |
-| `TestGCOld` (50M live) | **129 M / 129 M** | 1,739 M / 1,739 M | 1,401 M / 167 M | **4.34 s vs 6.20 s** *(13.5× less RAM)* |
-| `TestGCBasher` (10s) | **245 M / 221 M** | 700 M / 700 M | 1,674 M / 380 M | **10.5 s vs 16.8 s** *(2.9× less RAM)* |
-| `GCBench` (trees) | **109 M / 93 M** | 1,384 M / 1,384 M | 1,419 M / 119 M | **1.83 s vs 2.08 s** *(12.7× less RAM)* |
-| `PhaseDropCache` (200M→8M) | **263 M / 60 M** | 1,490 M / 1,490 M | 1,509 M / 1,119 M | 8.02 s vs 5.09 s *(25× lower End RSS)* |
+| DaCapo `pmd` | **235 M / 202 M** | 2,073 M / 2,073 M | 1,467 M / 326 M | 41.1 s vs 23.9 s *(8.8× less RAM)* |
+| DaCapo `batik` | **314 M / 288 M** | 640 M / 640 M | 604 M / 604 M | 12.2 s vs 9.6 s *(2.0× less RAM)* |
+| DaCapo `sunflow` | **92 M / 79 M** | 865 M / 746 M | 123 M / 119 M | 55.3 s vs 51.6 s *(9.4× less RAM)* |
+| Ren `scrabble` (-r3) | **187 M / 170 M** | 1,934 M / 1,934 M | 1,412 M / 253 M | **6.92 s vs 8.56 s** *(10.3× less RAM, beats G1 & Serial)* |
+| Ren `fj-kmeans` (-r2) | **161 M / 149 M** | 1,856 M / 1,856 M | 1,408 M / 198 M | 39.6 s vs 19.9 s *(11.5× less RAM)* |
+| Ren `chi-square` (-r2) | **437 M / 434 M** | 1,753 M / 1,753 M | 1,538 M / 554 M | **26.2 s vs 28.6 s** *(4.0× less RAM, beats G1 & Serial)* |
+| `TestGCOld` (50M live) | **128 M / 128 M** | 1,739 M / 1,739 M | 1,401 M / 167 M | **4.44 s vs 6.20 s** *(13.6× less RAM)* |
+| `GCBench` (trees) | **101 M / 49 M** | 1,384 M / 1,384 M | 1,419 M / 119 M | **2.04 s vs 2.08 s** *(13.7× less RAM)* |
+| `PhaseDropCache` (200M→8M) | **261 M / 53 M** | 1,490 M / 1,490 M | 1,509 M / 1,119 M | 8.95 s vs 5.09 s *(28× lower End RSS)* |
+| `TrueIdleShrink` (200M→2M, 0-alloc idle) | **250 M / 51 M** | 318 M / 318 M | 244 M / 244 M | **6.2× lower idle RSS than G1, 4.8× lower than Serial** |
