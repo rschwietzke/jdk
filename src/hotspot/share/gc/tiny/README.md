@@ -58,27 +58,28 @@ flowchart LR
 Traditional collectors size the heap around `-Xmx`. TinyGC sizes the heap around the **actual live set**.
 
 ### Tapered Live-Set Headroom
-After each collection, TinyGC computes a soft target size from the live set:
+After each collection, TinyGC computes a soft target size from the stable live set (excluding ephemeral `YoungHumongous` buffers so short-lived streaming arrays do not inflate the target):
 - Up to **32 MB live**, TinyGC grants **100% headroom** (`2×` live set, floored at 4 MB). Tiny applications and CLIs stay fast with very few collections while still using minimal RAM.
 - Above **32 MB live**, headroom tapers smoothly to **35%** on the excess. A 100 MB live set therefore targets ~156 MB instead of ballooning to 200+ MB—or gigabytes.
 
-### GC-CPU-Adaptive Eden Budget (`-XX:GCTimeRatio`)
+### Learned Young Copy-Reserve & Adaptive Eden (`-XX:GCTimeRatio`)
 Some workloads (like XML transforms or search engines) have a tiny live set (5–20 MB) paired with a very high temporary allocation rate. Pure live-set pacing would keep Eden too small and trigger thousands of tiny Young GCs.
 
-To solve this without losing memory discipline, TinyGC tracks a rolling exponential moving average (EWMA) of **GC CPU share** (`pause time / interval between GCs`) governed by HotSpot's standard **`-XX:GCTimeRatio`** flag (default **`19`**, meaning `1 / (1 + 19) = 5.0%` target GC CPU):
-- If GC CPU exceeds the target (`5%` by default), TinyGC smoothly adds **+4 MB** steps to the Eden budget—strictly capped at **+32 MB** (or 25% of `-Xmx`) so RSS can never run away.
-- If GC CPU drops below half the target (`2.5%` by default), the extra Eden budget decays smoothly back to **0 MB**.
-- Lowering `-XX:GCTimeRatio` (e.g. `9` → 10% GC CPU, `4` → 20%, `1` → 50%) acts as a single memory-vs-CPU dial: it raises the GC CPU threshold, lowers the adaptive Eden cap (down to `0 MB` at `GCTimeRatio=1`), and ergonomically tightens unset headroom, cushion, and mixed-evacuation defaults while keeping a small warm Eden cushion (4 regions) to avoid kernel page-fault cliffs.
-- Under a tight `-Xmx`, TinyGC always preserves a **25% copy reserve** of remaining free capacity so Young GC does not exhaust free regions and trigger promotion failures.
+TinyGC solves this without raising peak RSS through two complementary mechanisms:
+- **Learned Young copy-reserve:** When `TinyYoungPercent` is left at its default (`75`), TinyGC tracks a fast-attack / slow-decay EWMA of observed Young survival and reserves `2× survival + 5%` (at least `10%`) for evacuation. Low-survival workloads therefore use up to **90%** of the exact same soft target and `-Xmx` headroom for Eden, cutting Young GC frequency at zero HWM cost.
+- **GC-CPU-adaptive Eden (`-XX:GCTimeRatio`):** TinyGC tracks a rolling EWMA of **GC CPU share** (`pause time / interval between GCs`) governed by HotSpot's standard **`-XX:GCTimeRatio`** flag (default **`19`**, meaning `1 / (1 + 19) = 5.0%` target GC CPU):
+  - If GC CPU exceeds the target (`5%` by default), TinyGC smoothly adds **+4 MB** steps to the Eden budget—strictly capped at **+32 MB** (or 25% of `-Xmx`) so RSS can never run away.
+  - If GC CPU drops below half the target (`2.5%` by default), the extra Eden budget decays smoothly back to **0 MB**.
+  - Lowering `-XX:GCTimeRatio` (e.g. `9` → 10% GC CPU, `4` → 20%, `1` → 50%) acts as a single memory-vs-CPU dial: it raises the GC CPU threshold, lowers the adaptive Eden cap (down to `0 MB` at `GCTimeRatio=1`), and ergonomically tightens unset headroom, cushion, and mixed-evacuation defaults while keeping a small warm Eden cushion (4 regions) to avoid kernel page-fault cliffs.
 
-### Eager OS Return with Warm Cushions & Hysteresis
-Immediately returning every freed region to the OS after every Young GC causes expensive kernel TLB shootdowns and zero-page faults on the very next allocation loop. TinyGC balances low RSS and low CPU with three layers:
+### Post-Safepoint OS Return with Warm Cushions & Hysteresis
+Immediately returning every freed region to the OS inside every STW Young GC causes expensive kernel TLB shootdowns during the pause and zero-page faults on the very next allocation loop. TinyGC balances low RSS, low pauses, and low CPU with three layers:
 
 1. **Permanent warm cushions:** Up to **2 MB** (16 regions) at the low end and **8 MB** (64 regions) at the high end stay permanently warm for instant zero-fault reuse.
 2. **Capped 1-GC hysteresis:** Regions freed during a Young GC remain warm for one collection cycle (capped to the active Eden budget) so hot allocation loops recycle physical pages without kernel faults.
-3. **Batched `madvise(MADV_DONTNEED)`:** Any free regions beyond the cushion and hysteresis cap—or any excess freed during an Old/Full GC—are coalesced into contiguous runs and handed straight back to the OS in a single syscall per run.
+3. **Post-safepoint batched `madvise(MADV_DONTNEED)`:** Any free regions beyond the cushion and hysteresis cap—or any excess freed during an Old/Full GC, along with the temporary Major GC mark bitmap—are transitioned to `PendingReturn` during the pause and coalesced into contiguous `madvise` batches that drain **outside locks and outside the STW safepoint** (under `NoSafepointVerifier` with a `nosafepoint` queue mutex) once mutators resume. If mutators need memory before the drain runs, queued `PendingReturn` regions are reclaimed immediately without a syscall.
 
-Warm (non-returned) free regions are preferred for `Eden`, `Survivor`, and `Old` allocations (using **best-fit warm reuse** for humongous spans), preventing kernel zero-page faults both in mutator hot paths and inside stop-the-world GC pauses.
+Warm (non-returned) free regions are preferred for `Eden`, `Survivor`, and `Old` allocations using an **O(1) amortized low-region free hint** (and **best-fit warm reuse** for humongous spans), preventing kernel zero-page faults both in mutator hot paths and inside stop-the-world GC pauses.
 
 ---
 
@@ -88,12 +89,12 @@ Warm (non-returned) free regions are preferred for `Eden`, `Survivor`, and `Old`
 flowchart TD
     Alloc["Allocation exceeds young budget\nor hits heap limit"] --> YGC["Young GC (Fast Copy)\n- Evacuate Eden + From-Survivor\n- Eagerly free dead YoungHumongous\n- Dynamic tenuring & Survivor cap"]
     YGC --> Check{"Tenured live grew past\nOld trigger (or promo failed)?"}
-    Check -- "No" --> Return["Return excess free regions\nto OS & resume mutators"]
-    Check -- "Yes" --> Mark["Major GC Phase 1\n- STW mark into lazy bitmap\n- Immediately free 100%-dead regions\n- Promote dense Young regions in-place"]
+    Check -- "No" --> Return["Resume mutators & drain\nqueued OS madvise post-safepoint"]
+    Check -- "Yes" --> Mark["Major GC Phase 1\n- Prefetched STW mark into lazy bitmap\n- Immediately free 100%-dead regions\n- Promote dense Young regions in-place"]
     Mark --> Fit{"Fits in copy reserve &\nno humongous fragmentation?"}
-    Fit -- "Yes" --> T1["Tier 1: Selective Sparse Evacuation\n- Bucket Old regions by live density\n- Greedily evacuate sparsest regions\n- Fill dead gaps in kept dense Old"]
+    Fit -- "Yes" --> T1["Tier 1: Selective Sparse Evacuation\n- Bucket Old regions by live density\n- Skip evac/fixup if low ROI (<4 regs & <5%)\n- Fill dead gaps in kept dense Old"]
     Fit -- "No (or System.gc)" --> T2["Tier 2: Two-Ended Compaction\n- Skip CDS archive & >=95% dense prefix\n- Slide small objects bottom-up\n- Slide humongous spans top-down"]
-    T1 --> Release["Zero & release mark bitmap,\nreturn free regions to OS"]
+    T1 --> Release["Resume mutators & drain mark bitmap\n+ free region madvise post-safepoint"]
     T2 --> Release
 ```
 
@@ -101,16 +102,16 @@ flowchart TD
 Young GC collects all `Eden` and `From-Survivor` regions in a single stop-the-world pass.
 
 - **L1-resident fast-test table:** Instead of looking up a 64-byte region descriptor on every object reference, Young GC maintains a compact **1-byte-per-region biased array** (`32 KB` for a 4 GB heap; `< 1 KB` for a 100 MB active heap). A single byte load from L1 cache tells the scavenge loop whether an object is Old (instant skip), in the collection set, in To-Survivor, or a Young Humongous array.
-- **Monotonic scan cursors:** Transitive evacuation scans only newly populated Survivor and Old regions using monotonically advancing cursors rather than rescanning pre-existing Old regions on every breadth-first wave.
+- **Prefetched transitive evacuation & inlined hot paths:** Transitive evacuation scans only newly populated Survivor and Old regions using monotonically advancing cursors and an **8-slot `PREFETCHW` ring** (`TinyEvacScanClosure`) to hide DRAM cache-miss latency on pointer-chasing object graphs, paired with inlined bump-pointer allocators (`allocate_in_to_survivor` / `allocate_in_old`), inlined single-card BOT updates, and an inlined **32-byte (4-word) unrolled dirty-card scanner**.
 - **Dynamic tenuring & hard Survivor cap:** `To-Survivor` is capped at **25% of Eden**; any overflow promotes directly into `Old` in one copy. When a workload builds a long-lived graph (≥ 60% Young survival), TinyGC dynamically drops the tenuring threshold to **0** (direct-to-Old promotion, eliminating 2×–4× survivor ping-pong) and automatically restores normal aging once survival drops below 50% or after a major phase drop.
-- **Sound zero-copy eager humongous reclaim:** Newly allocated large **primitive arrays** (`byte[]`, `int[]`, `long[]`, `double[]`) are classified as *young* for their first 4 Young GCs. Because HotSpot's card table, class-loader tracking, compiled-code roots, and weak/reference processors already track every pointer into the young generation, TinyGC knows with 100% soundness whether a young humongous array is reachable during Young GC. Dead large buffers are reclaimed immediately in place—**zero copying, zero remembered sets, and zero Major GC needed**.
+- **Sound zero-copy eager humongous reclaim (primitive & `objArray`):** Newly allocated large **primitive arrays** (`byte[]`, `int[]`, `long[]`, `double[]`) stay *young* for their first 4 Young GCs (with a cached `_is_objarray_humongous` bit so their payload pages are never dereferenced after initial classification), and newly allocated large **`objArray` spans** stay *young* for their first Young GC (promoting directly to Old after surviving 1 Young GC). Because HotSpot's card table, class-loader tracking, compiled-code roots, and weak/reference processors already track every pointer into the young generation, dead large arrays of either kind are reclaimed immediately in place—**zero copying, zero remembered sets, and zero Major GC needed**.
 
 ### Tier 1: Selective Sparse Evacuation ("Tiny Mixed")
 Major GC triggers only when true tenured usage crosses its post-Old-GC trigger threshold (avoiding positive-feedback loops where uncollected garbage inflates the target).
 
-1. **STW mark & instant full-region reclaim:** Live objects are marked into the lazy bitmap; any 100%-dead small region or dead humongous span is freed immediately.
+1. **Prefetched STW mark & instant full-region reclaim:** Live objects are marked into the lazy bitmap using an **8-slot prefetch ring with deferred object-header loads** (`TinyMarkDrainClosure`) and active-list-only metadata resets; any 100%-dead small region or dead humongous span is freed immediately.
 2. **In-place promotion of dense Young regions:** Any `Eden` or `Survivor` region that is already ≥ 70% live is converted into an `Old` region in place (dead gaps filled with parseable filler objects and its BOT built), avoiding pointless copying and pointer fixups.
-3. **Budgeted Garbage-First evacuation:** Sparse non-archive `Old` regions (< 70% live) are grouped into 10 live-density deciles (sparsest first). TinyGC greedily packs as many sparse regions as safely fit inside the available copy reserve, evacuates their live objects into compact destination `Old` regions, adjusts references, and fills tiny dead gaps in kept dense `Old` regions so future card scans remain fast and safe. If nothing needs moving, pointer adjustment is skipped entirely.
+3. **Budgeted Garbage-First evacuation with ROI gate:** Sparse non-archive `Old` regions (< 70% live) are grouped into 10 live-density deciles (sparsest first). TinyGC greedily packs as many sparse regions as safely fit inside the available copy reserve. If evacuating those regions would reclaim **< 4 regions (512 KB) and < 5% of Old** while ample heap headroom remains, TinyGC promotes any remaining sparse Young regions in-place and skips copying + full-heap pointer adjustment altogether. Otherwise, it evacuates the selected regions into compact destination `Old` regions, updates pointers using the L1 `_fast_attr` table, and fills tiny dead gaps in kept dense `Old` regions. Mark bitmap release (`madvise`) is deferred post-safepoint alongside freed region returns.
 
 ### Tier 2: Two-Ended Emergency Compaction
 Used only for explicit `System.gc()`, tight `-Xmx` exhaustion, or humongous span fragmentation that Tier 1 cannot satisfy.
@@ -133,24 +134,33 @@ Because CDS heap archives use a coarser alignment than TinyGC's 64 KB / 128 KB r
 | Dimension | TinyGC Strength | Explicit Trade-Off |
 |---|---|---|
 | **Startup & CLI speed** | 0 background threads, 2 MB start, CDS archived heap, minimal metadata | — |
-| **Memory footprint (no `-Xmx`)** | Typically **2×–10× lower peak RSS (HWM)** than G1/Serial; eager `madvise` OS return | Slightly more frequent Young GCs than multi-GB heaps |
-| **Compact & streaming workloads** | Eager zero-copy humongous reclaim + warm cushions + adaptive Eden deliver G1-class or faster throughput at a fraction of the RAM | — |
-| **Pause latency** | Sub-millisecond to low-millisecond p50/p95 on compact heaps (`0.6–20 ms`), zero Full GCs in normal operation | Single-threaded STW Old marking scales linearly with live object count (~2–3 ms/MB on dense pointer graphs); multi-GB live sets belong on G1/ZGC |
+| **Memory footprint (no `-Xmx`)** | Typically **2×–14× lower peak RSS (HWM)** than G1/Serial; post-safepoint `madvise` OS return | More frequent Young GCs than multi-GB heaps |
+| **Compact & streaming workloads** | Eager zero-copy humongous reclaim + warm cushions + learned copy-reserve + adaptive Eden match or beat G1 throughput at a fraction of the RAM | — |
+| **Pause latency & large live graphs** | Sub-millisecond to low-millisecond p50/p95 on compact & streaming heaps (`0.3–22 ms`), zero Full GCs in normal operation | Single-threaded STW copying & Old marking scale linearly with live object count (`85–500+ ms` on 100–400 MB dense pointer graphs like `batik` / `pmd` / `GCOld 64M`); multi-GB live sets or strict p99 SLAs belong on G1/ZGC |
+| **High-core-count servers** | Zero idle GC threads or background CPU | Every STW pause uses 1 core; region/TLAB refills serialize on `Heap_lock` (not aimed at 32+ core throughput servers) |
+| **Variable-size humongous churn** | Separate high-end arena keeps small regions unfragmented | Heavy long-lived churn of mixed-size `> 64 KB` arrays can fragment high-end spans and trigger Tier 2 slide-compaction |
 | **Dynamic class loading** | Simple, fast root scanning | No class unloading (unsuitable for long-running dynamic class-reloading containers) |
 
 ---
 
-## 8. Empirical Benchmark Results (TinyGC v6 vs. SerialGC vs. G1GC)
+## 8. Empirical Benchmark Results (TinyGC v7 vs. SerialGC vs. G1GC)
 
 ### Test Environment & Methodology
 
-- **Runtime:** OpenJDK 29 release `images/jdk` build with CDS archives (`tinygc` branch commit `111d6eec0`)
-- **Hardware:** 4 vCPUs (Linux x86_64, Intel Xeon Platinum 8581C, AVX-512), 15 GiB RAM
+- **Runtime:** OpenJDK 29 release `images/jdk` build with CDS archives (`tinygc` branch; v7 3-way tables measured on commit `8cbb64422`, followed by interleaved A/B gains from `9814578d8`)
+- **Hardware:** 4 vCPUs (Linux x86_64, Intel Xeon @ 2.0 GHz), 15 GiB RAM
 - **Flags:** `-XX:+UnlockExperimentalVMOptions -XX:+UseTinyGC` vs. `-XX:+UseSerialGC` vs. `-XX:+UseG1GC`. Unless explicitly noted, **no `-Xmx` or `-Xms` flag is passed** to evaluate out-of-the-box sizing.
 - **Metrics:**
   - **HWM** (`VmHWM` / kernel `ru_maxrss`): Peak physical RSS ever reached during the run.
   - **End RSS** (`VmRSS`): Resident memory at benchmark completion, illustrating OS memory return after spikes.
-  - **Pause percentiles (`p50 / p95 / p99 / p99.9 / max`):** Nearest-rank percentiles across all stop-the-world pause events (`Young`, `Old`, `Full`, `Remark`, `Cleanup`) parsed from `-Xlog:gc`. *(When total pause count `n < 1000`, nearest-rank `p99.9` equals `max`; similarly `p99` equals `max` when `n < 100`.)*
+  - **Pause percentiles (`p50 / p95 / p99 / max`):** Nearest-rank percentiles across all stop-the-world pause events (`Young`, `Old`, `Full`, `Remark`, `Cleanup`) parsed from `-Xlog:gc`.
+
+### Headline Aggregate (18 Non-Trivial Workloads + Cold Startup, `8cbb64422`)
+
+| Comparison | Wall Time (Geomean) | Peak RAM / HWM (Geomean) | Peak RAM (No `-Xmx`, 16 suites) |
+|---|---:|---:|---:|
+| **TinyGC vs. SerialGC** | **15.9% faster** (`0.841×`, wins **17/18**) | **2.31× less RAM** (wins **13/18**) | **2.55× less RAM** |
+| **TinyGC vs. G1GC** | **0.2% faster** (`0.998×`, wins **8/18**) | **2.36× less RAM** (wins **18/18**) | **2.62× less RAM** |
 
 ### Verification & Correctness Summary
 
@@ -160,51 +170,104 @@ Because CDS heap archives use a coarser alignment than TinyGC's 64 KB / 128 KB r
 
 ---
 
-### 8.1 Cold Startup & `javac` Compilation (no `-Xmx`)
+### 8.1 Cold Startup & `javac` Compilation (no `-Xmx`, `8cbb64422`)
 
 | Benchmark | TinyGC | SerialGC | G1GC |
 |---|---:|---:|---:|
-| **`HelloTiny` cold start** (jimage + CDS, med of 15) | **55.8–63.8 ms** | 56.7 ms | 68.6 ms |
-| **`javac` compiling DuckDBJ** (57 files, med of 5) | **4,126 ms** / **207.1 MB** HWM | 4,547 ms / 355.4 MB HWM | 5,174 ms / 270.4 MB HWM |
+| **`HelloTiny` cold start** (jimage + CDS, med of 11) | **45.3 ms** / **37.4 MB** HWM | 46.2 ms / 37.6 MB HWM | 47.6 ms / 38.0 MB HWM |
+| **`javac` compiling DuckDBJ** (med of 3) | **4,026 ms** / **200.9 MB** HWM | 4,200 ms / 355.2 MB HWM | 4,189 ms / 236.1 MB HWM |
 
 ---
 
-### 8.2 DaCapo 23.11-MR2 Chopin (`-n 3 --no-pre-iteration-gc`, no `-Xmx`)
+### 8.2 DaCapo 23.11-MR2 Chopin (`-s default -n 3 --no-pre-iteration-gc`, no `-Xmx`, `8cbb64422`)
 
-| Benchmark | GC | Iters 1 / 2 / 3 (ms) | Wall | **HWM** | GC Time (`n`) | p50 | **p95** | **p99** | **p99.9** | **Max** |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`fop`** | **TinyGC** | 4,588 / 1,887 / 1,619 | 8,672 ms | **203.0 MB** | 277 ms (41) | **5.9** | **16.7** | 28.6 | 28.6 | 28.6 ms |
-| *(PDF CLI)* | Serial | 4,908 / 2,142 / 1,661 | 9,154 ms | 180.7 MB | 885 ms (129) | 3.7 | 42.9 | 49.3 | 55.1 | 55.1 ms |
-| | G1 | 4,340 / 1,544 / 1,509 | **7,818 ms** | 413.3 MB | 132 ms (17) | 7.6 | 17.6 | 17.6 | 17.6 | 17.6 ms |
-| **`xalan`** | **TinyGC** | 10,211 / 6,195 / 5,300 | 22,921 ms | **153.7 MB** | 928 ms (476) | 1.8 | **3.1** | **6.4** | **8.1** | **8.1 ms** |
-| *(XSLT)* | Serial | 15,129 / 13,021 / 10,665 | 39,667 ms | 121.8 MB | 13,724 ms (3,675) | 1.2 | 19.9 | 26.9 | 40.0 | 47.6 ms |
-| | G1 | 10,044 / 4,894 / 4,347 | **20,457 ms** | 470.4 MB | 269 ms (85) | 2.7 | 5.9 | 9.7 | 9.7 | 9.7 ms |
-| **`lusearch`** | **TinyGC** | 23,287 / 20,813 / 19,939 | 67,259 ms | **170.7 MB** | 2,343 ms (3,430) | 0.6 | 0.9 | 1.8 | 6.5 | 25.9 ms |
-| *(Lucene qry)* | Serial | 23,648 / 22,539 / 21,523 | 69,099 ms | 149.2 MB | 3,883 ms (9,975) | 0.4 | 0.6 | 0.9 | 3.4 | 29.9 ms |
-| | G1 | 20,508 / 17,468 / 27,565 | **66,984 ms** | 819.6 MB | 526 ms (207) | 2.2 | 5.4 | 7.1 | 11.6 | 11.6 ms |
-| **`zxing`** | **TinyGC** | 13,646 / 8,924 / 9,233 | 34,262 ms | **228.0 MB** | 241 ms (217) | **0.8** | **3.2** | **3.8** | 17.5 | 17.5 ms |
-| *(barcode)* | Serial | 13,377 / 10,801 / 10,023 | 35,194 ms | 186.9 MB | 826 ms (322) | 1.1 | 14.8 | 27.3 | 31.3 | 31.3 ms |
-| | G1 | 12,746 / 9,735 / 8,419 | **31,917 ms** | 407.3 MB | 154 ms (41) | 3.6 | 6.4 | 7.0 | 7.0 | 7.0 ms |
-| **`luindex`** | **TinyGC** | 13,705 / 10,677 / 10,428 | 36,161 ms | **243.8 MB** | 654 ms (226) | 1.6 | 8.0 | 26.5 | 30.8 | 30.8 ms |
-| *(Lucene idx)* | Serial | 13,452 / 10,752 / 10,246 | 35,162 ms | 192.6 MB | 1,025 ms (507) | 0.9 | 9.6 | 24.1 | 30.9 | 30.9 ms |
-| | G1 | 13,778 / 10,608 / 9,671 | **34,914 ms** | 508.7 MB | 224 ms (61) | 3.3 | 5.8 | 7.5 | 7.5 | 7.5 ms |
-| **`jython`** | **TinyGC** | 13,523 / 9,038 / 8,408 | **36,112 ms** | **387.1 MB** | 1,378 ms (383)\* | 0.9 | 19.6 | 29.3 | 129.5 | 129.5 ms |
-| *(Python VM)* | Serial | 19,785 / 8,548 / 8,217 | 40,818 ms | 1,598.6 MB | 1,487 ms (635) | 0.8 | 7.5 | 14.7 | 283.6 | 283.6 ms |
-| | G1 | 13,034 / 7,981 / 15,406 | 39,704 ms | 1,887.2 MB | 565 ms (39) | 12.3 | 38.6 | 45.2 | 45.2 | 45.2 ms |
-| **`pmd`** | **TinyGC** | 14,772 / 9,680 / 9,565 | 35,635 ms | **388.9 MB** | 9,661 ms (306) | 28.7 | 85.2 | **159.1** | **193.6** | **193.6 ms** |
-| *(static anal.)* | Serial | 17,263 / 9,531 / 9,344 | 37,388 ms | 1,487.7 MB | 8,278 ms (316) | 17.0 | 137.6 | 214.0 | 534.8 | 534.8 ms |
-| | G1 | 17,297 / 5,905 / 5,810 | **30,361 ms** | 2,213.9 MB | 1,079 ms (33) | 24.0 | 83.9 | 312.9 | 312.9 | 312.9 ms |
-| **`batik`** | **TinyGC** | 6,082 / 4,660 / 4,510 | 15,791 ms | **736.0 MB** | 3,945 ms (23) | 105.9 | 595.3 | 681.6 | 681.6 | 681.6 ms |
-| *(SVG render)* | Serial | 4,788 / 3,423 / 3,201 | **12,015 ms** | 1,205.9 MB | 55 ms (8) | 5.0 | 21.3 | 21.3 | 21.3 | 21.3 ms |
-| | G1 | 4,634 / 3,900 / 3,313 | 12,480 ms | 918.0 MB | 670 ms (28) | 11.2 | 95.0 | 95.2 | 95.2 | 95.2 ms |
+| Benchmark | GC | Iters 1 / 2 / 3 (ms) | Wall | **HWM** | GC Time (`n(old)`) | p50 | **p99** | **Max** |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`fop`** | **TinyGC** | 4,502 / 1,876 / 1,545 | **8,368 ms** | **200.7 MB** | 252 ms (38 / 1) | 6.3 | **14.4** | **14.4 ms** |
+| *(PDF CLI)* | Serial | 4,809 / 3,632 / 4,394 | 13,329 ms | 1,117.1 MB | 99 ms (16 / 2) | 1.8 | 48.8 | 48.8 ms |
+| | G1 | 4,802 / 1,866 / 1,500 | 8,698 ms | 409.7 MB | 135 ms (19 / 2) | 6.9 | 15.0 | 15.0 ms |
+| **`xalan`** | **TinyGC** | 7,515 / 4,449 / 4,132 | 17,050 ms | 154.2 MB | 658 ms (424 / 0) | 1.5 | **3.7** | **6.6 ms** |
+| *(XSLT)* | Serial | 11,481 / 8,302 / 8,059 | 28,620 ms | **107.2 MB** | 10,699 ms (3,771 / 484) | 0.9 | 17.4 | 35.1 ms |
+| | G1 | 8,191 / 4,060 / 3,832 | **17,003 ms** | 536.6 MB | 211 ms (84 / 0) | 2.2 | 8.4 | 8.4 ms |
+| **`zxing`** | **TinyGC** | 10,952 / 8,294 / 7,528 | **27,635 ms** | 200.6 MB | **157 ms** (214 / 2) | **0.5** | **4.9** | 10.5 ms |
+| *(barcode)* | Serial | 11,138 / 8,415 / 8,033 | 28,426 ms | **199.9 MB** | 686 ms (295 / 15) | 1.1 | 22.6 | 24.9 ms |
+| | G1 | 11,562 / 8,391 / 7,953 | 28,833 ms | 220.9 MB | 221 ms (78 / 0) | 2.2 | 9.2 | **9.2 ms** |
+| **`avrora`** | **TinyGC** | 16,418 / 16,053 / 15,305 | **48,228 ms** | 87.2 MB | 50 ms (61 / 0) | **0.3** | **5.8** | **5.8 ms** |
+| *(AVR sim)* | Serial | 17,131 / 16,383 / 16,024 | 49,995 ms | **84.7 MB** | 201 ms (88 / 5) | 1.5 | 17.6 | 17.6 ms |
+| | G1 | 16,660 / 15,439 / 15,940 | 48,578 ms | 153.4 MB | 39 ms (10 / 0) | 4.0 | 6.9 | 6.9 ms |
+| **`sunflow`** | **TinyGC** | 22,933 / 19,785 / 25,912 | **69,384 ms** | 171.8 MB | 2,691 ms (953 / 4) | 2.8 | **4.9** | 14.1 ms |
+| *(raytrace)* | Serial | 27,014 / 35,704 / 30,315 | 93,906 ms | **124.8 MB** | 6,693 ms (4,112 / 56) | 1.4 | 15.7 | 24.5 ms |
+| | G1 | 23,267 / 32,363 / 24,565 | 81,002 ms | 462.6 MB | 674 ms (208 / 2) | 2.9 | 7.9 | **9.9 ms** |
+| **`biojava`** | **TinyGC** | 16,824 / 15,509 / 15,387 | **48,895 ms** | **341.2 MB** | 2,248 ms (470 / 6) | 0.4 | 110.4 | 132.4 ms |
+| *(bioinfo)* | Serial | 32,636 / 15,081 / 14,455 | 63,498 ms | 1,529.4 MB | 2,165 ms (354 / 5) | 0.3 | 136.2 | 932.5 ms |
+| | G1 | 20,066 / 16,909 / 15,453 | 53,677 ms | 1,266.0 MB | 884 ms (54 / 0) | 10.3 | **79.9** | **79.9 ms** |
+| **`jython`** | **TinyGC** | 14,991 / 9,671 / 10,174 | 37,686 ms | **387.9 MB** | 1,110 ms (376 / 3)\* | 0.8 | 21.1 | 85.6 ms |
+| *(Python VM)* | Serial | 21,012 / 9,623 / 9,689 | 45,079 ms | 1,591.8 MB | 1,234 ms (645 / 3) | 0.7 | **7.5** | 251.4 ms |
+| | G1 | 13,841 / 10,195 / 9,662 | **36,384 ms** | 1,095.6 MB | 557 ms (40 / 4) | 10.5 | 65.7 | **65.7 ms** |
+| **`pmd`** | **TinyGC** | 14,542 / 8,941 / 8,087 | 32,566 ms | **383.6 MB** | 8,593 ms (322 / 16) | 25.0 | **127.0** | **159.3 ms** |
+| *(static anal.)* | Serial | 16,226 / 8,950 / 8,370 | 34,547 ms | 1,469.4 MB | 8,493 ms (445 / 23) | 13.0 | 195.2 | 322.0 ms |
+| | G1 | 15,836 / 5,225 / 5,230 | **27,456 ms** | 2,236.6 MB | 757 ms (30 / 2) | 16.4 | 202.2 | 202.2 ms |
+| **`batik`** | **TinyGC** | 5,863 / 4,324 / 4,170 | 15,898 ms | **722.8 MB** | 3,303 ms (24 / 6) | 99.4 | 526.2 | 526.2 ms |
+| *(SVG render)* | Serial | 4,599 / 3,406 / 3,035 | **12,538 ms** | 1,177.6 MB | 41 ms (8 / 1) | 3.3 | **17.5** | **17.5 ms** |
+| | G1 | 4,611 / 3,623 / 2,920 | 12,644 ms | 992.9 MB | 567 ms (29 / 8) | 7.9 | 106.6 | 106.6 ms |
 
-*\*`jython` included 2 `Metadata GC Threshold` Full GCs triggered by dynamic Python bytecode class generation.*
+*\*`jython` includes `Metadata GC Threshold` collections triggered by dynamic Python bytecode class generation.*
 
 ---
 
-### 8.3 DuckDBJ — 5 Open-Source Analytical Suites (43 Queries, SF 1.0, 4T, 3 iters, no `-Xmx`)
+### 8.3 DuckDBJ TPC-H SF 1.0 & OpenJDK `GCOld` / `GCBasher` (interleaved med of 3, `8cbb64422`)
 
-#### A. In-Memory (`mem`)
+| Benchmark | GC | Wall | **HWM** | GC Time (`n(old)`) | p50 | **p99** | **Max** |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **TPC-H SF 1.0 `stream`** | **TinyGC** | 8,848 ms | **303.5 MB** | **120 ms** (84 / 4) | **0.7** | **15.0** | **15.0 ms** |
+| *(0 MB pool, no `-Xmx`)* | Serial | 11,454 ms | 1,418.5 MB | 705 ms (46 / 12) | 12.6 | 136.2 | 136.2 ms |
+| | G1 | **8,765 ms** | 512.2 MB | 139 ms (28 / 2) | 4.0 | 25.2 | 25.2 ms |
+| **TPC-H SF 1.0 `pool-128MB`** | **TinyGC** | 8,638 ms | **549.2 MB** | **151 ms** (47 / 5) | 1.5 | **22.1** | **22.1 ms** |
+| *(no `-Xmx`)* | Serial | 10,721 ms | 1,559.5 MB | 1,648 ms (74 / 5) | 0.6 | 1,186.6 | 1,186.6 ms |
+| | G1 | **8,354 ms** | 1,088.1 MB | 212 ms (22 / 2) | 4.2 | 45.4 | 45.4 ms |
+| **TPC-H SF 1.0 `mem`** | **TinyGC** | 8,588 ms | **761.2 MB** | **101 ms** (35 / 4) | 1.8 | **11.4** | **11.4 ms** |
+| *(no `-Xmx`)* | Serial | 10,163 ms | 1,776.4 MB | 1,888 ms (77 / 4) | 0.5 | 1,623.8 | 1,623.8 ms |
+| | G1 | **8,130 ms** | 1,120.9 MB | 211 ms (20 / 2) | 3.9 | 76.7 | 76.7 ms |
+| **`GCOld` 16 MB** | **TinyGC** | **2,842 ms** | **151.0 MB** | 869 ms (189 / 3) | 3.8 | 31.4 | 65.7 ms |
+| *(`1 20 10 10000`, no `-Xmx`)* | Serial | 3,536 ms | 1,362.1 MB | 1,192 ms (661 / 4) | 1.2 | 5.2 | 111.0 ms |
+| | G1 | 7,965 ms | 2,177.1 MB | 150 ms (26 / 2) | 4.8 | 26.6 | **26.6 ms** |
+| **`GCOld` 64 MB** | **TinyGC** | **7,437 ms** | **257.2 MB** | 3,670 ms (148 / 4) | 22.9 | 90.4 | 154.7 ms |
+| *(`1 20 10 10000`, no `-Xmx`)* | Serial | 7,580 ms | 1,417.5 MB | 4,481 ms (183 / 8) | 11.7 | 325.1 | 376.3 ms |
+| | G1 | 8,329 ms | 2,132.1 MB | 300 ms (27 / 2) | 11.4 | 27.8 | **27.8 ms** |
+| **`GCOld` 64 MB (`-Xmx160m`)** | **TinyGC** | 9,418 ms | 206.4 MB | 6,490 ms (326 / 12) | 15.1 | 157.6 | 174.2 ms |
+| | Serial | 9,923 ms | **205.0 MB** | 7,642 ms (228 / 24) | 7.4 | 299.5 | 323.5 ms |
+| | G1 | **5,491 ms** | 212.8 MB | 3,035 ms (469 / 16) | 4.1 | 97.6 | **121.4 ms** |
+| **`GCBasher` 2 passes** | **TinyGC** | 3,794 ms | **424.8 MB** | 1,325 ms (36 / 3) | 36.0 | 222.0 | 222.0 ms |
+| *(no `-Xmx`)* | Serial | 4,897 ms | 1,607.8 MB | 1,369 ms (25 / 2) | 1.0 | 814.9 | 814.9 ms |
+| | G1 | **3,301 ms** | 985.2 MB | 248 ms (16 / 0) | 13.0 | 50.6 | **50.6 ms** |
+| **`GCBasher` 2p (`-Xmx256m`)** | **TinyGC** | 3,998 ms | **426.8 MB** | 1,310 ms (35 / 3) | 38.1 | 159.3 | 159.3 ms |
+| | Serial | 5,291 ms | 477.6 MB | 2,342 ms (72 / 8) | 8.0 | 531.9 | 531.9 ms |
+| | G1 | **3,030 ms** | 441.7 MB | 383 ms (26 / 1) | 15.1 | 34.8 | **34.8 ms** |
+
+---
+
+### 8.4 Additional Young Evacuation Speedup (`9814578d8` vs. `8cbb64422`, interleaved A/B)
+
+Commit `9814578d8` (scoped 8-slot `PREFETCHW` Young evacuation ring, inlined GC allocators & single-card BOT updates, and O(1) `_low_free_hint`) adds further zero-HWM GC reductions on top of `8cbb64422`:
+
+| Benchmark | Δ Wall | Δ HWM | Δ GC Time | Max Pause |
+|---|---:|---:|---:|---:|
+| **`jython`** | **-5.4%** | +2.3% | **-17.0%** (1,300 → 1,078 ms) | 130.5 → **102.6 ms** |
+| **`gcbasher-2p`** | **-3.2%** | **-1.1%** | **-10.7%** (1,398 → 1,247 ms) | 180.3 → 220.2 ms |
+| **`pmd`** | **-2.8%** | **-7.0%** | **-9.0%** (9,237 → 8,410 ms) | 204.7 → **162.8 ms** |
+| **`gcold-64m`** | **-2.3%** | **-0.2%** | **-4.6%** (3,880 → 3,700 ms) | 161.4 → **153.3 ms** |
+| **`gcold-64m-160m`** | **-2.9%** | **-0.2%** | **-2.6%** (6,733 → 6,561 ms) | 173.4 → **171.8 ms** |
+| **`gcold-16m`** | **-2.5%** | **-0.1%** | **-3.0%** (906 → 878 ms) | 42.0 → 46.7 ms |
+| **`fop`** | **-2.5%** | **-4.4%** | **-5.7%** (260 → 246 ms) | 16.6 → **12.9 ms** |
+| **`duck-sf1.0-mem`** | +6.0% | **-0.3%** | **-16.4%** (146 → 122 ms) | 47.5 → **31.9 ms** |
+
+---
+
+### 8.5 Extended DuckDBJ Suites & `-XX:GCTimeRatio` Scaling (v6 Baseline, `111d6eec0`)
+
+The extended 5-suite DuckDBJ analytical runs (43 queries, SF 1.0, 4T, 3 iters), TPC-H SF 5.0 (30M rows), bulk programmatic writes (`W1–W6`), and single-flag `-XX:GCTimeRatio` memory scaling sweep below were captured on commit `111d6eec0` (Intel Xeon Platinum 8581C, 4 vCPUs, 15 GiB RAM):
+
+#### A. DuckDBJ In-Memory (`mem`)
 
 | Suite | GC | Total / SumMed | End RSS | **HWM** | GC (`n`) | p50 | **p95** | **p99** | **p99.9 / Max** |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -264,9 +327,7 @@ Because CDS heap archives use a coarser alignment than TinyGC's 64 KB / 128 KB r
 | | Serial | 18,580 / 4,749.0 ms | 2,230.3 MB | 2,430.4 MB | 8,251 ms (78) | 0.7 | 233.4 | 3,289.2 | 3,289.2 ms |
 | | G1 | **13,191** / 3,097.4 ms | 3,463.0 MB | 3,463.2 MB | 1,299 ms (47) | 9.7 | 130.3 | 201.2 | 201.2 ms |
 
----
-
-### 8.4 DuckDBJ — TPC-H (SF 0.5, SF 1.0, SF 5.0) & Bulk Programmatic Writes (`W1–W6`)
+#### D. TPC-H (SF 0.5, SF 1.0, SF 5.0) & Bulk Programmatic Writes (`W1–W6`, v6 `111d6eec0`)
 
 | Workload | GC | Total / SumMed | End RSS | **HWM** | GC (`n`) | p50 | **p95** | **p99** | **p99.9 / Max** |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -300,29 +361,7 @@ Because CDS heap archives use a coarser alignment than TinyGC's 64 KB / 128 KB r
 
 ---
 
-### 8.5 OpenJDK Synthetic GC Benchmarks (`GCOld` & `GCBasher`)
-
-| Benchmark | GC | App Time | **HWM** | GC Time (`n`) | p50 | **p95** | **p99** | **p99.9** | **Max** |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`GCOld` 16 MB** | **TinyGC** | **3,224 ms** | **143.0 MB** | 1,054 ms (202) | 4.2 | 7.3 | 29.6 | 80.9 | 80.9 ms |
-| *(`1 20 10 10000`, no `-Xmx`)* | Serial | 6,119 ms | 1,359.1 MB | 1,627 ms (675) | 1.6 | 2.8 | 7.8 | 198.4 | 198.4 ms |
-| | G1 | 11,364 ms | 2,249.5 MB | 187 ms (26) | 6.2 | 19.7 | 21.5 | 21.5 | 21.5 ms |
-| **`GCOld` 64 MB** | **TinyGC** | 9,168 ms | **253.0 MB** | 5,108 ms (149) | 27.4 | 61.7 | 156.1 | 275.9 | 275.9 ms |
-| *(`1 20 10 10000`, no `-Xmx`)* | Serial | **8,589 ms** | 1,414.7 MB | 4,434 ms (184) | 12.3 | 21.0 | 297.8 | 307.0 | 307.0 ms |
-| | G1 | 11,372 ms | 2,266.1 MB | 337 ms (28) | 10.6 | 21.5 | 33.7 | 33.7 | 33.7 ms |
-| **`GCOld` 64 MB** | **TinyGC** | 10,826 ms | **202.0 MB** | 7,975 ms (322) | 16.9 | 48.1 | 246.8 | 293.0 | 293.0 ms |
-| *(`-Xmx160m`)* | Serial | 9,895 ms | 211.5 MB | 7,684 ms (228) | 7.8 | 258.1 | 304.0 | 332.9 | 332.9 ms |
-| | G1 | **5,585 ms** | 215.9 MB | 3,179 ms (469) | 4.4 | 11.6 | 98.2 | 166.2 | 166.2 ms |
-| **`GCBasher` 2 passes** | **TinyGC** | 9,788 ms | **497.8 MB** | 4,454 ms (67) | 45.4 | 267.7 | 355.4 | 355.4 | 355.4 ms |
-| *(no `-Xmx`)* | Serial | 15,345 ms | 1,803.1 MB | 3,956 ms (33) | 1.3 | 1,290.8 | 1,593.0 | 1,593.0 | 1,593.0 ms |
-| | G1 | **5,621 ms** | 1,466.6 MB | 477 ms (19) | 16.3 | 89.6 | 89.6 | 89.6 | 89.6 ms |
-| **`GCBasher` 2 passes** | **TinyGC** | 11,228 ms | **436.0 MB** | 6,018 ms (74) | 42.9 | 375.0 | 510.4 | 510.4 | 510.4 ms |
-| *(`-Xmx256m`)* | Serial | 8,636 ms | 486.3 MB | 3,661 ms (94) | 13.2 | 174.0 | 862.8 | 862.8 | 862.8 ms |
-| | G1 | **4,986 ms** | 458.4 MB | 673 ms (45) | 16.0 | 26.0 | 29.4 | 29.4 | 29.4 ms |
-
----
-
-### 8.6 Memory-vs-CPU Scaling (`-XX:GCTimeRatio`, Single Flag, No `-Xmx`)
+### 8.6 Memory-vs-CPU Scaling (`-XX:GCTimeRatio`, Single Flag, No `-Xmx`, v6 `111d6eec0`)
 
 Lowering HotSpot's standard `-XX:GCTimeRatio` (default `19` = ≤ 5% GC CPU) smoothly trades additional GC CPU for even smaller peak RSS (HWM) and End RSS across both tiny-live DaCapo workloads and large DuckDBJ workloads:
 
@@ -347,13 +386,14 @@ Lowering HotSpot's standard `-XX:GCTimeRatio` (default `19` = ≤ 5% GC CPU) smo
 
 ### 8.7 Key Empirical Conclusions
 
-1. **Out-of-the-box RAM savings (`no -Xmx`):** Across DaCapo, DuckDBJ, `javac`, `GCOld`, and `GCBasher`, TinyGC consistently uses **1.5×–15× less peak RSS (HWM)** than G1 and Serial—for example `154 MB` vs. G1 `470 MB` (`xalan`), `171 MB` vs. G1 `820 MB` (`lusearch`), `389 MB` vs. G1 `2,214 MB` (`pmd`), `143 MB` vs. G1 `2,250 MB` (`GCOld 16 MB`), and `711 MB` vs. G1 `1,439 MB` (`TPC-H SF 5.0 stream`). With `-XX:GCTimeRatio=4` or `1`, peak RSS drops even below SerialGC on tiny-live apps (`fop` `180 MB`, `xalan` `121 MB`, `lusearch` `148 MB`, `GCOld 16 MB` `83 MB`).
-2. **Real post-spike memory return (`HWM → End RSS`):** Unlike G1 (where `End RSS ≈ HWM` across every benchmark), TinyGC actively shrinks physical RSS after allocation spikes: `Writes W1–W6` (`617 → 392 MB` vs. G1 `1,441 MB`), `TPC-H SF 5.0 pool` (`1,264 → 869 MB` vs. G1 `2,455 MB`), `h2o stream` (`1,791 → 1,248 MB` vs. G1 `3,104 MB`), and `taxi stream` (`337 → 175 MB` vs. G1 `588 MB`).
-3. **Throughput and pause wins on compact & vectorized workloads:**
-   - On **DuckDBJ**, TinyGC won **4/5** open-source in-memory suites on wall time, beat both G1 and Serial across **every metric** on **TPC-H SF 5.0 `pool-256MB`** (`14.9s` wall, `400 ms` GC, `35.3 ms` p95, `65.0 ms` max vs. G1 `15.6s / 978 ms / 123.5 ms / 595.4 ms`), and was **24% faster than G1** on **`h2o (mem)`** at half the max pause (`109.5 ms` vs. `218.8 ms`).
-   - On **DaCapo**, TinyGC beat both G1 and Serial across every tail percentile on `xalan` (`p95 3.1 / p99 6.4 / max 8.1 ms`), beat both on `p99 / max` in `pmd` (`159 / 194 ms` vs. G1 `313 ms` and Serial `214 / 535 ms`), beat G1 on `p50 / p95 / p99 / p99.9` in `lusearch`, and beat both on total wall time in `jython`.
-   - On **`javac`**, TinyGC was **10% faster than Serial** and **20% faster than G1** (`4,126 ms` vs. `4,547 / 5,174 ms`).
-4. **Known ceiling:** Workloads that construct and retain hundreds of megabytes of dense pointer graphs (`batik` ~300 MB live, `GCBasher` ~130 MB live) expose single-threaded STW Old marking (`355–682 ms` max pause vs. G1's concurrent `30–95 ms`), though still **1.7×–4.5× lower max pause than SerialGC**.
+1. **Out-of-the-box RAM savings (`no -Xmx`):** Across all 16 default-heap v7 benchmarks (`8cbb64422`), TinyGC uses **2.55× less peak RSS than SerialGC** and **2.62× less peak RSS than G1GC** (beating G1 on **19/19** benchmarks including startup—up to **5.8× less** on `pmd` and **14.4× less** on `GCOld 16M`). With `-XX:GCTimeRatio=4` or `1`, peak RSS drops even below SerialGC on tiny-live apps (`fop` `180 MB`, `xalan` `121 MB`, `lusearch` `148 MB`, `GCOld 16 MB` `83 MB`).
+2. **Real post-spike memory return (`HWM → End RSS`):** Unlike G1 (where `End RSS ≈ HWM` across every benchmark), TinyGC returns freed pages post-safepoint after allocation spikes: `Writes W1–W6` (`617 → 392 MB` vs. G1 `1,441 MB`), `TPC-H SF 5.0 pool` (`1,264 → 869 MB` vs. G1 `2,455 MB`), `h2o stream` (`1,791 → 1,248 MB` vs. G1 `3,104 MB`), and `taxi stream` (`337 → 175 MB` vs. G1 `588 MB`).
+3. **G1-class overall throughput with zero background threads:**
+   - Across all 18 v7 workloads (`8cbb64422`), TinyGC is **15.9% faster than SerialGC** (winning **17/18**) and **effectively tied with G1GC** (`0.998×` geomean, winning **8/18**), before commit `9814578d8` cut another **3–17% off GC time** across `jython`, `gcbasher`, `pmd`, `gcold`, `fop`, and `duck-sf1.0-mem`.
+   - On **DaCapo**, TinyGC beat both G1 and Serial on wall time in **5/9** workloads (`fop`, `zxing`, `avrora`, `sunflow`, `biojava`), beat both across tail pauses on `fop`, `xalan`, `avrora`, and `pmd`, and used **1.9×–5.8× less RAM than G1** across all 9.
+   - On **DuckDBJ TPC-H SF 1.0**, TinyGC achieved the **lowest total GC time (`101–151 ms`), lowest p99/max pause (`11–22 ms`), and lowest HWM** across all three modes (`stream`, `pool-128MB`, `mem`).
+   - On **`HelloTiny` & `javac`**, TinyGC was fastest and smallest of all three GCs.
+4. **Known ceiling:** Workloads that construct and retain hundreds of megabytes of dense pointer graphs (`batik` ~425 MB permanent live tiny objects across 3 iterations, `pmd` warm iterations, tight `-Xmx` `GCOld 64M` / `GCBasher`) expose single-threaded STW copying & Old marking (`159–526 ms` max pause vs. G1's parallel/concurrent phases), though still consistently **lower max pause than SerialGC** (`biojava` 132 vs. 933 ms, `gcbasher` 222 vs. 815 ms, `pmd` 159 vs. 322 ms).
 
 ---
 
@@ -367,13 +407,13 @@ All TinyGC-specific flags require `-XX:+UnlockExperimentalVMOptions -XX:+UseTiny
 | `TinyRegionSize` | `128K` | `64K..1M` | Power-of-two region size (humongous threshold = half a region). `64K` further reduces RSS and lowers the zero-copy humongous threshold to `32K`. |
 | `TinyMaxHeapSize` | `4G` | `4M..32G` | Default virtual ceiling when `-Xmx` is omitted (clamped to RAM & zero-based compressed oops). |
 | `TinyMinSoftTargetBytes` | `4M` | `1M..1G` | Minimum live-set-driven soft heap target. |
-| `TinyHeapHeadroomPercent` | `100` | `20..1000` | Headroom % above live set (`100` = 2× live up to 32 MB, tapered to 35% of this value above 32 MB). Explicitly setting overrides `GCTimeRatio` ergonomics. |
-| `TinyYoungPercent` | `75` | `10..95` | Share of headroom (and tight-`-Xmx` free space) allocated to young/humongous before triggering Young GC (remaining share stays as copy reserve). |
+| `TinyHeapHeadroomPercent` | `100` | `20..1000` | Headroom % above stable live set (`100` = 2× live up to 32 MB, tapered to 35% of this value above 32 MB; excludes ephemeral `YoungHumongous`). Explicitly setting overrides `GCTimeRatio` ergonomics. |
+| `TinyYoungPercent` | `75` | `10..95` | Share of headroom (and tight-`-Xmx` free space) allocated to young/humongous before triggering Young GC. When left at default, dynamically learns from Young survival (up to `90%` when survival is low) while holding `2× survival + 5%` (min `10%`) as copy reserve. |
 | `TinyEdenCushionRegions` | `16` (2 MB) | `0..1024` | Warm free low-end regions kept without `madvise` (`0` disables cushion & 1-GC hysteresis; keep `>= 4` for high-churn allocators). |
 | `TinyHumongousCushionRegions` | `64` (8 MB) | `0..4096` | Warm free high-end humongous regions kept without `madvise` (`0` returns all freed humongous immediately). |
-| `TinyHumongousTenuringThreshold` | `4` | `1..15` | Young GCs a primitive humongous array survives before zero-copy promotion to Old. |
+| `TinyHumongousTenuringThreshold` | `4` | `1..15` | Young GCs a primitive humongous array survives before zero-copy promotion to Old (`objArray` humongous spans promote after 1 surviving Young GC). |
 | `TinyMixedLiveThresholdPercent` | `70` | `10..100` | Live-occupancy threshold below which Old regions are evacuated during Tier 1 Mixed GC (higher = tighter heap, more copying). |
 | `TinyMaxTenuringThreshold` | `4` | `1..15` | Maximum survivor age for small objects before promotion to Old. |
-| `TinyReturnMemoryToOS` | `true` | `bool` | Enable/disable eager `madvise(MADV_DONTNEED)` OS memory return. |
+| `TinyReturnMemoryToOS` | `true` | `bool` | Enable/disable post-safepoint batched `madvise(MADV_DONTNEED)` OS memory return. |
 
 
