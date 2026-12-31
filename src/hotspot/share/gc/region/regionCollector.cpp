@@ -43,6 +43,7 @@
 #include "gc/shared/partialArrayState.hpp"
 #include "gc/shared/referenceProcessor.hpp"
 #include "gc/shared/referenceProcessorPhaseTimes.hpp"
+#include "gc/shared/scavengableNMethods.hpp"
 #include "gc/shared/taskqueue.inline.hpp"
 #include "gc/shared/taskTerminator.hpp"
 #include "gc/shared/weakProcessor.inline.hpp"
@@ -344,6 +345,7 @@ class RegionEvacuateTask : public WorkerTask {
   RegionHeap*                             _heap;
   RegionManager*                          _rm;
   RegionMarkBitMap*                       _bitmap;
+  RegionBlockOffsetTable*                 _bot;
   GrowableArrayCHeap<RegionDesc*, mtGC>*  _cset;
   GrowableArrayCHeap<RegionDesc*, mtGC>*  _targets;
   Mutex*                                  _target_lock;
@@ -352,7 +354,8 @@ class RegionEvacuateTask : public WorkerTask {
 
   RegionDesc* allocate_target_region(bool is_small) {
     MutexLocker ml(_target_lock, Mutex::_no_safepoint_check_flag);
-    RegionDesc* t = is_small ? _rm->allocate_small_region() : _rm->allocate_medium_region();
+    RegionDesc* t = is_small ? _rm->allocate_small_region(RegionDesc::Old)
+                             : _rm->allocate_medium_region(RegionDesc::Old);
     guarantee(t != nullptr, "RegionGC: failed to allocate evacuation target region (is_small=%d)", is_small);
     t->set_evac_target(true);
     _targets->append(t);
@@ -368,6 +371,7 @@ public:
       _heap(heap),
       _rm(heap->region_manager()),
       _bitmap(heap->mark_bitmap()),
+      _bot(heap->bot()),
       _cset(cset),
       _targets(targets),
       _target_lock(target_lock),
@@ -413,6 +417,10 @@ public:
         Copy::aligned_disjoint_words(live, dst, words);
         // Record forwarding pointer in source object header for Phase 4 fixup.
         FullGCForwarding::forward_to(src_obj, cast_to_oop(dst));
+        // Maintain BOT on the new Old target region.
+        if (RegionGCGenerational) {
+          _bot->update_for_block(dst, dst + words);
+        }
 
         size_t bytes = words * HeapWordSize;
         target->add_live_bytes(bytes);
@@ -671,6 +679,7 @@ void RegionCollector::phase1_mark(bool clear_all_soft_refs, uint num_workers) {
       CodeCache::do_unloading(unloading_occurred);
     }
     ctx.purge_nmethods();
+    ScavengableNMethods::prune_unlinked_nmethods();
     ctx.free_nmethods();
     Klass::clean_weak_klass_links(unloading_occurred);
     ClassLoaderDataGraph::purge(true /* at_safepoint */);
@@ -708,6 +717,7 @@ void RegionCollector::phase2_sweep_and_select_cset(bool clear_all_soft_refs, uin
     }
 
     if (r->is_large()) {
+      r->set_generation(RegionDesc::Old);
       _large_regions.append(r);
       continue;
     }
@@ -798,9 +808,12 @@ void RegionCollector::phase2_sweep_and_select_cset(bool clear_all_soft_refs, uin
   select_class(medium_candidates, rm->medium_granules());
 
   // Step 3: Fill dead gaps in kept Small/Medium regions (100% heap parsability,
-  // safe across ClassLoaderDataGraph::purge) and disclaim newly-freed tail pages.
+  // safe across ClassLoaderDataGraph::purge), promote to Old, rebuild BOT, and
+  // disclaim newly-freed tail pages.
+  RegionBlockOffsetTable* bot = _heap->bot();
   for (int i = 0; i < _kept_regions.length(); i++) {
     RegionDesc* r = _kept_regions.at(i);
+    r->set_generation(RegionDesc::Old);
     HeapWord* prev_end = r->bottom();
     HeapWord* limit = r->top();
 
@@ -820,6 +833,10 @@ void RegionCollector::phase2_sweep_and_select_cset(bool clear_all_soft_refs, uin
     if (prev_end < limit) {
       r->set_top(prev_end);
       rm->disclaim_tail_pages(r);
+    }
+
+    if (RegionGCGenerational) {
+      bot->rebuild_for_region(r);
     }
   }
 }
@@ -845,6 +862,7 @@ void RegionCollector::phase5_reclaim_and_disclaim() {
   GCTraceTime(Debug, gc, phases) tm("Phase 5: Reclaim & Disclaim", _heap->gc_timer());
 
   RegionManager* rm = _heap->region_manager();
+  RegionCardTable* ct = _heap->card_table();
 
   // Free and immediately MADV_DONTNEED all evacuated CSet regions.
   for (int i = 0; i < _cset_regions.length(); i++) {
@@ -857,10 +875,22 @@ void RegionCollector::phase5_reclaim_and_disclaim() {
   for (int i = 0; i < _target_regions.length(); i++) {
     RegionDesc* r = _target_regions.at(i);
     r->set_evac_target(false);
+    r->set_generation(RegionDesc::Old);
     rm->disclaim_tail_pages(r);
   }
 
-  // Shrink high-water committed tail (uncommits heap, card table, and bitmap tail).
+  // After Full GC all surviving regions are Old (zero Young regions exist),
+  // so clear all Old cards cleanly and prune ScavengableNMethods.
+  if (RegionGCGenerational) {
+    auto clear_old_cards = [&](RegionDesc* r) {
+      assert(r->is_old(), "All regions surviving Full GC must be Old");
+      ct->clear_region(r->bottom(), r->end());
+    };
+    rm->active_regions_do(clear_old_cards);
+    ScavengableNMethods::prune_nmethods_not_into_young();
+  }
+
+  // Shrink high-water committed tail (uncommits heap, card table, BOT, and bitmap tail).
   rm->shrink_committed_tail();
 
   // Drop the entire mark bitmap's physical RSS back to 0 between cycles!
@@ -888,9 +918,10 @@ void RegionCollector::collect(bool clear_all_soft_refs) {
     Universe::verify("Before GC");
   }
 
-  // Retire TLABs and detach current active allocation regions.
+  // Retire TLABs, detach active mutator regions, and drop Minor GC reusable Old lists.
   _heap->ensure_parsability(true);
   _heap->clear_active_alloc_regions();
+  _heap->clear_reusable_old_regions();
 
   COMPILER2_PRESENT(DerivedPointerTable::clear());
   CodeCache::on_gc_marking_cycle_start();
@@ -907,6 +938,7 @@ void RegionCollector::collect(bool clear_all_soft_refs) {
     r->reset_live_bytes();
     r->set_compacting(false);
     r->set_evac_target(false);
+    r->set_in_young_cset(false);
   };
   _heap->region_manager()->active_regions_do(reset_region);
 
@@ -932,7 +964,7 @@ void RegionCollector::collect(bool clear_all_soft_refs) {
     log_debug(gc, phases)("No regions selected for compaction; skipping evacuate & adjust.");
   }
 
-  // Phase 5: Reclaim CSet, shrink committed tail, disclaim mark bitmap.
+  // Phase 5: Reclaim CSet, clear Old cards, shrink committed tail, disclaim mark bitmap.
   phase5_reclaim_and_disclaim();
 
   COMPILER2_PRESENT(DerivedPointerTable::update_pointers());
@@ -947,7 +979,7 @@ void RegionCollector::collect(bool clear_all_soft_refs) {
   };
   _heap->region_manager()->active_regions_do(sum_live);
 
-  _heap->update_after_gc(live_after);
+  _heap->update_after_full_gc(live_after);
   MetaspaceGC::compute_new_size();
   _heap->resize_all_tlabs();
   MemoryService::track_memory_usage();

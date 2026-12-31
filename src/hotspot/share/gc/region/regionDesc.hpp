@@ -52,6 +52,7 @@ public:
 private:
   HeapWord*         _bottom;
   HeapWord*         _end;
+  HeapWord*         _saved_top;
   Atomic<HeapWord*> _top;
   Atomic<size_t>    _live_bytes;
   Atomic<size_t>    _pin_count;
@@ -62,51 +63,58 @@ private:
   Generation        _generation;
   bool              _compacting;
   bool              _evac_target;
+  bool              _in_young_cset;
 
 public:
   void init_free(uint32_t index, HeapWord* bottom, size_t granule_words) {
-    _bottom       = bottom;
-    _end          = bottom + granule_words;
+    _bottom        = bottom;
+    _end           = bottom + granule_words;
+    _saved_top     = bottom;
     _top.store_relaxed(bottom);
     _live_bytes.store_relaxed(0);
     _pin_count.store_relaxed(0);
-    _index        = index;
-    _head_index   = index;
-    _num_granules = 1;
-    _state        = Free;
-    _generation   = Old;
-    _compacting   = false;
-    _evac_target  = false;
+    _index         = index;
+    _head_index    = index;
+    _num_granules  = 1;
+    _state         = Free;
+    _generation    = Old;
+    _compacting    = false;
+    _evac_target   = false;
+    _in_young_cset = false;
   }
 
   void init_head(State state, Generation gen, uint32_t num_granules,
                  HeapWord* bottom, HeapWord* end) {
     assert(state == Small || state == Medium || state == Large, "must be head state");
-    _bottom       = bottom;
-    _end          = end;
+    _bottom        = bottom;
+    _end           = end;
+    _saved_top     = bottom;
     _top.store_relaxed(bottom);
     _live_bytes.store_relaxed(0);
     _pin_count.store_relaxed(0);
-    _head_index   = _index;
-    _num_granules = num_granules;
-    _state        = state;
-    _generation   = gen;
-    _compacting   = false;
-    _evac_target  = false;
+    _head_index    = _index;
+    _num_granules  = num_granules;
+    _state         = state;
+    _generation    = gen;
+    _compacting    = false;
+    _evac_target   = false;
+    _in_young_cset = false;
   }
 
   void init_continuation(uint32_t head_index, HeapWord* bottom, size_t granule_words) {
-    _bottom       = bottom;
-    _end          = bottom + granule_words;
+    _bottom        = bottom;
+    _end           = bottom + granule_words;
+    _saved_top     = bottom;
     _top.store_relaxed(bottom);
     _live_bytes.store_relaxed(0);
     _pin_count.store_relaxed(0);
-    _head_index   = head_index;
-    _num_granules = 0;
-    _state        = Continuation;
-    _generation   = Old;
-    _compacting   = false;
-    _evac_target  = false;
+    _head_index    = head_index;
+    _num_granules  = 0;
+    _state         = Continuation;
+    _generation    = Old;
+    _compacting    = false;
+    _evac_target   = false;
+    _in_young_cset = false;
   }
 
   uint32_t index() const        { return _index; }
@@ -123,10 +131,13 @@ public:
 
   Generation generation() const { return _generation; }
   bool is_young() const         { return _generation == Young; }
+  bool is_old() const           { return _generation == Old; }
   void set_generation(Generation g) { _generation = g; }
 
   HeapWord* bottom() const      { return _bottom; }
   HeapWord* end() const         { return _end; }
+  HeapWord* saved_top() const   { return _saved_top; }
+  void set_saved_top(HeapWord* t) { _saved_top = t; }
   HeapWord* top() const         { return _top.load_relaxed(); }
   HeapWord* top_acquire() const { return _top.load_acquire(); }
   void set_top(HeapWord* t)     { _top.store_relaxed(t); }
@@ -189,6 +200,9 @@ public:
 
   bool is_evac_target() const           { return _evac_target; }
   void set_evac_target(bool v)          { _evac_target = v; }
+
+  bool is_in_young_cset() const         { return _in_young_cset; }
+  void set_in_young_cset(bool v)        { _in_young_cset = v; }
 
   const char* state_name() const {
     switch (_state) {

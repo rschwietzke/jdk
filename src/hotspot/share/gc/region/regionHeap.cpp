@@ -26,12 +26,14 @@
 #include "gc/region/regionHeap.inline.hpp"
 #include "gc/region/regionMemoryPool.hpp"
 #include "gc/region/regionVMOperations.hpp"
+#include "gc/region/regionYoungCollector.hpp"
 #include "gc/shared/cardTableBarrierSet.hpp"
 #include "gc/shared/fullGCForwarding.hpp"
 #include "gc/shared/gc_globals.hpp"
 #include "gc/shared/gcLocker.hpp"
 #include "gc/shared/gcLogPrecious.hpp"
 #include "gc/shared/locationPrinter.inline.hpp"
+#include "gc/shared/scavengableNMethods.hpp"
 #include "logging/log.hpp"
 #include "memory/metaspaceUtils.hpp"
 #include "memory/universe.hpp"
@@ -46,27 +48,48 @@
 #include "utilities/align.hpp"
 #include "utilities/ostream.hpp"
 
+bool RegionIsScavengableClosure::do_object_b(oop obj) {
+  return RegionHeap::heap()->is_in_young(obj);
+}
+
+bool RegionYoungIsAliveClosure::do_object_b(oop obj) {
+  return !RegionHeap::heap()->is_in_young_cset(obj) || obj->is_forwarded();
+}
+
 RegionHeap::RegionHeap() :
     _region_manager(),
     _card_table(nullptr),
+    _bot(),
     _mark_bitmap(),
     _workers(nullptr),
     _always_true_closure(),
     _is_alive_closure(&_mark_bitmap),
+    _is_scavengable(),
+    _young_is_alive_closure(),
     _ref_processor(nullptr),
+    _young_ref_processor(nullptr),
     _gc_timer(),
     _gc_tracer(),
+    _young_gc_tracer(),
     _memory_manager("RegionGC"),
     _pool(nullptr),
     _current_small_region(nullptr),
     _current_medium_region(nullptr),
+    _reusable_old_small(),
+    _reusable_old_medium(),
     _small_object_limit_words(0),
     _medium_object_limit_words(0),
     _max_tlab_size(0),
     _used_bytes(0),
+    _young_bytes(0),
+    _old_bytes(0),
     _allocated_bytes_since_gc(0),
+    _allocated_bytes_since_full_gc(0),
     _last_live_bytes(0),
-    _gc_trigger_bytes(0) {
+    _last_old_live_bytes(0),
+    _gc_trigger_bytes(0),
+    _young_trigger_bytes(0),
+    _old_trigger_bytes(0) {
 }
 
 RegionHeap* RegionHeap::heap() {
@@ -97,10 +120,12 @@ jint RegionHeap::initialize() {
   _card_table->initialize(_reserved.start(), _reserved.end());
   BarrierSet::set_barrier_set(new CardTableBarrierSet(_card_table));
 
-  // Initialize on-demand mark bitmap and region manager.
+  // Initialize Block Offset Table, on-demand mark bitmap, and region manager.
+  _bot.initialize(_reserved);
   _mark_bitmap.initialize(_reserved);
-  _region_manager.initialize(heap_rs, _card_table, &_mark_bitmap);
+  _region_manager.initialize(heap_rs, _card_table, &_mark_bitmap, &_bot);
 
+  ScavengableNMethods::initialize(&_is_scavengable);
   FullGCForwarding::initialize(_reserved);
 
   // STW pause worker pool (zero concurrent background threads).
@@ -116,14 +141,16 @@ jint RegionHeap::initialize() {
   _max_tlab_size = MIN2(CollectedHeap::max_tlab_size(),
                         align_object_size(_small_object_limit_words));
 
-  // Initial trigger before first GC: honor InitialHeapSize / SoftMaxHeapSize / MinTrigger.
+  // Initial triggers before first GC.
+  size_t soft_max = effective_soft_max_bytes();
   size_t init_trigger = MAX2<size_t>(RegionGCMinTriggerBytes,
-                                     MIN2<size_t>(InitialHeapSize, effective_soft_max_bytes()));
-  // Avoid waiting too long on large default InitialHeapSize when RSS efficiency matters.
+                                     MIN2<size_t>(InitialHeapSize, soft_max));
   size_t capped_init = MIN2<size_t>(init_trigger, MAX2<size_t>(32 * M, RegionGCMinTriggerBytes));
-  _gc_trigger_bytes = MIN2(capped_init, effective_soft_max_bytes());
+  _gc_trigger_bytes = MIN2(capped_init, soft_max);
+  _old_trigger_bytes = _gc_trigger_bytes;
+  _young_trigger_bytes = compute_young_trigger_bytes(0);
 
-  log_info_p(gc, init)("RegionGC initialized: Granule=%zuK Small=%zuK(<=%zuK) Medium=%zuK(<=%zuK) Large>%zuK Max=%zuM SoftMax=%zuM Workers=%u Disclaim=%s",
+  log_info_p(gc, init)("RegionGC initialized: Granule=%zuK Small=%zuK(<=%zuK) Medium=%zuK(<=%zuK) Large>%zuK Max=%zuM SoftMax=%zuM Workers=%u Gen=%s YoungMin=%zuM Tenuring=%u Disclaim=%s",
                        RegionGranuleSize / K,
                        RegionSmallSize / K,
                        RegionSmallObjectLimit / K,
@@ -131,8 +158,11 @@ jint RegionHeap::initialize() {
                        RegionMediumObjectLimit / K,
                        RegionMediumObjectLimit / K,
                        max_byte_size / M,
-                       effective_soft_max_bytes() / M,
+                       soft_max / M,
                        ParallelGCThreads,
+                       BOOL_TO_STR(RegionGCGenerational),
+                       RegionGCYoungSizeMin / M,
+                       RegionGCTenuringThreshold,
                        BOOL_TO_STR(RegionGCDisclaimImmediate));
 
   return JNI_OK;
@@ -151,6 +181,11 @@ void RegionHeap::post_initialize() {
                                           ParallelGCThreads,
                                           false /* concurrent_discovery */,
                                           &_is_alive_closure);
+  _young_ref_processor = new ReferenceProcessor(&_always_true_closure,
+                                                ParallelGCThreads,
+                                                ParallelGCThreads,
+                                                false /* concurrent_discovery */,
+                                                &_young_is_alive_closure);
 }
 
 GrowableArray<GCMemoryManager*> RegionHeap::memory_managers() {
@@ -191,20 +226,102 @@ size_t RegionHeap::effective_soft_max_bytes() const {
   return clamp(soft_max, MinHeapSize, max_capacity());
 }
 
-bool RegionHeap::should_trigger_gc_locked(size_t extra_bytes) const {
-  // Never trigger GC before VM initialization completes.
-  if (!is_init_completed()) {
+size_t RegionHeap::compute_young_trigger_bytes(size_t old_live) const {
+  size_t soft_max = effective_soft_max_bytes();
+  size_t young_min = MIN2<size_t>(RegionGCYoungSizeMin, soft_max / 2);
+  young_min = MAX2<size_t>(young_min, RegionSmallSize * 4);
+
+  size_t young_max = (RegionGCYoungSizeMax > 0)
+                     ? RegionGCYoungSizeMax
+                     : clamp<size_t>(soft_max / 4, young_min, 256 * M);
+  young_max = MAX2(young_max, young_min);
+
+  size_t scaled = (size_t)((double)old_live * (double)RegionGCYoungPercent / 100.0);
+  size_t target = clamp(scaled, young_min, young_max);
+
+  // Keep Old + Young within SoftMaxHeapSize when possible while preventing tiny Young thrash.
+  if (old_live + young_min <= soft_max) {
+    target = MIN2(target, soft_max - old_live);
+  }
+  return MAX2(target, RegionSmallSize * 4);
+}
+
+bool RegionHeap::should_trigger_minor_gc_locked(size_t extra_bytes) const {
+  if (!is_init_completed() || !RegionGCGenerational) {
     return false;
   }
-  size_t active_after = _region_manager.active_bytes() + extra_bytes;
-  if (active_after > effective_soft_max_bytes()) {
-    return true;
-  }
-  size_t alloc_since = _allocated_bytes_since_gc.load_relaxed();
-  if (_last_live_bytes + alloc_since + extra_bytes > _gc_trigger_bytes) {
+  if (_young_bytes.load_relaxed() + extra_bytes > _young_trigger_bytes) {
     return true;
   }
   return false;
+}
+
+bool RegionHeap::should_trigger_full_gc_locked(size_t extra_bytes) const {
+  if (!is_init_completed()) {
+    return false;
+  }
+
+  size_t soft_max = effective_soft_max_bytes();
+  if (!RegionGCGenerational) {
+    size_t active_after = _region_manager.active_bytes() + extra_bytes;
+    if (active_after > soft_max) {
+      return true;
+    }
+    size_t alloc_since = _allocated_bytes_since_gc.load_relaxed();
+    if (_last_live_bytes + alloc_since + extra_bytes > _gc_trigger_bytes) {
+      return true;
+    }
+    return false;
+  }
+
+  // Generational Full GC triggers:
+  // 1. Old set exceeded adaptive Old headroom budget.
+  size_t old_now = _old_bytes.load_relaxed();
+  if (old_now + extra_bytes > _old_trigger_bytes) {
+    return true;
+  }
+  // 2. Old bytes alone exceed SoftMaxHeapSize (Minor GC cannot free Old).
+  if (old_now + extra_bytes > soft_max && old_now > _last_old_live_bytes) {
+    return true;
+  }
+  // 3. Periodic Old reclamation: if Old holds significant data and cumulative
+  // allocations since the last Full GC exceed RegionGCOldReclaimAllocRatio * Old,
+  // run a Full GC so dropped caches in Old are reclaimed promptly even with 0 promotion.
+  if (old_now >= RegionGCMinTriggerBytes) {
+    size_t reclaim_threshold = MAX2<size_t>(old_now * RegionGCOldReclaimAllocRatio, 64 * M);
+    if (_allocated_bytes_since_full_gc.load_relaxed() + extra_bytes > reclaim_threshold) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool RegionHeap::should_trigger_gc_locked(size_t extra_bytes, bool is_young_alloc) const {
+  if (!is_init_completed()) {
+    return false;
+  }
+  if (!RegionGCGenerational) {
+    return should_trigger_full_gc_locked(extra_bytes);
+  }
+  if (is_young_alloc) {
+    if (should_trigger_minor_gc_locked(extra_bytes)) {
+      return true;
+    }
+    size_t active_after = _region_manager.active_bytes() + extra_bytes;
+    if (active_after > effective_soft_max_bytes()) {
+      return true;
+    }
+    return false;
+  } else {
+    if (should_trigger_full_gc_locked(extra_bytes)) {
+      return true;
+    }
+    size_t active_after = _region_manager.active_bytes() + extra_bytes;
+    if (active_after > effective_soft_max_bytes()) {
+      return true;
+    }
+    return false;
+  }
 }
 
 HeapWord* RegionHeap::try_allocate_small_fast(size_t word_size) {
@@ -214,7 +331,13 @@ HeapWord* RegionHeap::try_allocate_small_fast(size_t word_size) {
     if (res != nullptr) {
       size_t bytes = word_size * HeapWordSize;
       _used_bytes.add_then_fetch(bytes, memory_order_relaxed);
+      if (RegionGCGenerational) {
+        _young_bytes.add_then_fetch(bytes, memory_order_relaxed);
+      } else {
+        _old_bytes.add_then_fetch(bytes, memory_order_relaxed);
+      }
       _allocated_bytes_since_gc.add_then_fetch(bytes, memory_order_relaxed);
+      _allocated_bytes_since_full_gc.add_then_fetch(bytes, memory_order_relaxed);
       return res;
     }
   }
@@ -228,7 +351,13 @@ HeapWord* RegionHeap::try_allocate_medium_fast(size_t word_size) {
     if (res != nullptr) {
       size_t bytes = word_size * HeapWordSize;
       _used_bytes.add_then_fetch(bytes, memory_order_relaxed);
+      if (RegionGCGenerational) {
+        _young_bytes.add_then_fetch(bytes, memory_order_relaxed);
+      } else {
+        _old_bytes.add_then_fetch(bytes, memory_order_relaxed);
+      }
       _allocated_bytes_since_gc.add_then_fetch(bytes, memory_order_relaxed);
+      _allocated_bytes_since_full_gc.add_then_fetch(bytes, memory_order_relaxed);
       return res;
     }
   }
@@ -242,11 +371,12 @@ HeapWord* RegionHeap::allocate_small_locked(size_t word_size, bool respect_trigg
     return res;
   }
 
-  if (respect_trigger && should_trigger_gc_locked(RegionSmallSize)) {
+  if (respect_trigger && should_trigger_gc_locked(RegionSmallSize, RegionGCGenerational)) {
     return nullptr;
   }
 
-  RegionDesc* r = _region_manager.allocate_small_region();
+  RegionDesc::Generation gen = RegionGCGenerational ? RegionDesc::Young : RegionDesc::Old;
+  RegionDesc* r = _region_manager.allocate_small_region(gen);
   if (r == nullptr) {
     return nullptr;
   }
@@ -257,7 +387,13 @@ HeapWord* RegionHeap::allocate_small_locked(size_t word_size, bool respect_trigg
 
   size_t bytes = word_size * HeapWordSize;
   _used_bytes.add_then_fetch(bytes, memory_order_relaxed);
+  if (RegionGCGenerational) {
+    _young_bytes.add_then_fetch(bytes, memory_order_relaxed);
+  } else {
+    _old_bytes.add_then_fetch(bytes, memory_order_relaxed);
+  }
   _allocated_bytes_since_gc.add_then_fetch(bytes, memory_order_relaxed);
+  _allocated_bytes_since_full_gc.add_then_fetch(bytes, memory_order_relaxed);
   return res;
 }
 
@@ -267,11 +403,12 @@ HeapWord* RegionHeap::allocate_medium_locked(size_t word_size, bool respect_trig
     return res;
   }
 
-  if (respect_trigger && should_trigger_gc_locked(RegionMediumSize)) {
+  if (respect_trigger && should_trigger_gc_locked(RegionMediumSize, RegionGCGenerational)) {
     return nullptr;
   }
 
-  RegionDesc* r = _region_manager.allocate_medium_region();
+  RegionDesc::Generation gen = RegionGCGenerational ? RegionDesc::Young : RegionDesc::Old;
+  RegionDesc* r = _region_manager.allocate_medium_region(gen);
   if (r == nullptr) {
     return nullptr;
   }
@@ -282,7 +419,13 @@ HeapWord* RegionHeap::allocate_medium_locked(size_t word_size, bool respect_trig
 
   size_t bytes = word_size * HeapWordSize;
   _used_bytes.add_then_fetch(bytes, memory_order_relaxed);
+  if (RegionGCGenerational) {
+    _young_bytes.add_then_fetch(bytes, memory_order_relaxed);
+  } else {
+    _old_bytes.add_then_fetch(bytes, memory_order_relaxed);
+  }
   _allocated_bytes_since_gc.add_then_fetch(bytes, memory_order_relaxed);
+  _allocated_bytes_since_full_gc.add_then_fetch(bytes, memory_order_relaxed);
   return res;
 }
 
@@ -290,17 +433,20 @@ HeapWord* RegionHeap::allocate_large_locked(size_t word_size, bool respect_trigg
   size_t bytes = word_size * HeapWordSize;
   size_t span_bytes = align_up(bytes, _region_manager.granule_bytes());
 
-  if (respect_trigger && should_trigger_gc_locked(span_bytes)) {
+  if (respect_trigger && should_trigger_gc_locked(span_bytes, /* is_young_alloc */ false)) {
     return nullptr;
   }
 
-  RegionDesc* r = _region_manager.allocate_large_region(word_size);
+  // Large objects always allocate directly into Old (never copied, 0 BOT overhead).
+  RegionDesc* r = _region_manager.allocate_large_region(word_size, RegionDesc::Old);
   if (r == nullptr) {
     return nullptr;
   }
 
   _used_bytes.add_then_fetch(bytes, memory_order_relaxed);
+  _old_bytes.add_then_fetch(bytes, memory_order_relaxed);
   _allocated_bytes_since_gc.add_then_fetch(bytes, memory_order_relaxed);
+  _allocated_bytes_since_full_gc.add_then_fetch(bytes, memory_order_relaxed);
   return r->bottom();
 }
 
@@ -432,7 +578,27 @@ HeapWord* RegionHeap::satisfy_failed_allocation(size_t word_size, bool is_tlab) 
     return res;
   }
 
-  // Run normal STW collection (preserve soft references).
+  // In generational mode, try a fast parallel Minor GC first unless an Old/Full
+  // GC trigger has already fired (accounting for Large Old allocations).
+  bool is_large_alloc = !is_tlab && (word_size > _medium_object_limit_words);
+  size_t old_extra = is_large_alloc
+                     ? align_up(word_size * HeapWordSize, _region_manager.granule_bytes())
+                     : 0;
+  if (RegionGCGenerational && !should_trigger_full_gc_locked(old_extra)) {
+    bool minor_ran = collect_minor_at_safepoint();
+    if (minor_ran) {
+      // If Minor GC promotions did not push Old past its Full GC trigger,
+      // satisfy the allocation directly without running a Full GC.
+      if (!should_trigger_full_gc_locked(old_extra)) {
+        res = allocate_no_gc(word_size, is_tlab, /* respect_trigger */ false);
+        if (res != nullptr) {
+          return res;
+        }
+      }
+    }
+  }
+
+  // Run Full STW collection (preserve soft references).
   collect_at_safepoint(/* clear_all_soft_refs */ false);
 
   res = allocate_no_gc(word_size, is_tlab, /* respect_trigger */ false);
@@ -474,10 +640,20 @@ void RegionHeap::collect_at_safepoint(bool clear_all_soft_refs) {
   collector.collect(clear_all_soft_refs);
 }
 
-void RegionHeap::update_after_gc(size_t live_bytes) {
+bool RegionHeap::collect_minor_at_safepoint() {
+  assert(SafepointSynchronize::is_at_safepoint(), "must be at safepoint");
+  RegionYoungCollector collector(this);
+  return collector.collect();
+}
+
+void RegionHeap::update_after_full_gc(size_t live_bytes) {
   _last_live_bytes = live_bytes;
+  _last_old_live_bytes = live_bytes;
   _used_bytes.store_relaxed(live_bytes);
+  _young_bytes.store_relaxed(0);
+  _old_bytes.store_relaxed(live_bytes);
   _allocated_bytes_since_gc.store_relaxed(0);
+  _allocated_bytes_since_full_gc.store_relaxed(0);
 
   size_t headroom = (size_t)((double)live_bytes * (double)RegionGCHeadroomPercent / 100.0);
   headroom = MAX2<size_t>(headroom, RegionGCMinTriggerBytes);
@@ -494,6 +670,27 @@ void RegionHeap::update_after_gc(size_t live_bytes) {
   } else {
     _gc_trigger_bytes = MIN2(live_bytes + RegionGCMinTriggerBytes, max_capacity());
   }
+
+  _old_trigger_bytes = _gc_trigger_bytes;
+  _young_trigger_bytes = compute_young_trigger_bytes(live_bytes);
+
+  update_capacity_and_used_at_gc();
+}
+
+void RegionHeap::update_after_minor_gc(size_t survived_young_bytes,
+                                       size_t promoted_old_bytes,
+                                       size_t old_bytes_total) {
+  (void)promoted_old_bytes;
+  size_t total_used = survived_young_bytes + old_bytes_total;
+  _used_bytes.store_relaxed(total_used);
+  _young_bytes.store_relaxed(survived_young_bytes);
+  _old_bytes.store_relaxed(old_bytes_total);
+  _allocated_bytes_since_gc.store_relaxed(0);
+
+  // Recompute Young trigger budget so To-Survivor bytes + fresh Eden headroom
+  // stays well-sized even if survivors are non-trivial.
+  size_t base_young = compute_young_trigger_bytes(old_bytes_total);
+  _young_trigger_bytes = MAX2(base_young, survived_young_bytes + MAX2(base_young / 2, RegionSmallSize * 8));
 
   update_capacity_and_used_at_gc();
 }
@@ -547,14 +744,36 @@ void RegionHeap::gc_threads_do(ThreadClosure* tc) const {
   }
 }
 
+void RegionHeap::register_nmethod(nmethod* nm) {
+  ScavengableNMethods::register_nmethod(nm);
+}
+
+void RegionHeap::unregister_nmethod(nmethod* nm) {
+  ScavengableNMethods::unregister_nmethod(nm);
+}
+
+void RegionHeap::verify_nmethod(nmethod* nm) {
+  ScavengableNMethods::verify_nmethod(nm);
+}
+
 void RegionHeap::prepare_for_verify() {
   ensure_parsability(false);
 }
 
 class RegionVerifyOopClosure : public BasicOopIterateClosure {
   const RegionHeap* _heap;
+  bool              _check_old_to_young;
+  bool              _has_unmarked_young_ref;
+
 public:
-  explicit RegionVerifyOopClosure(const RegionHeap* heap) : _heap(heap) {}
+  RegionVerifyOopClosure(const RegionHeap* heap, bool check_old_to_young) :
+      _heap(heap),
+      _check_old_to_young(check_old_to_young),
+      _has_unmarked_young_ref(false) {}
+
+  bool has_unmarked_young_ref() const { return _has_unmarked_young_ref; }
+  void reset_unmarked_young_ref()     { _has_unmarked_young_ref = false; }
+
   template <typename T>
   void do_oop_work(T* p) {
     T raw = RawAccess<>::oop_load(p);
@@ -563,6 +782,11 @@ public:
       guarantee(_heap->is_in(obj), "RegionGC verify: oop " PTR_FORMAT " at " PTR_FORMAT " not in heap",
                 p2i(obj), p2i(p));
       guarantee(oopDesc::is_oop(obj), "RegionGC verify: invalid oop " PTR_FORMAT, p2i(obj));
+      if (_check_old_to_young && _heap->is_in_young(obj)) {
+        if (!_heap->card_table()->is_dirty_for_addr(p)) {
+          _has_unmarked_young_ref = true;
+        }
+      }
     }
   }
   void do_oop(oop* p) override       { do_oop_work(p); }
@@ -571,23 +795,38 @@ public:
 
 void RegionHeap::verify(VerifyOption option) {
   ensure_parsability(false);
-  RegionVerifyOopClosure cl(this);
   auto verify_region = [&](RegionDesc* r) {
     guarantee(r->is_head(), "expected head region");
+    const bool check_cards = RegionGCGenerational && r->is_old();
+    RegionVerifyOopClosure cl(this, check_cards);
+
     if (r->is_large()) {
       if (r->top() > r->bottom()) {
         oop obj = cast_to_oop(r->bottom());
         guarantee(oopDesc::is_oop(obj), "invalid large oop " PTR_FORMAT, p2i(obj));
+        cl.reset_unmarked_young_ref();
         obj->oop_iterate(&cl);
+        if (check_cards && cl.has_unmarked_young_ref()) {
+          guarantee(!obj->is_objArray() && _card_table->is_dirty_for_addr(obj),
+                    "RegionGC verify: unmarked Old->Young pointer in Large oop " PTR_FORMAT, p2i(obj));
+        }
       }
     } else {
+      if (check_cards) {
+        _bot.verify_region(r);
+      }
       HeapWord* cur = r->bottom();
       HeapWord* limit = r->top();
       while (cur < limit) {
         oop obj = cast_to_oop(cur);
         guarantee(oopDesc::is_oop(obj), "invalid oop " PTR_FORMAT, p2i(obj));
         size_t sz = obj->size();
+        cl.reset_unmarked_young_ref();
         obj->oop_iterate(&cl);
+        if (check_cards && cl.has_unmarked_young_ref()) {
+          guarantee(!obj->is_objArray() && _card_table->is_dirty_for_addr(obj),
+                    "RegionGC verify: unmarked Old->Young pointer in Old oop " PTR_FORMAT, p2i(obj));
+        }
         cur += sz;
       }
       guarantee(cur == limit, "region walk overshoot");
@@ -597,8 +836,10 @@ void RegionHeap::verify(VerifyOption option) {
 }
 
 void RegionHeap::print_heap_on(outputStream* st) const {
-  st->print_cr("RegionGC heap: used=%zuK capacity=%zuK active=%zuK committed=%zuK max=%zuK",
+  st->print_cr("RegionGC heap: used=%zuK (young=%zuK old=%zuK) capacity=%zuK active=%zuK committed=%zuK max=%zuK",
                used() / K,
+               _young_bytes.load_relaxed() / K,
+               _old_bytes.load_relaxed() / K,
                capacity() / K,
                _region_manager.active_bytes() / K,
                _region_manager.committed_bytes() / K,
@@ -625,8 +866,8 @@ bool RegionHeap::print_location(outputStream* st, void* addr) const {
   uint32_t idx = _region_manager.addr_to_granule(addr);
   if (idx < _region_manager.committed_granules()) {
     RegionDesc* r = _region_manager.head_region_for(addr);
-    st->print_cr(PTR_FORMAT " is in RegionGC %s region #%u [" PTR_FORMAT ", " PTR_FORMAT ", " PTR_FORMAT ")",
-                 p2i(addr), r->state_name(), r->index(),
+    st->print_cr(PTR_FORMAT " is in RegionGC %s(%s) region #%u [" PTR_FORMAT ", " PTR_FORMAT ", " PTR_FORMAT ")",
+                 p2i(addr), r->state_name(), r->is_young() ? "Young" : "Old", r->index(),
                  p2i(r->bottom()), p2i(r->top()), p2i(r->end()));
     return true;
   }

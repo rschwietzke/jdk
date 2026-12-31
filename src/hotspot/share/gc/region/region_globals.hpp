@@ -90,7 +90,37 @@
                                                                             \
   product(bool, RegionGCCompactTailRegions, true, EXPERIMENTAL,             \
           "Bias selective compaction toward high-address regions so the "   \
-          "committed high-water mark can shrink.")
+          "committed high-water mark can shrink.")                          \
+                                                                            \
+  product(bool, RegionGCGenerational, true, EXPERIMENTAL,                   \
+          "Enable generational Young regions with fast parallel Minor GC "  \
+          "using CardTableBarrierSet.")                                     \
+                                                                            \
+  product(size_t, RegionGCYoungSizeMin, 8 * M, EXPERIMENTAL,                \
+          "Minimum Young generation allocation budget in bytes before "     \
+          "triggering a Minor GC.")                                         \
+          range(1 * M, max_intx)                                            \
+                                                                            \
+  product(size_t, RegionGCYoungSizeMax, 0, EXPERIMENTAL,                    \
+          "Maximum Young generation allocation budget in bytes. "           \
+          "0 selects an ergonomic cap bounded by SoftMaxHeapSize.")         \
+          range(0, max_intx)                                                \
+                                                                            \
+  product(uint, RegionGCYoungPercent, 25, EXPERIMENTAL,                     \
+          "Target Young generation budget as a percentage of live Old "     \
+          "set size (clamped between Min and Max Young size).")             \
+          range(5, 200)                                                     \
+                                                                            \
+  product(uint, RegionGCTenuringThreshold, 2, EXPERIMENTAL,                 \
+          "Survival age threshold at which Young objects are promoted "     \
+          "to Old regions during Minor GC.")                                \
+          range(1, 15)                                                      \
+                                                                            \
+  product(uint, RegionGCOldReclaimAllocRatio, 4, EXPERIMENTAL,              \
+          "Trigger a Full GC to reclaim dead Old objects once cumulative "  \
+          "allocations since the last Full GC exceed this multiple of "     \
+          "Old bytes (minimum 64M).")                                       \
+          range(1, 100)
 
 // end of GC_REGION_FLAGS
 

@@ -39,4 +39,16 @@ inline bool RegionHeap::is_in_young(const void* p) const {
   return head->is_head() && head->is_young();
 }
 
+inline bool RegionHeap::is_in_young_cset(const void* p) const {
+  if (!_reserved.contains(p)) {
+    return false;
+  }
+  uint32_t idx = _region_manager.addr_to_granule(p);
+  if (idx >= _region_manager.committed_granules()) {
+    return false;
+  }
+  RegionDesc* head = _region_manager.head_region_for(p);
+  return head->is_head() && head->is_in_young_cset();
+}
+
 #endif // SHARE_GC_REGION_REGIONHEAP_INLINE_HPP

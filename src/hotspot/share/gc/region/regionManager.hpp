@@ -25,6 +25,7 @@
 #ifndef SHARE_GC_REGION_REGIONMANAGER_HPP
 #define SHARE_GC_REGION_REGIONMANAGER_HPP
 
+#include "gc/region/regionBlockOffsetTable.hpp"
 #include "gc/region/regionCardTable.hpp"
 #include "gc/region/regionDesc.hpp"
 #include "gc/region/regionMarkBitMap.hpp"
@@ -60,8 +61,9 @@ private:
   CHeapBitMap        _free_map;             // 1 = free committed granule, 0 = active or uncommitted
   CHeapBitMap        _disclaimed_map;       // 1 = disclaimed (0 RSS)
 
-  RegionCardTable*   _card_table;
-  RegionMarkBitMap*  _mark_bitmap;
+  RegionCardTable*        _card_table;
+  RegionMarkBitMap*       _mark_bitmap;
+  RegionBlockOffsetTable* _bot;
 
   uint32_t           _num_small_regions;
   uint32_t           _num_medium_regions;
@@ -82,7 +84,8 @@ public:
 
   void initialize(ReservedHeapSpace heap_rs,
                   RegionCardTable* card_table,
-                  RegionMarkBitMap* mark_bitmap);
+                  RegionMarkBitMap* mark_bitmap,
+                  RegionBlockOffsetTable* bot);
 
   // Allocate a contiguous region of `num_granules` granules.
   // Caller must hold Heap_lock (or be at a safepoint).

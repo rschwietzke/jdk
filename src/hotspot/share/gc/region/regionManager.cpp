@@ -49,6 +49,7 @@ RegionManager::RegionManager() :
     _disclaimed_map(mtGC),
     _card_table(nullptr),
     _mark_bitmap(nullptr),
+    _bot(nullptr),
     _num_small_regions(0),
     _num_medium_regions(0),
     _num_large_regions(0) {
@@ -62,11 +63,13 @@ RegionManager::~RegionManager() {
 
 void RegionManager::initialize(ReservedHeapSpace heap_rs,
                                RegionCardTable* card_table,
-                               RegionMarkBitMap* mark_bitmap) {
+                               RegionMarkBitMap* mark_bitmap,
+                               RegionBlockOffsetTable* bot) {
   _reserved = MemRegion((HeapWord*)heap_rs.base(), heap_rs.size() / HeapWordSize);
   _page_size = heap_rs.page_size();
   _card_table = card_table;
   _mark_bitmap = mark_bitmap;
+  _bot = bot;
 
   _granule_bytes = RegionGranuleSize;
   _granule_words = _granule_bytes / HeapWordSize;
@@ -132,9 +135,10 @@ bool RegionManager::expand_committed_to(uint32_t target_granules) {
   uint32_t old_committed = _committed_granules;
   _committed_granules = target_granules;
 
-  // Expand card table and mark bitmap to cover new high-water mark.
+  // Expand card table, block offset table, and mark bitmap to cover new high-water mark.
   MemRegion new_covered(_reserved.start(), new_bytes / HeapWordSize);
   _card_table->resize_covered_region(new_covered);
+  _bot->resize(new_bytes);
   _mark_bitmap->resize_committed(new_bytes);
 
   _free_map.set_range(old_committed, target_granules, BitMap::small_range);
@@ -261,6 +265,10 @@ void RegionManager::free_region(RegionDesc* r) {
     _granules[i].init_free(i, granule_bottom(i), _granule_words);
   }
 
+  // Keep cards clean for freed regions so freshly allocated Old regions
+  // never inherit stale dirty cards from prior Young/Old inhabitants.
+  _card_table->clear_region(bottom, region_end);
+
   _active_granules -= count;
   _free_map.set_range(start, end, BitMap::small_range);
   if (start < _lowest_free_hint) {
@@ -316,9 +324,10 @@ size_t RegionManager::shrink_committed_tail() {
   }
   _free_map.clear_range(new_committed, _committed_granules, BitMap::small_range);
 
-  // Shrink card table and mark bitmap first, then uncommit heap tail.
+  // Shrink card table, block offset table, and mark bitmap first, then uncommit heap tail.
   MemRegion new_covered(_reserved.start(), new_bytes / HeapWordSize);
   _card_table->resize_covered_region(new_covered);
+  _bot->resize(new_bytes);
   _mark_bitmap->resize_committed(new_bytes);
   os::uncommit_memory((char*)_reserved.start() + new_bytes, shrunk_bytes);
 

@@ -106,6 +106,22 @@ void RegionArguments::initialize() {
     FLAG_SET_ERGO(SoftMaxHeapSize, MaxHeapSize);
   }
 
+  // Ergonomic generational sizing: scale Young/Old trigger floor up to 16MB on
+  // typical heaps (>=128MB) while staying tight on small heaps.
+  if (RegionGCGenerational) {
+    size_t ergo_floor = clamp<size_t>(MaxHeapSize / 8, 4 * M, 16 * M);
+    ergo_floor = align_up(ergo_floor, RegionGranuleSize);
+    if (FLAG_IS_DEFAULT(RegionGCYoungSizeMin)) {
+      FLAG_SET_ERGO(RegionGCYoungSizeMin, ergo_floor);
+    }
+    if (FLAG_IS_DEFAULT(RegionGCMinTriggerBytes)) {
+      FLAG_SET_ERGO(RegionGCMinTriggerBytes, ergo_floor);
+    }
+    if (FLAG_IS_DEFAULT(RegionGCHeadroomPercent)) {
+      FLAG_SET_ERGO(RegionGCHeadroomPercent, 50);
+    }
+  }
+
   // RegionGC does not support StringDedup yet.
   if (UseStringDeduplication) {
     vm_exit_during_initialization("RegionGC does not support -XX:+UseStringDeduplication");

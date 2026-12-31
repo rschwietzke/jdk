@@ -25,6 +25,7 @@
 #ifndef SHARE_GC_REGION_REGIONHEAP_HPP
 #define SHARE_GC_REGION_REGIONHEAP_HPP
 
+#include "gc/region/regionBlockOffsetTable.hpp"
 #include "gc/region/regionCardTable.hpp"
 #include "gc/region/regionManager.hpp"
 #include "gc/region/regionMarkBitMap.hpp"
@@ -35,12 +36,19 @@
 #include "gc/shared/workerThread.hpp"
 #include "runtime/atomic.hpp"
 #include "services/memoryManager.hpp"
+#include "utilities/growableArray.hpp"
 
 class RegionMemoryPool;
+class RegionYoungCollector;
 
 class RegionGCTracer : public OldGCTracer, public CHeapObj<mtGC> {
 public:
   RegionGCTracer() : OldGCTracer(Region) {}
+};
+
+class RegionYoungGCTracer : public YoungGCTracer, public CHeapObj<mtGC> {
+public:
+  RegionYoungGCTracer() : YoungGCTracer(Region) {}
 };
 
 class RegionIsAliveClosure : public BoolObjectClosure {
@@ -53,25 +61,42 @@ public:
   }
 };
 
+class RegionIsScavengableClosure : public BoolObjectClosure {
+public:
+  bool do_object_b(oop obj) override;
+};
+
+class RegionYoungIsAliveClosure : public BoolObjectClosure {
+public:
+  bool do_object_b(oop obj) override;
+};
+
 // RegionHeap: Region-based collector built on CardTableBarrierSet with
 // zero compiler changes, zero background GC threads, flexible Small/Medium/Large
-// region sizes, on-demand mark bitmap, and immediate MADV_DONTNEED OS memory return.
+// region sizes, generational Young regions, on-demand mark bitmap, and immediate
+// MADV_DONTNEED OS memory return.
 class RegionHeap : public CollectedHeap {
   friend class VMStructs;
   friend class RegionCollector;
+  friend class RegionYoungCollector;
 
 private:
   RegionManager          _region_manager;
   RegionCardTable*       _card_table;
+  RegionBlockOffsetTable _bot;
   RegionMarkBitMap       _mark_bitmap;
   WorkerThreads*         _workers;
 
-  AlwaysTrueClosure      _always_true_closure;
-  RegionIsAliveClosure   _is_alive_closure;
-  ReferenceProcessor*    _ref_processor;
+  AlwaysTrueClosure          _always_true_closure;
+  RegionIsAliveClosure       _is_alive_closure;
+  RegionIsScavengableClosure _is_scavengable;
+  RegionYoungIsAliveClosure  _young_is_alive_closure;
+  ReferenceProcessor*        _ref_processor;
+  ReferenceProcessor*        _young_ref_processor;
 
   STWGCTimer             _gc_timer;
   RegionGCTracer         _gc_tracer;
+  RegionYoungGCTracer    _young_gc_tracer;
 
   GCMemoryManager        _memory_manager;
   RegionMemoryPool*      _pool;
@@ -80,20 +105,33 @@ private:
   Atomic<RegionDesc*>    _current_small_region;
   Atomic<RegionDesc*>    _current_medium_region;
 
+  // Reusable card-aligned Old promotion target regions across Minor GCs.
+  GrowableArrayCHeap<RegionDesc*, mtGC> _reusable_old_small;
+  GrowableArrayCHeap<RegionDesc*, mtGC> _reusable_old_medium;
+
   // Size class boundaries in HeapWords.
   size_t                 _small_object_limit_words;
   size_t                 _medium_object_limit_words;
   size_t                 _max_tlab_size;
 
-  // Adaptive GC triggering & footprint tracking.
+  // Adaptive GC triggering & generational footprint tracking.
   Atomic<size_t>         _used_bytes;
+  Atomic<size_t>         _young_bytes;
+  Atomic<size_t>         _old_bytes;
   Atomic<size_t>         _allocated_bytes_since_gc;
+  Atomic<size_t>         _allocated_bytes_since_full_gc;
   size_t                 _last_live_bytes;
+  size_t                 _last_old_live_bytes;
   size_t                 _gc_trigger_bytes;
+  size_t                 _young_trigger_bytes;
+  size_t                 _old_trigger_bytes;
 
-  // Allocation helpers.
+  // Allocation & trigger helpers.
   size_t effective_soft_max_bytes() const;
-  bool should_trigger_gc_locked(size_t extra_bytes) const;
+  size_t compute_young_trigger_bytes(size_t old_live) const;
+  bool should_trigger_minor_gc_locked(size_t extra_bytes) const;
+  bool should_trigger_full_gc_locked(size_t extra_bytes) const;
+  bool should_trigger_gc_locked(size_t extra_bytes, bool is_young_alloc) const;
   HeapWord* try_allocate_small_fast(size_t word_size);
   HeapWord* try_allocate_medium_fast(size_t word_size);
   HeapWord* allocate_small_locked(size_t word_size, bool respect_trigger);
@@ -127,6 +165,7 @@ public:
   bool is_in(const void* p) const override;
   inline bool is_in_reserved(const void* p) const { return _reserved.contains(p); }
   inline bool is_in_young(const void* p) const;
+  inline bool is_in_young_cset(const void* p) const;
 
   bool requires_barriers(stackChunkOop obj) const override;
 
@@ -148,12 +187,22 @@ public:
   // Safepoint callbacks (invoked by VM operations)
   HeapWord* satisfy_failed_allocation(size_t word_size, bool is_tlab);
   void collect_at_safepoint(bool clear_all_soft_refs);
+  bool collect_minor_at_safepoint();
   bool should_clear_all_soft_refs() const;
 
-  // Update trigger budget and accounting after GC.
-  void update_after_gc(size_t live_bytes);
+  // Update trigger budgets and accounting after GC.
+  void update_after_full_gc(size_t live_bytes);
+  void update_after_minor_gc(size_t survived_young_bytes, size_t promoted_old_bytes, size_t old_bytes_total);
 
-  // Pinning support (per-region pin count; pinned regions are never compacted).
+  // Reusable card-aligned Old target regions for Minor GC promotion.
+  GrowableArrayCHeap<RegionDesc*, mtGC>* reusable_old_small()  { return &_reusable_old_small; }
+  GrowableArrayCHeap<RegionDesc*, mtGC>* reusable_old_medium() { return &_reusable_old_medium; }
+  void clear_reusable_old_regions() {
+    _reusable_old_small.clear();
+    _reusable_old_medium.clear();
+  }
+
+  // Pinning support (per-region pin count; pinned regions are never compacted/evacuated).
   void pin_object(JavaThread* thread, oop obj) override;
   void unpin_object(JavaThread* thread, oop obj) override;
 
@@ -164,10 +213,10 @@ public:
   WorkerThreads* workers() const { return _workers; }
   void gc_threads_do(ThreadClosure* tc) const override;
 
-  // NMethod hooks (no per-region code root sets needed in M1)
-  void register_nmethod(nmethod* nm) override {}
-  void unregister_nmethod(nmethod* nm) override {}
-  void verify_nmethod(nmethod* nm) override {}
+  // NMethod hooks (tracked via ScavengableNMethods for fast Minor GC code root scanning).
+  void register_nmethod(nmethod* nm) override;
+  void unregister_nmethod(nmethod* nm) override;
+  void verify_nmethod(nmethod* nm) override;
 
   // Verification & printing
   void prepare_for_verify() override;
@@ -179,12 +228,16 @@ public:
   // Internal component accessors
   RegionManager* region_manager() { return &_region_manager; }
   const RegionManager* region_manager() const { return &_region_manager; }
+  RegionBlockOffsetTable* bot() { return &_bot; }
+  const RegionBlockOffsetTable* bot() const { return &_bot; }
   RegionMarkBitMap* mark_bitmap() { return &_mark_bitmap; }
   RegionCardTable* card_table() const { return _card_table; }
   ReferenceProcessor* ref_processor() const { return _ref_processor; }
+  ReferenceProcessor* young_ref_processor() const { return _young_ref_processor; }
   RegionIsAliveClosure* is_alive_closure() { return &_is_alive_closure; }
   STWGCTimer* gc_timer() { return &_gc_timer; }
   RegionGCTracer* gc_tracer() { return &_gc_tracer; }
+  RegionYoungGCTracer* young_gc_tracer() { return &_young_gc_tracer; }
   GCMemoryManager* gc_memory_manager() { return &_memory_manager; }
 
   void clear_active_alloc_regions() {
