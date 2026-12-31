@@ -36,6 +36,9 @@
 #if INCLUDE_PARALLELGC
 #include "gc/parallel/parallel_globals.hpp"
 #endif
+#if INCLUDE_REGIONGC
+#include "gc/region/region_globals.hpp"
+#endif
 #if INCLUDE_SERIALGC
 #include "gc/serial/serial_globals.hpp"
 #endif
@@ -72,6 +75,14 @@ constexpr uint MaxGCCardSizeInBytes = NOT_LP64(512) LP64_ONLY(1024);
     constraint))                                                            \
                                                                             \
   PARALLELGC_ONLY(GC_PARALLEL_FLAGS(                                        \
+    develop,                                                                \
+    develop_pd,                                                             \
+    product,                                                                \
+    product_pd,                                                             \
+    range,                                                                  \
+    constraint))                                                            \
+                                                                            \
+  REGIONGC_ONLY(GC_REGION_FLAGS(                                            \
     develop,                                                                \
     develop_pd,                                                             \
     product,                                                                \
@@ -116,6 +127,9 @@ constexpr uint MaxGCCardSizeInBytes = NOT_LP64(512) LP64_ONLY(1024);
                                                                             \
   product(bool, UseEpsilonGC, false, EXPERIMENTAL,                          \
           "Use the Epsilon (no-op) garbage collector")                      \
+                                                                            \
+  product(bool, UseRegionGC, false, EXPERIMENTAL,                           \
+          "Use the Region garbage collector")                               \
                                                                             \
   product(bool, UseZGC, false,                                              \
           "Use the Z garbage collector")                                    \

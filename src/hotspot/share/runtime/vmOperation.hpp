@@ -53,6 +53,8 @@
   template(SerialGCCollect)                       \
   template(ParallelCollectForAllocation)          \
   template(ParallelGCCollect)                     \
+  template(RegionCollectForAllocation)            \
+  template(RegionGCCollect)                       \
   template(G1CollectForAllocation)                \
   template(G1CollectFull)                         \
   template(G1PauseRemark)                         \

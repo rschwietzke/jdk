@@ -1,0 +1,333 @@
+/*
+ * Copyright (c) 2026, Oracle and/or its affiliates. All rights reserved.
+ * DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+ *
+ * This code is free software; you can redistribute it and/or modify it
+ * under the terms of the GNU General Public License version 2 only, as
+ * published by the Free Software Foundation.
+ *
+ * This code is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+ * version 2 for more details (a copy is included in the LICENSE file that
+ * accompanied this code).
+ *
+ * You should have received a copy of the GNU General Public License version
+ * 2 along with this work; if not, write to the Free Software Foundation,
+ * Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+ *
+ * Please contact Oracle, 500 Oracle Parkway, Redwood Shores, CA 94065 USA
+ * or visit www.oracle.com if you need additional information or have any
+ * questions.
+ *
+ */
+
+#include "gc/region/regionManager.hpp"
+#include "gc/shared/gc_globals.hpp"
+#include "logging/log.hpp"
+#include "memory/allocation.inline.hpp"
+#include "runtime/os.hpp"
+#include "utilities/align.hpp"
+#include "utilities/bitMap.inline.hpp"
+#include "utilities/powerOfTwo.hpp"
+
+RegionManager::RegionManager() :
+    _reserved(),
+    _page_size(0),
+    _granule_bytes(0),
+    _granule_words(0),
+    _log_granule_bytes(0),
+    _small_granules(0),
+    _medium_granules(0),
+    _max_granules(0),
+    _committed_granules(0),
+    _active_granules(0),
+    _disclaimed_granules(0),
+    _lowest_free_hint(0),
+    _granules(nullptr),
+    _free_map(mtGC),
+    _disclaimed_map(mtGC),
+    _card_table(nullptr),
+    _mark_bitmap(nullptr),
+    _num_small_regions(0),
+    _num_medium_regions(0),
+    _num_large_regions(0) {
+}
+
+RegionManager::~RegionManager() {
+  if (_granules != nullptr) {
+    FREE_C_HEAP_ARRAY(_granules);
+  }
+}
+
+void RegionManager::initialize(ReservedHeapSpace heap_rs,
+                               RegionCardTable* card_table,
+                               RegionMarkBitMap* mark_bitmap) {
+  _reserved = MemRegion((HeapWord*)heap_rs.base(), heap_rs.size() / HeapWordSize);
+  _page_size = heap_rs.page_size();
+  _card_table = card_table;
+  _mark_bitmap = mark_bitmap;
+
+  _granule_bytes = RegionGranuleSize;
+  _granule_words = _granule_bytes / HeapWordSize;
+  _log_granule_bytes = log2i_exact(_granule_bytes);
+
+  _small_granules  = (uint32_t)(RegionSmallSize >> _log_granule_bytes);
+  _medium_granules = (uint32_t)(RegionMediumSize >> _log_granule_bytes);
+
+  assert(is_aligned(_reserved.byte_size(), _granule_bytes), "Heap size must be granule-aligned");
+  _max_granules = (uint32_t)(_reserved.byte_size() >> _log_granule_bytes);
+
+  _granules = NEW_C_HEAP_ARRAY(RegionDesc, _max_granules, mtGC);
+  for (uint32_t i = 0; i < _max_granules; i++) {
+    _granules[i].init_free(i, granule_bottom(i), _granule_words);
+  }
+
+  _free_map.reinitialize(_max_granules);
+  _disclaimed_map.reinitialize(_max_granules);
+
+  _committed_granules = 0;
+  _active_granules = 0;
+  _disclaimed_granules = 0;
+  _lowest_free_hint = 0;
+}
+
+uint32_t RegionManager::find_free_run(uint32_t count) const {
+  if (count == 0 || count > _committed_granules) {
+    return InvalidGranule;
+  }
+
+  size_t limit = _committed_granules;
+  size_t pos = _lowest_free_hint;
+  while (pos + count <= limit) {
+    size_t run_start = _free_map.find_first_set_bit(pos, limit);
+    if (run_start + count > limit) {
+      return InvalidGranule;
+    }
+    size_t run_end = _free_map.find_first_clear_bit(run_start, run_start + count);
+    if (run_end - run_start >= count) {
+      return (uint32_t)run_start;
+    }
+    pos = run_end + 1;
+  }
+  return InvalidGranule;
+}
+
+bool RegionManager::expand_committed_to(uint32_t target_granules) {
+  assert(target_granules > _committed_granules, "precondition");
+  if (target_granules > _max_granules) {
+    return false;
+  }
+
+  // Align commit step to page_size (already satisfied since granule >= page_size).
+  size_t old_bytes = (size_t)_committed_granules * _granule_bytes;
+  size_t new_bytes = (size_t)target_granules * _granule_bytes;
+  size_t delta_bytes = new_bytes - old_bytes;
+
+  char* commit_addr = (char*)_reserved.start() + old_bytes;
+  if (!os::commit_memory(commit_addr, delta_bytes, _page_size, !ExecMem)) {
+    return false;
+  }
+
+  uint32_t old_committed = _committed_granules;
+  _committed_granules = target_granules;
+
+  // Expand card table and mark bitmap to cover new high-water mark.
+  MemRegion new_covered(_reserved.start(), new_bytes / HeapWordSize);
+  _card_table->resize_covered_region(new_covered);
+  _mark_bitmap->resize_committed(new_bytes);
+
+  _free_map.set_range(old_committed, target_granules, BitMap::small_range);
+  if (_lowest_free_hint > old_committed) {
+    _lowest_free_hint = old_committed;
+  }
+  return true;
+}
+
+RegionDesc* RegionManager::allocate_region(RegionDesc::State state,
+                                           uint32_t num_granules,
+                                           RegionDesc::Generation gen) {
+  assert(num_granules > 0, "must request at least 1 granule");
+
+  uint32_t start = find_free_run(num_granules);
+  if (start == InvalidGranule) {
+    // Count trailing free granules right below _committed_granules so we reuse them.
+    uint32_t tail_free = 0;
+    while (tail_free < num_granules &&
+           tail_free < _committed_granules &&
+           _free_map.at(_committed_granules - 1 - tail_free)) {
+      tail_free++;
+    }
+    uint32_t need_new = num_granules - tail_free;
+    if ((uint64_t)_committed_granules + need_new > _max_granules) {
+      return nullptr;
+    }
+    // Commit in at least 1MB (or needed) chunks to amortize commit syscalls slightly
+    // while keeping RSS demand-paged only for touched granules.
+    uint32_t min_chunk_granules = (uint32_t)MAX2<size_t>(1, (1 * M) >> _log_granule_bytes);
+    uint32_t commit_extra = MAX2(need_new, min_chunk_granules);
+    uint32_t target = (uint32_t)MIN2<uint64_t>((uint64_t)_committed_granules + commit_extra, _max_granules);
+    uint32_t candidate_start = _committed_granules - tail_free;
+    if (!expand_committed_to(target)) {
+      // Retry exact size if chunked commit failed under tight OS memory.
+      target = _committed_granules + need_new;
+      if (!expand_committed_to(target)) {
+        return nullptr;
+      }
+    }
+    start = candidate_start;
+  }
+
+  uint32_t end = start + num_granules;
+  _free_map.clear_range(start, end, BitMap::small_range);
+
+  // Account for any previously disclaimed granules becoming active again.
+  for (uint32_t i = start; i < end; i++) {
+    if (_disclaimed_map.at(i)) {
+      _disclaimed_map.clear_bit(i);
+      assert(_disclaimed_granules > 0, "underflow");
+      _disclaimed_granules--;
+    }
+  }
+
+  if (_lowest_free_hint >= start && _lowest_free_hint < end) {
+    size_t next_free = _free_map.find_first_set_bit(end, _committed_granules);
+    _lowest_free_hint = (uint32_t)next_free;
+  }
+
+  HeapWord* bottom = granule_bottom(start);
+  HeapWord* region_end = granule_bottom(end);
+
+  RegionDesc* head = &_granules[start];
+  head->init_head(state, gen, num_granules, bottom, region_end);
+  for (uint32_t i = start + 1; i < end; i++) {
+    _granules[i].init_continuation(start, granule_bottom(i), _granule_words);
+  }
+
+  _active_granules += num_granules;
+  switch (state) {
+    case RegionDesc::Small:  _num_small_regions++;  break;
+    case RegionDesc::Medium: _num_medium_regions++; break;
+    case RegionDesc::Large:  _num_large_regions++;  break;
+    default: ShouldNotReachHere();
+  }
+
+  return head;
+}
+
+RegionDesc* RegionManager::allocate_large_region(size_t word_size, RegionDesc::Generation gen) {
+  size_t byte_size = word_size * HeapWordSize;
+  uint32_t num_granules = (uint32_t)(align_up(byte_size, _granule_bytes) >> _log_granule_bytes);
+  RegionDesc* r = allocate_region(RegionDesc::Large, num_granules, gen);
+  if (r != nullptr) {
+    r->set_top(r->bottom() + word_size);
+    // Immediately disclaim unused trailing 4KB OS pages of the Large object.
+    disclaim_tail_pages(r);
+  }
+  return r;
+}
+
+void RegionManager::disclaim_byte_range(HeapWord* start, HeapWord* end) {
+  if (!RegionGCDisclaimImmediate || start >= end) {
+    return;
+  }
+  uintptr_t aligned_start = align_up((uintptr_t)start, _page_size);
+  uintptr_t aligned_end   = align_down((uintptr_t)end, _page_size);
+  if (aligned_end > aligned_start) {
+    os::disclaim_memory((char*)aligned_start, aligned_end - aligned_start);
+  }
+}
+
+void RegionManager::disclaim_tail_pages(RegionDesc* r) {
+  disclaim_byte_range(r->top(), r->end());
+}
+
+void RegionManager::free_region(RegionDesc* r) {
+  assert(r != nullptr && r->is_head(), "must free head region");
+  uint32_t start = r->index();
+  uint32_t count = r->num_granules();
+  uint32_t end = start + count;
+  HeapWord* bottom = r->bottom();
+  HeapWord* region_end = r->end();
+
+  switch (r->state()) {
+    case RegionDesc::Small:  _num_small_regions--;  break;
+    case RegionDesc::Medium: _num_medium_regions--; break;
+    case RegionDesc::Large:  _num_large_regions--;  break;
+    default: ShouldNotReachHere();
+  }
+
+  for (uint32_t i = start; i < end; i++) {
+    _granules[i].init_free(i, granule_bottom(i), _granule_words);
+  }
+
+  _active_granules -= count;
+  _free_map.set_range(start, end, BitMap::small_range);
+  if (start < _lowest_free_hint) {
+    _lowest_free_hint = start;
+  }
+
+  if (RegionGCDisclaimImmediate) {
+    disclaim_byte_range(bottom, region_end);
+    for (uint32_t i = start; i < end; i++) {
+      if (!_disclaimed_map.at(i)) {
+        _disclaimed_map.set_bit(i);
+        _disclaimed_granules++;
+      }
+    }
+  }
+}
+
+size_t RegionManager::shrink_committed_tail() {
+  if (_committed_granules == 0) {
+    return 0;
+  }
+
+  // Find highest active (non-free) granule.
+  uint32_t high = _committed_granules;
+  while (high > 0 && _free_map.at(high - 1)) {
+    high--;
+  }
+
+  // Align new committed boundary up to CardTable page granularity (e.g. 2MB for 512B cards)
+  // so card table shrink stays page-aligned cleanly.
+  size_t ct_align_bytes = CardTable::ct_max_alignment_constraint();
+  uint32_t ct_align_granules = (uint32_t)MAX2<size_t>(1, align_up(ct_align_bytes, _granule_bytes) >> _log_granule_bytes);
+  uint32_t min_granules = (uint32_t)MIN2<size_t>(align_up(MinHeapSize, _granule_bytes) >> _log_granule_bytes, _max_granules);
+
+  uint32_t new_committed = align_up(MAX2(high, min_granules), ct_align_granules);
+  new_committed = MIN2(new_committed, _committed_granules);
+
+  if (new_committed >= _committed_granules) {
+    return 0;
+  }
+
+  uint32_t shrunk_granules = _committed_granules - new_committed;
+  size_t shrunk_bytes = (size_t)shrunk_granules * _granule_bytes;
+  size_t new_bytes = (size_t)new_committed * _granule_bytes;
+
+  // Clear free/disclaimed tracking for uncommitted tail.
+  for (uint32_t i = new_committed; i < _committed_granules; i++) {
+    if (_disclaimed_map.at(i)) {
+      _disclaimed_map.clear_bit(i);
+      assert(_disclaimed_granules > 0, "underflow");
+      _disclaimed_granules--;
+    }
+  }
+  _free_map.clear_range(new_committed, _committed_granules, BitMap::small_range);
+
+  // Shrink card table and mark bitmap first, then uncommit heap tail.
+  MemRegion new_covered(_reserved.start(), new_bytes / HeapWordSize);
+  _card_table->resize_covered_region(new_covered);
+  _mark_bitmap->resize_committed(new_bytes);
+  os::uncommit_memory((char*)_reserved.start() + new_bytes, shrunk_bytes);
+
+  _committed_granules = new_committed;
+  if (_lowest_free_hint > _committed_granules) {
+    _lowest_free_hint = _committed_granules;
+  }
+
+  log_debug(gc, heap)("RegionGC shrunk committed tail by %zuK (committed=%zuK, active=%zuK)",
+                      shrunk_bytes / K, committed_bytes() / K, active_bytes() / K);
+  return shrunk_bytes;
+}

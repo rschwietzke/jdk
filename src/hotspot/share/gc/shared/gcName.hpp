@@ -40,6 +40,7 @@ enum GCName {
   Shenandoah,
   ShenandoahYoung,
   ShenandoahOld,
+  Region,
   NA,
   GCNameEndSentinel
 };
@@ -60,6 +61,7 @@ class GCNameHelper {
       case Shenandoah: return "Shenandoah";
       case ShenandoahYoung: return "Shenandoah Young";
       case ShenandoahOld: return "Shenandoah Old";
+      case Region: return "RegionGC";
       case NA: return "N/A";
       default: ShouldNotReachHere(); return nullptr;
     }

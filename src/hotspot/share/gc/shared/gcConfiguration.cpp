@@ -54,6 +54,10 @@ GCName GCConfiguration::young_collector() const {
     return NA;
   }
 
+  if (UseRegionGC) {
+    return NA;
+  }
+
   return DefNew;
 }
 
@@ -77,6 +81,10 @@ if (UseZGC) {
     }
 #endif
     return Shenandoah;
+  }
+
+  if (UseRegionGC) {
+    return Region;
   }
 
   return SerialOld;

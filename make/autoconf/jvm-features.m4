@@ -46,7 +46,7 @@ m4_define(jvm_features_valid, m4_normalize( \
     \
     cds compiler1 compiler2 dtrace epsilongc g1gc jfr jni-check \
     jvmti link-time-opt management minimal opt-size parallelgc \
-    serialgc services shenandoahgc vm-structs zero zgc \
+    regiongc serialgc services shenandoahgc vm-structs zero zgc \
 ))
 
 # Deprecated JVM features (these are ignored, but with a warning)
@@ -68,6 +68,7 @@ m4_define(jvm_feature_desc_management, [enable java.lang.management API support]
 m4_define(jvm_feature_desc_minimal, [support building variant 'minimal'])
 m4_define(jvm_feature_desc_opt_size, [optimize the JVM library for size])
 m4_define(jvm_feature_desc_parallelgc, [include the parallel garbage collector])
+m4_define(jvm_feature_desc_regiongc, [include the Region garbage collector])
 m4_define(jvm_feature_desc_serialgc, [include the serial garbage collector])
 m4_define(jvm_feature_desc_services, [enable diagnostic services and client attaching])
 m4_define(jvm_feature_desc_shenandoahgc, [include the Shenandoah garbage collector])
@@ -390,7 +391,7 @@ AC_DEFUN([JVM_FEATURES_PREPARE_VARIANT],
     JVM_FEATURES_VARIANT_FILTER="compiler2 link-time-opt opt-size"
   elif test "x$variant" = "xminimal"; then
     JVM_FEATURES_VARIANT_FILTER="cds compiler2 dtrace epsilongc g1gc \
-        jfr jni-check jvmti management parallelgc services \
+        jfr jni-check jvmti management parallelgc regiongc services \
         shenandoahgc vm-structs zgc"
     if test "x$OPENJDK_TARGET_CPU" = xarm ; then
       JVM_FEATURES_VARIANT_FILTER="$JVM_FEATURES_VARIANT_FILTER opt-size"

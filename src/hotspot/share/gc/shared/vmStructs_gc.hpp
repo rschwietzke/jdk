@@ -39,6 +39,9 @@
 #if INCLUDE_PARALLELGC
 #include "gc/parallel/vmStructs_parallelgc.hpp"
 #endif
+#if INCLUDE_REGIONGC
+#include "gc/region/vmStructs_region.hpp"
+#endif
 #if INCLUDE_SERIALGC
 #include "gc/serial/vmStructs_serial.hpp"
 #endif
@@ -64,6 +67,9 @@
   PARALLELGC_ONLY(VM_STRUCTS_PARALLELGC(nonstatic_field,                                                                             \
                                         volatile_nonstatic_field,                                                                    \
                                         static_field))                                                                               \
+  REGIONGC_ONLY(VM_STRUCTS_REGIONGC(nonstatic_field,                                                                                 \
+                                    volatile_nonstatic_field,                                                                        \
+                                    static_field))                                                                                   \
   SERIALGC_ONLY(VM_STRUCTS_SERIALGC(nonstatic_field,                                                                                 \
                                     volatile_nonstatic_field,                                                                        \
                                     static_field))                                                                                   \
@@ -115,6 +121,9 @@
   PARALLELGC_ONLY(VM_TYPES_PARALLELGC(declare_type,                       \
                                       declare_toplevel_type,              \
                                       declare_integer_type))              \
+  REGIONGC_ONLY(VM_TYPES_REGIONGC(declare_type,                           \
+                                  declare_toplevel_type,                  \
+                                  declare_integer_type))                  \
   SERIALGC_ONLY(VM_TYPES_SERIALGC(declare_type,                           \
                                   declare_toplevel_type,                  \
                                   declare_integer_type))                  \
@@ -171,6 +180,8 @@
                                   declare_constant_with_value))             \
   PARALLELGC_ONLY(VM_INT_CONSTANTS_PARALLELGC(declare_constant,             \
                                               declare_constant_with_value)) \
+  REGIONGC_ONLY(VM_INT_CONSTANTS_REGIONGC(declare_constant,                 \
+                                          declare_constant_with_value))     \
   SERIALGC_ONLY(VM_INT_CONSTANTS_SERIALGC(declare_constant,                 \
                                           declare_constant_with_value))     \
   SHENANDOAHGC_ONLY(VM_INT_CONSTANTS_SHENANDOAH(declare_constant,           \
@@ -196,6 +207,7 @@
   declare_constant(CollectedHeap::Serial)                                   \
   declare_constant(CollectedHeap::Parallel)                                 \
   declare_constant(CollectedHeap::G1)                                       \
+  declare_constant(CollectedHeap::Region)                                   \
 
 #define VM_LONG_CONSTANTS_GC(declare_constant)                              \
   ZGC_ONLY(VM_LONG_CONSTANTS_Z(declare_constant))

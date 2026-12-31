@@ -161,6 +161,24 @@
 #define NOT_EPSILONGC_RETURN_(code) { return code; }
 #endif // INCLUDE_EPSILONGC
 
+#ifndef INCLUDE_REGIONGC
+#define INCLUDE_REGIONGC 1
+#endif // INCLUDE_REGIONGC
+
+#if INCLUDE_REGIONGC
+#define REGIONGC_ONLY(x) x
+#define REGIONGC_ONLY_ARG(arg) arg,
+#define NOT_REGIONGC(x)
+#define NOT_REGIONGC_RETURN        /* next token must be ; */
+#define NOT_REGIONGC_RETURN_(code) /* next token must be ; */
+#else
+#define REGIONGC_ONLY(x)
+#define REGIONGC_ONLY_ARG(arg)
+#define NOT_REGIONGC(x) x
+#define NOT_REGIONGC_RETURN        {}
+#define NOT_REGIONGC_RETURN_(code) { return code; }
+#endif // INCLUDE_REGIONGC
+
 #ifndef INCLUDE_G1GC
 #define INCLUDE_G1GC 1
 #endif // INCLUDE_G1GC
