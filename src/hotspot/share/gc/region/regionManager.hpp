@@ -31,12 +31,13 @@
 #include "gc/region/regionMarkBitMap.hpp"
 #include "memory/memRegion.hpp"
 #include "memory/virtualspace.hpp"
+#include "runtime/mutex.hpp"
 #include "utilities/bitMap.hpp"
 
 // Manages the reserved virtual heap as a contiguous array of uniform granules
 // (RegionGranuleSize), supporting variable-size Small, Medium, and Large regions,
-// lowest-address-first extent allocation, immediate MADV_DONTNEED disclaiming,
-// and high-water OS uncommit.
+// lowest-address-first extent allocation, warm-Eden page reuse with periodic idle
+// MADV_DONTNEED disclaiming, and high-water OS uncommit.
 class RegionManager {
 public:
   static constexpr uint32_t InvalidGranule = UINT32_MAX;
@@ -61,6 +62,7 @@ private:
   RegionDesc*        _granules;             // Array of length _max_granules (committed up to _committed_granules)
   CHeapBitMap        _free_map;             // 1 = free committed granule, 0 = active or uncommitted
   CHeapBitMap        _disclaimed_map;       // 1 = disclaimed (0 RSS)
+  Mutex*             _region_lock;          // Synchronizes mutators/GC with WatcherThread idle disclaim
 
   RegionCardTable*        _card_table;
   RegionMarkBitMap*       _mark_bitmap;
@@ -69,6 +71,8 @@ private:
   uint32_t           _num_small_regions;
   uint32_t           _num_medium_regions;
   uint32_t           _num_large_regions;
+
+  static uint32_t current_time_sec();
 
   // Find lowest-address contiguous run of `count` free granules in [0, _committed_granules).
   uint32_t find_free_run(uint32_t count) const;
@@ -108,10 +112,17 @@ public:
   // Caller must hold Heap_lock or be at a safepoint.
   void free_region(RegionDesc* r);
 
-  // Free a batch of head regions and disclaim contiguous address runs with
-  // coalesced os::disclaim_memory() syscalls (same instant 0-RSS guarantee,
-  // dramatically fewer TLB shootdowns).
-  void free_regions_batched(RegionDesc* const* regions, int count);
+  // Free a batch of head regions. Retains up to `keep_warm_granules` of the
+  // lowest-address free granules warm for zero-page-fault Eden reuse, and
+  // immediately disclaims all excess warm granules with coalesced MADV_DONTNEED.
+  void free_regions_batched(RegionDesc* const* regions, int count, uint32_t keep_warm_granules = 0);
+
+  // Immediately disclaim all warm (free, not-yet-disclaimed) granules (safepoint).
+  size_t disclaim_all_warm_granules();
+
+  // Non-blocking periodic idle cleanup (called from WatcherThread PeriodicTask):
+  // disclaims warm free granules older than `max_age_sec` outside the lock.
+  size_t disclaim_expired_warm_granules(uint32_t max_age_sec);
 
   // Disclaim unused trailing OS pages of a region above its `top` pointer.
   void disclaim_tail_pages(RegionDesc* r);
@@ -156,7 +167,9 @@ public:
   size_t committed_bytes() const       { return (size_t)_committed_granules * _granule_bytes; }
   size_t active_bytes() const          { return (size_t)_active_granules * _granule_bytes; }
   size_t resident_capacity_bytes() const {
-    uint32_t resident = _committed_granules - _disclaimed_granules;
+    uint32_t committed = _committed_granules;
+    uint32_t disclaimed = _disclaimed_granules;
+    uint32_t resident = (committed > disclaimed) ? (committed - disclaimed) : 0;
     return (size_t)resident * _granule_bytes;
   }
 

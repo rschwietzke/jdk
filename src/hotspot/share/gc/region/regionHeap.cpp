@@ -43,10 +43,29 @@
 #include "runtime/mutexLocker.hpp"
 #include "runtime/os.hpp"
 #include "runtime/safepoint.hpp"
+#include "runtime/task.hpp"
 #include "runtime/vmThread.hpp"
 #include "services/memoryService.hpp"
 #include "utilities/align.hpp"
 #include "utilities/ostream.hpp"
+
+// Periodic task registered on HotSpot's existing WatcherThread (zero extra GC
+// threads). Checks once per second for warm free Eden granules idle >= 10s
+// (or immediately under OS memory pressure) and disclaims them to the OS.
+class RegionIdleDisclaimTask : public PeriodicTask {
+public:
+  static constexpr size_t TickIntervalMs = 1000;
+  static constexpr uint32_t IdleAgeSec   = 10;
+
+  RegionIdleDisclaimTask() : PeriodicTask(TickIntervalMs) {}
+
+  void task() override {
+    RegionHeap* heap = RegionHeap::heap();
+    if (heap != nullptr) {
+      heap->idle_disclaim_tick();
+    }
+  }
+};
 
 bool RegionIsScavengableClosure::do_object_b(oop obj) {
   return RegionHeap::heap()->is_in_young(obj);
@@ -95,7 +114,8 @@ RegionHeap::RegionHeap() :
     _dynamic_young_max_bytes(SIZE_MAX),
     _dynamic_soft_max_bytes(SIZE_MAX),
     _last_minor_gc_ns(0),
-    _autotune_young_bytes(0) {
+    _autotune_young_bytes(0),
+    _idle_disclaim_task(nullptr) {
 }
 
 RegionHeap* RegionHeap::heap() {
@@ -203,6 +223,53 @@ void RegionHeap::post_initialize() {
                                                 ParallelGCThreads,
                                                 false /* concurrent_discovery */,
                                                 &_young_is_alive_closure);
+  if (RegionGCDisclaimImmediate) {
+    _idle_disclaim_task = new RegionIdleDisclaimTask();
+    _idle_disclaim_task->enroll();
+  }
+}
+
+void RegionHeap::stop() {
+  if (_idle_disclaim_task != nullptr) {
+    _idle_disclaim_task->disenroll();
+    delete _idle_disclaim_task;
+    _idle_disclaim_task = nullptr;
+  }
+}
+
+uint32_t RegionHeap::warm_young_granules_budget() const {
+  if (!RegionGCDisclaimImmediate || is_under_os_memory_pressure()) {
+    return 0;
+  }
+  // Keep freed granules warm for active reuse; WatcherThread automatically
+  // disclaims any granule unused for >= 10s (or immediately under OS pressure).
+  return UINT32_MAX;
+}
+
+uint32_t RegionHeap::warm_full_gc_granules_budget() const {
+  if (!RegionGCDisclaimImmediate || is_under_os_memory_pressure()) {
+    return 0;
+  }
+  // Keep freed granules warm across active Full GCs (System.gc() and OS pressure
+  // force keep_warm=0 + disclaim_all_warm_granules()).
+  return UINT32_MAX;
+}
+
+void RegionHeap::idle_disclaim_tick() {
+  if (!is_init_completed() || !RegionGCDisclaimImmediate) {
+    return;
+  }
+  uint32_t max_age_sec = RegionIdleDisclaimTask::IdleAgeSec;
+  physical_memory_size_type phys = os::physical_memory();
+  physical_memory_size_type avail = 0;
+  if (phys > 0 && os::available_memory(avail)) {
+    uint avail_pct = (uint)MIN2<uint64_t>(100, (uint64_t(avail) * 100) / uint64_t(phys));
+    const bool pressure = (avail < 512 * M) || (avail_pct < 10 && avail < 2 * G);
+    if (pressure) {
+      max_age_sec = 0;
+    }
+  }
+  _region_manager.disclaim_expired_warm_granules(max_age_sec);
 }
 
 GrowableArray<GCMemoryManager*> RegionHeap::memory_managers() {

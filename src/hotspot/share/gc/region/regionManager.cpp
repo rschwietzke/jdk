@@ -28,10 +28,15 @@
 #include "memory/allocation.inline.hpp"
 #include "memory/memoryReserver.hpp"
 #include "runtime/java.hpp"
+#include "runtime/mutexLocker.hpp"
 #include "runtime/os.hpp"
 #include "utilities/align.hpp"
 #include "utilities/bitMap.inline.hpp"
 #include "utilities/powerOfTwo.hpp"
+
+uint32_t RegionManager::current_time_sec() {
+  return (uint32_t)((uint64_t)os::javaTimeNanos() / 1000000000ULL);
+}
 
 RegionManager::RegionManager() :
     _reserved(),
@@ -50,6 +55,7 @@ RegionManager::RegionManager() :
     _granules(nullptr),
     _free_map(mtGC),
     _disclaimed_map(mtGC),
+    _region_lock(nullptr),
     _card_table(nullptr),
     _mark_bitmap(nullptr),
     _bot(nullptr),
@@ -59,6 +65,8 @@ RegionManager::RegionManager() :
 }
 
 RegionManager::~RegionManager() {
+  delete _region_lock;
+  _region_lock = nullptr;
   _granules_vs.release();
   _granules = nullptr;
 }
@@ -72,6 +80,12 @@ void RegionManager::initialize(ReservedHeapSpace heap_rs,
   _card_table = card_table;
   _mark_bitmap = mark_bitmap;
   _bot = bot;
+
+  // Strictly below Mutex::nosafepoint (used by GC worker alloc/target locks) and
+  // above NmtVirtualMemory_lock (service - 4), so WatcherThread PeriodicTask and
+  // mutators/GC never hit lock-rank inversions.
+  _region_lock = new Mutex(static_cast<Mutex::Rank>(Mutex::nosafepoint - 1),
+                           "RegionGC_Manager_lock");
 
   _granule_bytes = RegionGranuleSize;
   _granule_words = _granule_bytes / HeapWordSize;
@@ -150,8 +164,10 @@ bool RegionManager::expand_committed_to(uint32_t target_granules) {
   }
 
   uint32_t old_committed = _committed_granules;
+  uint32_t now_sec = current_time_sec();
   for (uint32_t i = old_committed; i < target_granules; i++) {
     _granules[i].init_free(i, granule_bottom(i), _granule_words);
+    _granules[i].set_free_time_sec(now_sec);
   }
 
   // Expand card table, block offset table, and mark bitmap to cover new high-water mark.
@@ -172,6 +188,7 @@ RegionDesc* RegionManager::allocate_region(RegionDesc::State state,
                                            uint32_t num_granules,
                                            RegionDesc::Generation gen) {
   assert(num_granules > 0, "must request at least 1 granule");
+  MutexLocker ml(_region_lock, Mutex::_no_safepoint_check_flag);
 
   uint32_t start = find_free_run(num_granules);
   if (start == InvalidGranule) {
@@ -268,6 +285,8 @@ void RegionManager::disclaim_tail_pages(RegionDesc* r) {
 
 void RegionManager::free_region(RegionDesc* r) {
   assert(r != nullptr && r->is_head(), "must free head region");
+  MutexLocker ml(_region_lock, Mutex::_no_safepoint_check_flag);
+
   uint32_t start = r->index();
   uint32_t count = r->num_granules();
   uint32_t end = start + count;
@@ -281,8 +300,10 @@ void RegionManager::free_region(RegionDesc* r) {
     default: ShouldNotReachHere();
   }
 
+  uint32_t now_sec = current_time_sec();
   for (uint32_t i = start; i < end; i++) {
     _granules[i].init_free(i, granule_bottom(i), _granule_words);
+    _granules[i].set_free_time_sec(now_sec);
   }
 
   // Keep cards clean for freed regions so freshly allocated Old regions
@@ -306,13 +327,17 @@ void RegionManager::free_region(RegionDesc* r) {
   }
 }
 
-void RegionManager::free_regions_batched(RegionDesc* const* regions, int count) {
+void RegionManager::free_regions_batched(RegionDesc* const* regions,
+                                         int count,
+                                         uint32_t keep_warm_granules) {
   if (count <= 0) {
     return;
   }
+  MutexLocker ml(_region_lock, Mutex::_no_safepoint_check_flag);
 
   uint32_t min_idx = _committed_granules;
   uint32_t max_end = 0;
+  uint32_t now_sec = current_time_sec();
 
   for (int k = 0; k < count; k++) {
     RegionDesc* r = regions[k];
@@ -332,6 +357,7 @@ void RegionManager::free_regions_batched(RegionDesc* const* regions, int count) 
 
     for (uint32_t i = start; i < end; i++) {
       _granules[i].init_free(i, granule_bottom(i), _granule_words);
+      _granules[i].set_free_time_sec(now_sec);
     }
 
     _card_table->clear_region(bottom, region_end);
@@ -353,13 +379,31 @@ void RegionManager::free_regions_batched(RegionDesc* const* regions, int count) 
     return;
   }
 
-  // Coalesce contiguous runs of free, not-yet-disclaimed granules in [min_idx, max_end)
-  // so an entire Eden (e.g. 256 Small regions) is disclaimed in ~1 madvise() syscall.
-  uint32_t i = min_idx;
-  while (i < max_end) {
+  // Fast path: when keeping warm Eden granules for zero-page-fault reuse,
+  // check if total warm free granules are already within budget.
+  uint32_t total_free = _committed_granules - _active_granules;
+  uint32_t warm_free = (total_free > _disclaimed_granules) ? (total_free - _disclaimed_granules) : 0;
+  if (keep_warm_granules > 0 && warm_free <= keep_warm_granules) {
+    return;
+  }
+
+  // Retain the lowest-address `keep_warm_granules` warm free granules (which
+  // lowest-address-first allocation will reuse immediately), and coalesce-disclaim
+  // every excess warm free granule above that budget.
+  uint32_t kept = 0;
+  uint32_t scan_start = (keep_warm_granules > 0) ? 0 : min_idx;
+  uint32_t scan_end   = (keep_warm_granules > 0) ? _committed_granules : max_end;
+
+  uint32_t i = scan_start;
+  while (i < scan_end) {
     if (_free_map.at(i) && !_disclaimed_map.at(i)) {
+      if (kept < keep_warm_granules) {
+        kept++;
+        i++;
+        continue;
+      }
       uint32_t run_start = i;
-      while (i < max_end && _free_map.at(i) && !_disclaimed_map.at(i)) {
+      while (i < scan_end && _free_map.at(i) && !_disclaimed_map.at(i)) {
         _disclaimed_map.set_bit(i);
         _disclaimed_granules++;
         i++;
@@ -371,14 +415,127 @@ void RegionManager::free_regions_batched(RegionDesc* const* regions, int count) 
   }
 }
 
+size_t RegionManager::disclaim_all_warm_granules() {
+  if (!RegionGCDisclaimImmediate) {
+    return 0;
+  }
+  MutexLocker ml(_region_lock, Mutex::_no_safepoint_check_flag);
+
+  uint32_t reclaimed_granules = 0;
+  uint32_t i = 0;
+  while (i < _committed_granules) {
+    if (_free_map.at(i) && !_disclaimed_map.at(i)) {
+      uint32_t run_start = i;
+      while (i < _committed_granules && _free_map.at(i) && !_disclaimed_map.at(i)) {
+        _disclaimed_map.set_bit(i);
+        _disclaimed_granules++;
+        reclaimed_granules++;
+        i++;
+      }
+      disclaim_byte_range(granule_bottom(run_start), granule_bottom(i));
+    } else {
+      i++;
+    }
+  }
+  return (size_t)reclaimed_granules * _granule_bytes;
+}
+
+size_t RegionManager::disclaim_expired_warm_granules(uint32_t max_age_sec) {
+  if (!RegionGCDisclaimImmediate || _region_lock == nullptr) {
+    return 0;
+  }
+  // Never block mutators or STW GC pauses from the WatcherThread PeriodicTask.
+  if (!_region_lock->try_lock_without_rank_check()) {
+    return 0;
+  }
+
+  uint32_t total_free = (_committed_granules > _active_granules) ? (_committed_granules - _active_granules) : 0;
+  if (total_free <= _disclaimed_granules) {
+    _region_lock->unlock();
+    return 0;
+  }
+
+  uint32_t now_sec = current_time_sec();
+  uint32_t total_disclaimed = 0;
+  uint32_t pos = 0;
+
+  while (pos < _committed_granules) {
+    // Find next contiguous run of expired warm free granules (up to 64MB per chunk).
+    uint32_t run_start = InvalidGranule;
+    uint32_t run_end = 0;
+    const uint32_t max_chunk = (uint32_t)MAX2<size_t>(1, (64 * M) >> _log_granule_bytes);
+
+    while (pos < _committed_granules) {
+      if (_free_map.at(pos) && !_disclaimed_map.at(pos) &&
+          (uint32_t)(now_sec - _granules[pos].free_time_sec()) >= max_age_sec) {
+        run_start = pos;
+        run_end = pos;
+        while (run_end < _committed_granules &&
+               (run_end - run_start) < max_chunk &&
+               _free_map.at(run_end) && !_disclaimed_map.at(run_end) &&
+               (uint32_t)(now_sec - _granules[run_end].free_time_sec()) >= max_age_sec) {
+          run_end++;
+        }
+        pos = run_end;
+        break;
+      }
+      pos++;
+    }
+
+    if (run_start == InvalidGranule) {
+      break;
+    }
+
+    // Check out [run_start, run_end) by clearing _free_map bits so neither mutators
+    // nor shrink_committed_tail() can allocate/uncommit these granules while madvise runs.
+    _free_map.clear_range(run_start, run_end, BitMap::small_range);
+    if (_lowest_free_hint >= run_start && _lowest_free_hint < run_end) {
+      size_t next_free = _free_map.find_first_set_bit(run_end, _committed_granules);
+      _lowest_free_hint = (uint32_t)next_free;
+    }
+    HeapWord* start_addr = granule_bottom(run_start);
+    HeapWord* end_addr   = granule_bottom(run_end);
+
+    // Issue madvise(MADV_DONTNEED) completely outside _region_lock!
+    _region_lock->unlock();
+    disclaim_byte_range(start_addr, end_addr);
+    _region_lock->lock_without_safepoint_check();
+
+    // Return granules to _free_map marked as disclaimed.
+    for (uint32_t j = run_start; j < run_end; j++) {
+      assert(!_disclaimed_map.at(j), "checked-out warm granule must not be disclaimed");
+      _disclaimed_map.set_bit(j);
+      _disclaimed_granules++;
+    }
+    _free_map.set_range(run_start, run_end, BitMap::small_range);
+    if (run_start < _lowest_free_hint) {
+      _lowest_free_hint = run_start;
+    }
+    total_disclaimed += (run_end - run_start);
+  }
+
+  _region_lock->unlock();
+
+  size_t bytes = (size_t)total_disclaimed * _granule_bytes;
+  if (bytes > 0) {
+    log_debug(gc, heap)("RegionGC idle disclaim returned %zuK to OS (warm free aged >= %us)",
+                        bytes / K, max_age_sec);
+  }
+  return bytes;
+}
+
 size_t RegionManager::shrink_committed_tail() {
+  MutexLocker ml(_region_lock, Mutex::_no_safepoint_check_flag);
   if (_committed_granules == 0) {
     return 0;
   }
 
-  // Find highest active (non-free) granule.
+  // Find highest active, checked-out, or warm (not-yet-disclaimed) granule.
+  // Preserving warm free granules ensures shrink_committed_tail() does not
+  // immediately uncommit warm Eden pages right after a Minor GC.
   uint32_t high = _committed_granules;
-  while (high > 0 && _free_map.at(high - 1)) {
+  while (high > 0 && _free_map.at(high - 1) &&
+         (!RegionGCDisclaimImmediate || _disclaimed_map.at(high - 1))) {
     high--;
   }
 

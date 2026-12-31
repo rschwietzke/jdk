@@ -40,6 +40,7 @@
 
 class RegionMemoryPool;
 class RegionYoungCollector;
+class RegionIdleDisclaimTask;
 
 class RegionGCTracer : public OldGCTracer, public CHeapObj<mtGC> {
 public:
@@ -136,6 +137,10 @@ private:
   jlong                  _last_minor_gc_ns;
   size_t                 _autotune_young_bytes;
 
+  // Periodic idle memory return registered on HotSpot's existing WatcherThread
+  // (zero extra GC threads).
+  RegionIdleDisclaimTask* _idle_disclaim_task;
+
   // Allocation & trigger helpers.
   void update_os_memory_pressure();
   size_t effective_soft_max_bytes() const;
@@ -152,7 +157,7 @@ private:
   HeapWord* allocate_work(size_t word_size, bool is_tlab);
 
   void print_tracing_info() const override {}
-  void stop() override {}
+  void stop() override;
 
 public:
   RegionHeap();
@@ -251,6 +256,10 @@ public:
   RegionYoungGCTracer* young_gc_tracer() { return &_young_gc_tracer; }
   GCMemoryManager* gc_memory_manager() { return &_memory_manager; }
   uint effective_compact_threshold_percent() const { return _effective_compact_threshold_percent; }
+  bool is_under_os_memory_pressure() const { return _dynamic_young_max_bytes != SIZE_MAX; }
+  uint32_t warm_young_granules_budget() const;
+  uint32_t warm_full_gc_granules_budget() const;
+  void idle_disclaim_tick();
 
   void clear_active_alloc_regions() {
     _current_small_region.store_relaxed(nullptr);

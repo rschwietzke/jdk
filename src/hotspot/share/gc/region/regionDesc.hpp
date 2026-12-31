@@ -59,6 +59,7 @@ private:
   uint32_t          _index;
   uint32_t          _head_index;
   uint32_t          _num_granules;
+  uint32_t          _free_time_sec;
   State             _state;
   Generation        _generation;
   bool              _compacting;
@@ -76,6 +77,7 @@ public:
     _index         = index;
     _head_index    = index;
     _num_granules  = 1;
+    _free_time_sec = 0;
     _state         = Free;
     _generation    = Old;
     _compacting    = false;
@@ -94,6 +96,7 @@ public:
     _pin_count.store_relaxed(0);
     _head_index    = _index;
     _num_granules  = num_granules;
+    _free_time_sec = 0;
     _state         = state;
     _generation    = gen;
     _compacting    = false;
@@ -110,6 +113,7 @@ public:
     _pin_count.store_relaxed(0);
     _head_index    = head_index;
     _num_granules  = 0;
+    _free_time_sec = 0;
     _state         = Continuation;
     _generation    = Old;
     _compacting    = false;
@@ -120,6 +124,8 @@ public:
   uint32_t index() const        { return _index; }
   uint32_t head_index() const   { return _head_index; }
   uint32_t num_granules() const { return _num_granules; }
+  uint32_t free_time_sec() const { return _free_time_sec; }
+  void set_free_time_sec(uint32_t s) { _free_time_sec = s; }
 
   State state() const           { return _state; }
   bool is_free() const          { return _state == Free; }

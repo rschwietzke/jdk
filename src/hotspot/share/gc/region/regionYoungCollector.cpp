@@ -1017,16 +1017,15 @@ bool RegionYoungCollector::collect() {
     }
 
     // Return partially-filled Old target regions to reusable pools (card-aligned)
-    // and disclaim trailing unused 4KB pages.
+    // and only disclaim trailing 4KB pages for regions that will not be reused.
     GrowableArrayCHeap<RegionDesc*, mtGC>* old_s = st->used_old_small();
     for (int j = 0; j < old_s->length(); j++) {
       RegionDesc* r = old_s->at(j);
       if (r->is_empty()) {
         rm->free_region(r);
+      } else if (prepare_old_region_for_reuse(r, bot)) {
+        _heap->reusable_old_small()->append(r);
       } else {
-        if (prepare_old_region_for_reuse(r, bot)) {
-          _heap->reusable_old_small()->append(r);
-        }
         rm->disclaim_tail_pages(r);
       }
     }
@@ -1036,10 +1035,9 @@ bool RegionYoungCollector::collect() {
       RegionDesc* r = old_m->at(j);
       if (r->is_empty()) {
         rm->free_region(r);
+      } else if (prepare_old_region_for_reuse(r, bot)) {
+        _heap->reusable_old_medium()->append(r);
       } else {
-        if (prepare_old_region_for_reuse(r, bot)) {
-          _heap->reusable_old_medium()->append(r);
-        }
         rm->disclaim_tail_pages(r);
       }
     }
@@ -1048,8 +1046,10 @@ bool RegionYoungCollector::collect() {
   }
   FREE_C_HEAP_ARRAY(states);
 
-  // Phase 4: Immediately free & MADV_DONTNEED all Eden + From-Survivor regions
-  // using coalesced syscalls across contiguous granule runs!
+  // Phase 4: Free all Eden + From-Survivor regions. Keep up to 1x current Young
+  // budget warm for zero-page-fault reuse across active Minor GCs (reclaimed
+  // automatically after 10s idle via WatcherThread PeriodicTask), and immediately
+  // MADV_DONTNEED all excess granules!
   {
     GCTraceTime(Debug, gc, phases) tm_rec("Minor: Reclaim & Disclaim", timer);
     for (int i = 0; i < _from_young_regions.length(); i++) {
@@ -1059,7 +1059,10 @@ bool RegionYoungCollector::collect() {
       r->set_in_young_cset(false);
     }
     if (!_from_young_regions.is_empty()) {
-      rm->free_regions_batched(_from_young_regions.adr_at(0), _from_young_regions.length());
+      uint32_t keep_warm = _heap->warm_young_granules_budget();
+      rm->free_regions_batched(_from_young_regions.adr_at(0),
+                               _from_young_regions.length(),
+                               keep_warm);
     }
     rm->shrink_committed_tail();
   }

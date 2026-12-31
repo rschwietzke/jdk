@@ -699,6 +699,7 @@ void RegionCollector::phase2_sweep_and_select_cset(bool clear_all_soft_refs, uin
   };
   rm->active_regions_do(collect_active);
 
+  GrowableArrayCHeap<RegionDesc*, mtGC> dead_regions;
   GrowableArrayCHeap<RegionDesc*, mtGC> small_candidates;
   GrowableArrayCHeap<RegionDesc*, mtGC> medium_candidates;
   uint32_t tail_cutoff = (rm->committed_granules() * 3) / 4;
@@ -712,7 +713,7 @@ void RegionCollector::phase2_sweep_and_select_cset(bool clear_all_soft_refs, uin
       if (r->is_small())       _freed_small++;
       else if (r->is_medium()) _freed_medium++;
       else if (r->is_large())  _freed_large++;
-      rm->free_region(r);
+      dead_regions.append(r);
       continue;
     }
 
@@ -741,6 +742,14 @@ void RegionCollector::phase2_sweep_and_select_cset(bool clear_all_soft_refs, uin
     } else {
       _kept_regions.append(r);
     }
+  }
+
+  if (!dead_regions.is_empty()) {
+    const bool force_full_disclaim = GCCause::is_user_requested_gc(_heap->gc_cause()) ||
+                                     _heap->gc_cause() == GCCause::_wb_full_gc ||
+                                     _heap->is_under_os_memory_pressure();
+    uint32_t keep_warm = force_full_disclaim ? 0 : _heap->warm_full_gc_granules_budget();
+    rm->free_regions_batched(dead_regions.adr_at(0), dead_regions.length(), keep_warm);
   }
 
   // Step 2: Select CSet bounded by RegionGCMaxCompactPercent and available free granules.
@@ -864,12 +873,19 @@ void RegionCollector::phase5_reclaim_and_disclaim() {
   RegionManager* rm = _heap->region_manager();
   RegionCardTable* ct = _heap->card_table();
 
-  // Free and immediately MADV_DONTNEED all evacuated CSet regions (coalesced).
+  // Free evacuated CSet regions (coalesced).
   for (int i = 0; i < _cset_regions.length(); i++) {
     _cset_regions.at(i)->set_compacting(false);
   }
+  const bool force_full_disclaim = GCCause::is_user_requested_gc(_heap->gc_cause()) ||
+                                   _heap->gc_cause() == GCCause::_wb_full_gc ||
+                                   _heap->is_under_os_memory_pressure();
   if (!_cset_regions.is_empty()) {
-    rm->free_regions_batched(_cset_regions.adr_at(0), _cset_regions.length());
+    uint32_t keep_warm = force_full_disclaim ? 0 : _heap->warm_full_gc_granules_budget();
+    rm->free_regions_batched(_cset_regions.adr_at(0), _cset_regions.length(), keep_warm);
+  }
+  if (force_full_disclaim) {
+    rm->disclaim_all_warm_granules();
   }
 
   // Finalize target regions and disclaim any unused trailing OS pages.
