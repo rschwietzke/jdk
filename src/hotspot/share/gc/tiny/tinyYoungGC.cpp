@@ -56,6 +56,10 @@ public:
     heap->scan_evacuated_objs();
   }
 
+  static inline oop copy_obj(TinyHeap* heap, oop obj, bool& dst_is_young) {
+    return heap->copy_to_survivor_or_old(obj, dst_is_young);
+  }
+
   template <typename T, typename Func>
   static inline void try_scavenge(TinyHeap* heap, T* p, Func&& on_young_target) {
     T heap_oop = RawAccess<>::oop_load(p);
@@ -151,22 +155,6 @@ public:
   }
 };
 
-class TinyYoungGenScanClosure : public BasicOopIterateClosure {
-  TinyHeap* _heap;
-
-  template <typename T>
-  void do_oop_work(T* p) {
-    TinyYoungGC::try_scavenge(_heap, p, [](oop) {});
-  }
-
-public:
-  TinyYoungGenScanClosure(TinyHeap* heap, ReferenceProcessor* rp)
-    : BasicOopIterateClosure(rp), _heap(heap) {}
-
-  void do_oop(oop* p) override       { do_oop_work(p); }
-  void do_oop(narrowOop* p) override { do_oop_work(p); }
-};
-
 class TinyOldGenScanClosure : public BasicOopIterateClosure {
   TinyHeap*      _heap;
   TinyCardTable* _ct;
@@ -184,6 +172,114 @@ public:
 
   void do_oop(oop* p) override       { do_oop_work(p); }
   void do_oop(narrowOop* p) override { do_oop_work(p); }
+};
+
+template <bool TrackCards>
+class TinyEvacScanClosure : public BasicOopIterateClosure {
+  TinyHeap*      _heap;
+  TinyCardTable* _ct;
+
+  static constexpr uint RING_SIZE = 8;
+  static constexpr uint RING_MASK = RING_SIZE - 1;
+  struct Slot {
+    narrowOop* p;
+    oop        obj;
+  };
+  Slot _ring[RING_SIZE];
+  uint _head;
+  uint _count;
+
+  inline void process_slot(narrowOop* p, oop obj) {
+    bool dst_is_young;
+    oop new_obj;
+    if (obj->is_forwarded()) {
+      new_obj = obj->forwardee();
+      if (TrackCards) {
+        uint8_t dst_attr = _heap->fast_attr_for(new_obj);
+        dst_is_young = (dst_attr == TinyHeap::AttrToSurvivor || dst_attr == TinyHeap::AttrInCSet);
+      } else {
+        dst_is_young = false;
+      }
+    } else {
+      new_obj = TinyYoungGC::copy_obj(_heap, obj, dst_is_young);
+    }
+    RawAccess<IS_NOT_NULL>::oop_store(p, new_obj);
+    if (TrackCards && dst_is_young) {
+      _ct->inline_write_ref_field_gc(p);
+    }
+  }
+
+  inline void do_narrow_oop_ring(narrowOop* p) {
+    narrowOop heap_oop = RawAccess<>::oop_load(p);
+    if (CompressedOops::is_null(heap_oop)) {
+      return;
+    }
+    oop obj = CompressedOops::decode_not_null(heap_oop);
+    uint8_t attr = _heap->fast_attr_for(obj);
+    if (attr == TinyHeap::AttrNotInCSet) {
+      return;
+    }
+    if (attr == TinyHeap::AttrInCSet) {
+      Prefetch::write(cast_from_oop<void*>(obj), 0);
+      if (_count == RING_SIZE) {
+        Slot& s = _ring[_head];
+        process_slot(s.p, s.obj);
+        s.p = p;
+        s.obj = obj;
+        _head = (_head + 1) & RING_MASK;
+      } else {
+        uint tail = (_head + _count) & RING_MASK;
+        _ring[tail].p = p;
+        _ring[tail].obj = obj;
+        _count++;
+      }
+      return;
+    }
+    if (attr == TinyHeap::AttrToSurvivor) {
+      if (TrackCards) {
+        _ct->inline_write_ref_field_gc(p);
+      }
+      return;
+    }
+    // AttrYoungHumongous
+    TinyRegion* r = _heap->region_for(obj);
+    TinyRegion* sr = _heap->region_at(r->humongous_start());
+    if (!sr->young_humongous_alive()) {
+      sr->set_young_humongous_alive(true);
+      if (sr->is_objarray_humongous()) {
+        _heap->enqueue_young_humongous_objarray(sr->index());
+      }
+    }
+    if (TrackCards) {
+      _ct->inline_write_ref_field_gc(p);
+    }
+  }
+
+public:
+  TinyEvacScanClosure(TinyHeap* heap, ReferenceProcessor* rp)
+    : BasicOopIterateClosure(rp), _heap(heap), _ct(heap->card_table()), _head(0), _count(0) {}
+
+  ~TinyEvacScanClosure() {
+    assert(_count == 0, "TinyEvacScanClosure ring must be flushed before destruction");
+  }
+
+  inline void flush() {
+    while (_count > 0) {
+      Slot& s = _ring[_head];
+      _head = (_head + 1) & RING_MASK;
+      _count--;
+      process_slot(s.p, s.obj);
+    }
+  }
+
+  void do_oop(narrowOop* p) override { do_narrow_oop_ring(p); }
+  void do_oop(oop* p) override {
+    TinyYoungGC::try_scavenge(_heap, p, [&](oop) {
+      if (TrackCards) {
+        _ct->inline_write_ref_field_gc(p);
+      }
+    });
+  }
 };
 
 class TinyPromoFailureClosure : public BasicOopIterateClosure {
@@ -332,7 +428,7 @@ void TinyHeap::scan_dirty_cards_in_old_region(TinyRegion* r, HeapWord* scan_end)
   for (CardValue* cur_card = start_card; cur_card < end_card; ) {
     CardValue* dirty_l = TinyCardTable::find_first_dirty_card(cur_card, end_card);
     if (dirty_l == end_card) {
-      return;
+      break;
     }
 
     HeapWord* addr_l = _card_table->addr_for(dirty_l);
@@ -415,7 +511,7 @@ void TinyHeap::scan_dirty_cards_in_objarray_humongous(TinyRegion* r) {
   for (CardValue* cur_card = start_card; cur_card < end_card; ) {
     CardValue* dirty_l = TinyCardTable::find_first_dirty_card(cur_card, end_card);
     if (dirty_l == end_card) {
-      return;
+      break;
     }
     CardValue* dirty_r = dirty_l + 1;
     while (dirty_r < end_card && TinyCardTable::is_dirty(dirty_r)) {
@@ -452,8 +548,8 @@ void TinyHeap::scan_dirty_old_and_humongous_cards() {
 }
 
 void TinyHeap::scan_evacuated_objs() {
-  TinyYoungGenScanClosure young_cl(this, _young_ref_processor);
-  TinyOldGenScanClosure   old_cl(this, _young_ref_processor);
+  TinyEvacScanClosure<false> young_cl(this, _young_ref_processor);
+  TinyEvacScanClosure<true>  old_cl(this, _young_ref_processor);
   const intx interval = PrefetchScanIntervalInBytes;
 
   auto scan_region = [&](TinyRegion* r, auto& cl) -> bool {
@@ -467,6 +563,7 @@ void TinyHeap::scan_evacuated_objs() {
         Prefetch::write(p, interval);
         p += cast_to_oop(p)->oop_iterate_size(&cl);
       }
+      cl.flush();
       t = r->top();
     } while (p < t);
     r->set_saved_top(t);
@@ -517,6 +614,7 @@ void TinyHeap::scan_evacuated_objs() {
       // ToSurvivor or surviving YoungHumongous re-dirty exact cards.
       _card_table->clear_range(sr->bottom(), sr->top());
       cast_to_oop(sr->bottom())->oop_iterate(&old_cl);
+      old_cl.flush();
     }
   } while (progress);
 
@@ -550,7 +648,7 @@ oop TinyHeap::copy_to_survivor_or_old(oop old_obj, bool& dst_is_young) {
   HeapWord* dst = nullptr;
   bool tenured = false;
 
-  if (old_obj->age() < _tenuring_threshold) {
+  if (_tenuring_threshold > 0 && old_obj->age() < _tenuring_threshold) {
     dst = allocate_in_to_survivor(s);
   }
 
@@ -684,9 +782,12 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
   }
 
   // 4. Scan roots: dirty old/humongous cards, modified CLDs, threads, scavengable nmethods, strong OopStorage.
+  jlong t_cards_start = os::javaTimeNanos();
   {
     scan_dirty_old_and_humongous_cards();
-
+  }
+  jlong t_roots_start = os::javaTimeNanos();
+  {
     TinyRootScanClosure root_cl(this);
     TinyCLDScanClosure cld_cl(this);
     NMethodToOopClosure nm_cl(&root_cl, NMethodToOopClosure::FixRelocations);
@@ -698,9 +799,11 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
   }
 
   // 5. Evacuate transitive followers.
+  jlong t_evac_start = os::javaTimeNanos();
   scan_evacuated_objs();
 
   // 6. Process discovered Reference objects (Soft/Weak/Final/Phantom).
+  jlong t_ref_start = os::javaTimeNanos();
   TinyYoungIsAliveClosure is_alive(this);
   {
     TinyYoungKeepAliveClosure keep_alive(this);
@@ -711,10 +814,23 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
   }
 
   // 7. Weak roots (StringTable, ResolvedMethodTable, JNIWeak, etc.).
+  jlong t_weak_start = os::javaTimeNanos();
   {
     TinyAdjustWeakRootClosure weak_cl(this);
     WeakProcessor::weak_oops_do(&is_alive, &weak_cl);
   }
+  jlong t_weak_end = os::javaTimeNanos();
+
+  log_debug(gc, phases)("Tiny Young phases: prep=%.2fms cards=%.2fms roots=%.2fms evac=%.2fms ref=%.2fms weak=%.2fms (eden=%d surv=%d old=%d promo=%zuK)",
+                        (t_cards_start - gc_start_ns) / 1e6,
+                        (t_roots_start - t_cards_start) / 1e6,
+                        (t_evac_start - t_roots_start) / 1e6,
+                        (t_ref_start - t_evac_start) / 1e6,
+                        (t_weak_start - t_ref_start) / 1e6,
+                        (t_weak_end - t_weak_start) / 1e6,
+                        _eden_regions.length(), _survivor_regions.length(),
+                        _old_regions.length(),
+                        (_young_promoted_words * HeapWordSize) / K);
 
   // Clear all touched entries in _fast_attr back to AttrNotInCSet.
   for (int i = 0; i < _eden_regions.length(); i++) {

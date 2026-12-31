@@ -72,8 +72,14 @@ public:
   }
 
   void update_for_block(HeapWord* blk_start, HeapWord* blk_end) {
-    if (is_crossing_card_boundary(blk_start, blk_end)) {
-      update_for_block_work(blk_start, blk_end);
+    HeapWord* const cur_card_boundary = align_up_by_card_size(blk_start);
+    if (blk_end > cur_card_boundary) {
+      uint8_t* const offset_card = entry_for_addr(cur_card_boundary);
+      *offset_card = (uint8_t)pointer_delta(cur_card_boundary, blk_start);
+      uint8_t* const end_card = entry_for_addr(blk_end - 1);
+      if (offset_card != end_card) {
+        update_for_block_work(blk_start, blk_end);
+      }
     }
   }
 
@@ -149,6 +155,7 @@ public:
 
   uint32_t index() const         { return _index; }
   State state() const            { return _state.load_relaxed(); }
+  State state_acquire() const    { return _state.load_acquire(); }
   void set_state(State s)        { _state.store_relaxed(s); }
   void release_set_state(State s){ _state.release_store(s); }
 

@@ -129,6 +129,7 @@ private:
   size_t _last_live_bytes;
   size_t _last_old_live_bytes;
   size_t _old_gc_trigger_bytes;
+  uint32_t _low_free_hint;       // Lower bound for first Free/PendingReturn region in [0, _low_frontier)
   size_t _soft_target_bytes;
   size_t _young_budget_bytes;
   Atomic<size_t> _young_allocated_bytes; // Eden + newly allocated humongous since last GC
@@ -179,9 +180,11 @@ private:
   HeapWord* allocate_humongous_locked(size_t word_size, bool allow_exceed_budget);
   HeapWord* mem_allocate_work(size_t word_size, bool is_tlab);
 
-  // Allocation inside Old/Survivor during GC
-  HeapWord* allocate_in_to_survivor(size_t word_size);
-  HeapWord* allocate_in_old(size_t word_size);
+  // Allocation inside Old/Survivor during GC (inline fast path, slow region refill)
+  inline HeapWord* allocate_in_to_survivor(size_t word_size);
+  inline HeapWord* allocate_in_old(size_t word_size);
+  HeapWord* allocate_in_to_survivor_slow(size_t word_size);
+  HeapWord* allocate_in_old_slow(size_t word_size);
 
   // Region lifecycle & OS memory return
   void free_region(TinyRegion* r);

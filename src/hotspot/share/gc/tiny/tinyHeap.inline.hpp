@@ -80,4 +80,25 @@ inline bool TinyHeap::is_in_young(const void* p) const {
   return false;
 }
 
+inline HeapWord* TinyHeap::allocate_in_to_survivor(size_t word_size) {
+  if (_current_survivor_alloc != nullptr) {
+    HeapWord* res = _current_survivor_alloc->allocate(word_size);
+    if (res != nullptr) {
+      return res;
+    }
+  }
+  return allocate_in_to_survivor_slow(word_size);
+}
+
+inline HeapWord* TinyHeap::allocate_in_old(size_t word_size) {
+  if (_current_old_alloc != nullptr) {
+    HeapWord* res = _current_old_alloc->allocate(word_size);
+    if (res != nullptr) {
+      _bot->update_for_block(res, res + word_size);
+      return res;
+    }
+  }
+  return allocate_in_old_slow(word_size);
+}
+
 #endif // SHARE_GC_TINY_TINYHEAP_INLINE_HPP

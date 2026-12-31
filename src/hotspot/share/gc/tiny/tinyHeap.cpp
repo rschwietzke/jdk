@@ -117,6 +117,7 @@ TinyHeap::TinyHeap()
     _last_live_bytes(0),
     _last_old_live_bytes(0),
     _old_gc_trigger_bytes(0),
+    _low_free_hint(0),
     _soft_target_bytes(0),
     _young_budget_bytes(0),
     _young_allocated_bytes(0),
@@ -350,17 +351,30 @@ bool TinyHeap::commit_high_regions(uint32_t target_frontier) {
 TinyRegion* TinyHeap::allocate_low_region(TinyRegion::State new_state) {
   // Prefer lowest-index warm (!os_returned) Free region to avoid zero-page faults
   // on mutator Eden refills and during STW Young GC Survivor/Old promotions.
+  // Advance _low_free_hint only past regions that are neither Free nor PendingReturn
+  // so asynchronous PendingReturn->Free transitions in drain_pending_os_returns()
+  // are never skipped.
   auto find_free_low = [&]() -> TinyRegion* {
     TinyRegion* c = nullptr;
-    for (uint32_t i = 0; i < _low_frontier; i++) {
+    bool seen_free_or_pending = false;
+    for (uint32_t i = _low_free_hint; i < _low_frontier; i++) {
       TinyRegion* r = &_regions[i];
-      if (r->is_free()) {
+      TinyRegion::State st = r->state_acquire();
+      if (st == TinyRegion::Free) {
         if (!r->os_returned()) {
+          if (!seen_free_or_pending) {
+            _low_free_hint = i;
+          }
           return r;
         }
+        seen_free_or_pending = true;
         if (c == nullptr) {
           c = r;
         }
+      } else if (st == TinyRegion::PendingReturn) {
+        seen_free_or_pending = true;
+      } else if (!seen_free_or_pending) {
+        _low_free_hint = i + 1;
       }
     }
     return c;
@@ -701,13 +715,7 @@ size_t TinyHeap::unsafe_max_tlab_alloc() const {
   return max_tlab_size() * HeapWordSize;
 }
 
-HeapWord* TinyHeap::allocate_in_to_survivor(size_t word_size) {
-  if (_current_survivor_alloc != nullptr) {
-    HeapWord* res = _current_survivor_alloc->allocate(word_size);
-    if (res != nullptr) {
-      return res;
-    }
-  }
+HeapWord* TinyHeap::allocate_in_to_survivor_slow(size_t word_size) {
   if ((uint32_t)_to_survivor_regions.length() >= _to_survivor_region_limit) {
     return nullptr;
   }
@@ -719,14 +727,7 @@ HeapWord* TinyHeap::allocate_in_to_survivor(size_t word_size) {
   return r->allocate(word_size);
 }
 
-HeapWord* TinyHeap::allocate_in_old(size_t word_size) {
-  if (_current_old_alloc != nullptr) {
-    HeapWord* res = _current_old_alloc->allocate(word_size);
-    if (res != nullptr) {
-      _bot->update_for_block(res, res + word_size);
-      return res;
-    }
-  }
+HeapWord* TinyHeap::allocate_in_old_slow(size_t word_size) {
   TinyRegion* r = allocate_low_region(TinyRegion::Old);
   if (r == nullptr) {
     return nullptr;
@@ -741,6 +742,9 @@ HeapWord* TinyHeap::allocate_in_old(size_t word_size) {
 
 void TinyHeap::free_region(TinyRegion* r) {
   r->reset_to_free();
+  if (r->index() < _low_frontier && r->index() < _low_free_hint) {
+    _low_free_hint = r->index();
+  }
 }
 
 void TinyHeap::free_humongous_span(TinyRegion* start_r) {
@@ -775,6 +779,9 @@ bool TinyHeap::reclaim_queued_pending_locked(bool high_end) {
     PendingReturnBatch b = _pending_os_returns.at(i);
     bool is_high = (b.start_idx >= _high_frontier);
     if (is_high == high_end) {
+      if (!high_end && b.start_idx < _low_free_hint) {
+        _low_free_hint = b.start_idx;
+      }
       for (uint32_t k = 0; k < b.len; k++) {
         TinyRegion* r = &_regions[b.start_idx + k];
         assert(r->is_pending_return(), "queued region must be PendingReturn");
@@ -796,6 +803,9 @@ void TinyHeap::reclaim_pending_os_returns_at_safepoint() {
   // guaranteed to still be in _pending_os_returns and unadvised.
   for (int i = 0; i < _pending_os_returns.length(); i++) {
     PendingReturnBatch b = _pending_os_returns.at(i);
+    if (b.start_idx < _low_frontier && b.start_idx < _low_free_hint) {
+      _low_free_hint = b.start_idx;
+    }
     for (uint32_t k = 0; k < b.len; k++) {
       TinyRegion* r = &_regions[b.start_idx + k];
       assert(r->is_pending_return(), "queued region must be PendingReturn");
