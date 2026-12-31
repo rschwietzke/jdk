@@ -93,7 +93,9 @@ RegionHeap::RegionHeap() :
     _effective_headroom_percent(50),
     _effective_compact_threshold_percent(75),
     _dynamic_young_max_bytes(SIZE_MAX),
-    _dynamic_soft_max_bytes(SIZE_MAX) {
+    _dynamic_soft_max_bytes(SIZE_MAX),
+    _last_minor_gc_ns(0),
+    _autotune_young_bytes(0) {
 }
 
 RegionHeap* RegionHeap::heap() {
@@ -350,11 +352,12 @@ bool RegionHeap::should_trigger_full_gc_locked(size_t extra_bytes) const {
   if (old_now + extra_bytes > soft_max && old_now > _last_old_live_bytes) {
     return true;
   }
-  // 3. Periodic Old reclamation: if Old holds significant data and cumulative
-  // allocations since the last Full GC exceed RegionGCOldReclaimAllocRatio * Old,
-  // run a Full GC so dropped caches in Old are reclaimed promptly even with 0 promotion.
-  if (old_now >= RegionGCMinTriggerBytes) {
-    size_t reclaim_threshold = MAX2<size_t>(old_now * RegionGCOldReclaimAllocRatio, 64 * M);
+  // 3. Periodic Old reclamation: if Old holds meaningful data (>= 32M) and cumulative
+  // allocations since the last Full GC exceed RegionGCOldReclaimAllocRatio * Old (min 256M),
+  // run a Full GC so dropped caches in Old are reclaimed promptly even with 0 promotion,
+  // without thrashing tiny Old sets (10-20M) during high-churn Young bursts.
+  if (old_now >= MAX2<size_t>(RegionGCMinTriggerBytes, 32 * M)) {
+    size_t reclaim_threshold = MAX2<size_t>(old_now * RegionGCOldReclaimAllocRatio, 256 * M);
     if (_allocated_bytes_since_full_gc.load_relaxed() + extra_bytes > reclaim_threshold) {
       return true;
     }
@@ -741,6 +744,8 @@ void RegionHeap::update_after_full_gc(size_t live_bytes) {
   }
 
   _old_trigger_bytes = _gc_trigger_bytes;
+  // Reset transient Young autotune bonus after Full GC so idle/post-burst footprints stay lean.
+  _autotune_young_bytes = 0;
   _young_trigger_bytes = compute_young_trigger_bytes(live_bytes);
 
   update_capacity_and_used_at_gc();
@@ -749,8 +754,19 @@ void RegionHeap::update_after_full_gc(size_t live_bytes) {
 void RegionHeap::update_after_minor_gc(size_t survived_young_bytes,
                                        size_t promoted_old_bytes,
                                        size_t old_bytes_total) {
-  (void)promoted_old_bytes;
   update_os_memory_pressure();
+
+  const size_t young_before = _young_bytes.load_relaxed();
+  const jlong now_ns = os::javaTimeNanos();
+  const double interval_ms = (_last_minor_gc_ns > 0 && now_ns > _last_minor_gc_ns)
+                             ? (double)(now_ns - _last_minor_gc_ns) / 1000000.0
+                             : 1000.0;
+  _last_minor_gc_ns = now_ns;
+
+  const size_t retained = survived_young_bytes + promoted_old_bytes;
+  const uint retain_pct = (young_before > 0)
+                          ? (uint)MIN2<size_t>(100, (retained * 100) / young_before)
+                          : 100;
 
   size_t total_used = survived_young_bytes + old_bytes_total;
   _used_bytes.store_relaxed(total_used);
@@ -758,10 +774,55 @@ void RegionHeap::update_after_minor_gc(size_t survived_young_bytes,
   _old_bytes.store_relaxed(old_bytes_total);
   _allocated_bytes_since_gc.store_relaxed(0);
 
-  // Recompute Young trigger budget so To-Survivor bytes + fresh Eden headroom
-  // stays well-sized even if survivors are non-trivial.
+  // Baseline lean Young budget.
   size_t base_young = compute_young_trigger_bytes(old_bytes_total);
-  _young_trigger_bytes = MAX2(base_young, survived_young_bytes + MAX2(base_young / 2, RegionSmallSize * 8));
+
+  // Survival-rate & allocation-rate driven Young autotune:
+  // - Grow transiently when Minor GCs fire rapidly (< 80ms apart) and almost all
+  //   Young objects die (<= 15% retained) while host/container RAM is abundant.
+  // - Decay smoothly back to baseline when churn slows (> 250ms), retention climbs
+  //   (> 25%), or OS memory pressure appears.
+  // - Respect explicit RegionGCYoungSizeMax and SoftMaxHeapSize at all times.
+  size_t soft_max = effective_soft_max_bytes();
+  size_t hard_max = (RegionGCYoungSizeMax > 0)
+                    ? RegionGCYoungSizeMax
+                    : clamp<size_t>(soft_max / 4, base_young, 256 * M);
+  hard_max = MIN2(hard_max, _dynamic_young_max_bytes);
+  if (old_bytes_total + base_young <= soft_max) {
+    hard_max = MIN2(hard_max, soft_max - old_bytes_total);
+  }
+
+  // Cap autotune growth cleanly so RegionGC stays far leaner than G1/ZGC even at peak churn.
+  size_t autotune_ceil = MIN2(hard_max, MAX2<size_t>(96 * M, base_young * 2));
+  physical_memory_size_type avail_mem = 0;
+  if (os::available_memory(avail_mem) && avail_mem > 0) {
+    autotune_ceil = MIN2(autotune_ceil, MAX2<size_t>(base_young, (size_t)(avail_mem / 16)));
+  }
+
+  if (_dynamic_young_max_bytes != SIZE_MAX) {
+    // Under OS/container memory pressure: immediately drop any autotune expansion.
+    _autotune_young_bytes = 0;
+  } else if (interval_ms < 80.0 && retain_pct <= 15) {
+    size_t cur = MAX2(_autotune_young_bytes, base_young);
+    size_t next = align_up((cur * 3) / 2, RegionSmallSize);
+    _autotune_young_bytes = MIN2(next, autotune_ceil);
+    log_debug(gc, ergo)("RegionGC Young autotune grow: interval=%.1fms retain=%u%% youngBudget=%zuM (ceil=%zuM)",
+                        interval_ms, retain_pct, _autotune_young_bytes / M, autotune_ceil / M);
+  } else if (interval_ms > 250.0 || retain_pct > 25) {
+    if (_autotune_young_bytes > base_young) {
+      size_t decayed = align_down((_autotune_young_bytes * 3) / 4, RegionSmallSize);
+      _autotune_young_bytes = (decayed > base_young) ? decayed : 0;
+      log_debug(gc, ergo)("RegionGC Young autotune decay: interval=%.1fms retain=%u%% youngBudget=%zuM",
+                          interval_ms, retain_pct, MAX2(_autotune_young_bytes, base_young) / M);
+    } else {
+      _autotune_young_bytes = 0;
+    }
+  } else if (_autotune_young_bytes > autotune_ceil) {
+    _autotune_young_bytes = autotune_ceil;
+  }
+
+  size_t target_young = MAX2(base_young, _autotune_young_bytes);
+  _young_trigger_bytes = MAX2(target_young, survived_young_bytes + MAX2(base_young / 2, RegionSmallSize * 8));
 
   update_capacity_and_used_at_gc();
 }

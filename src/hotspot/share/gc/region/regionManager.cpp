@@ -306,6 +306,71 @@ void RegionManager::free_region(RegionDesc* r) {
   }
 }
 
+void RegionManager::free_regions_batched(RegionDesc* const* regions, int count) {
+  if (count <= 0) {
+    return;
+  }
+
+  uint32_t min_idx = _committed_granules;
+  uint32_t max_end = 0;
+
+  for (int k = 0; k < count; k++) {
+    RegionDesc* r = regions[k];
+    assert(r != nullptr && r->is_head(), "must free head region");
+    uint32_t start = r->index();
+    uint32_t n = r->num_granules();
+    uint32_t end = start + n;
+    HeapWord* bottom = r->bottom();
+    HeapWord* region_end = r->end();
+
+    switch (r->state()) {
+      case RegionDesc::Small:  _num_small_regions--;  break;
+      case RegionDesc::Medium: _num_medium_regions--; break;
+      case RegionDesc::Large:  _num_large_regions--;  break;
+      default: ShouldNotReachHere();
+    }
+
+    for (uint32_t i = start; i < end; i++) {
+      _granules[i].init_free(i, granule_bottom(i), _granule_words);
+    }
+
+    _card_table->clear_region(bottom, region_end);
+
+    _active_granules -= n;
+    _free_map.set_range(start, end, BitMap::small_range);
+    if (start < _lowest_free_hint) {
+      _lowest_free_hint = start;
+    }
+    if (start < min_idx) {
+      min_idx = start;
+    }
+    if (end > max_end) {
+      max_end = end;
+    }
+  }
+
+  if (!RegionGCDisclaimImmediate || min_idx >= max_end) {
+    return;
+  }
+
+  // Coalesce contiguous runs of free, not-yet-disclaimed granules in [min_idx, max_end)
+  // so an entire Eden (e.g. 256 Small regions) is disclaimed in ~1 madvise() syscall.
+  uint32_t i = min_idx;
+  while (i < max_end) {
+    if (_free_map.at(i) && !_disclaimed_map.at(i)) {
+      uint32_t run_start = i;
+      while (i < max_end && _free_map.at(i) && !_disclaimed_map.at(i)) {
+        _disclaimed_map.set_bit(i);
+        _disclaimed_granules++;
+        i++;
+      }
+      disclaim_byte_range(granule_bottom(run_start), granule_bottom(i));
+    } else {
+      i++;
+    }
+  }
+}
+
 size_t RegionManager::shrink_committed_tail() {
   if (_committed_granules == 0) {
     return 0;

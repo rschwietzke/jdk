@@ -1048,7 +1048,8 @@ bool RegionYoungCollector::collect() {
   }
   FREE_C_HEAP_ARRAY(states);
 
-  // Phase 4: Immediately free & MADV_DONTNEED all Eden + From-Survivor regions!
+  // Phase 4: Immediately free & MADV_DONTNEED all Eden + From-Survivor regions
+  // using coalesced syscalls across contiguous granule runs!
   {
     GCTraceTime(Debug, gc, phases) tm_rec("Minor: Reclaim & Disclaim", timer);
     for (int i = 0; i < _from_young_regions.length(); i++) {
@@ -1056,7 +1057,9 @@ bool RegionYoungCollector::collect() {
       if (r->is_small()) freed_young_small++;
       else if (r->is_medium()) freed_young_medium++;
       r->set_in_young_cset(false);
-      rm->free_region(r);
+    }
+    if (!_from_young_regions.is_empty()) {
+      rm->free_regions_batched(_from_young_regions.adr_at(0), _from_young_regions.length());
     }
     rm->shrink_committed_tail();
   }

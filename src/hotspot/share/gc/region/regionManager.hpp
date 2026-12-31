@@ -108,6 +108,11 @@ public:
   // Caller must hold Heap_lock or be at a safepoint.
   void free_region(RegionDesc* r);
 
+  // Free a batch of head regions and disclaim contiguous address runs with
+  // coalesced os::disclaim_memory() syscalls (same instant 0-RSS guarantee,
+  // dramatically fewer TLB shootdowns).
+  void free_regions_batched(RegionDesc* const* regions, int count);
+
   // Disclaim unused trailing OS pages of a region above its `top` pointer.
   void disclaim_tail_pages(RegionDesc* r);
 

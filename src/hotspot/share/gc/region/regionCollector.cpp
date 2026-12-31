@@ -864,11 +864,12 @@ void RegionCollector::phase5_reclaim_and_disclaim() {
   RegionManager* rm = _heap->region_manager();
   RegionCardTable* ct = _heap->card_table();
 
-  // Free and immediately MADV_DONTNEED all evacuated CSet regions.
+  // Free and immediately MADV_DONTNEED all evacuated CSet regions (coalesced).
   for (int i = 0; i < _cset_regions.length(); i++) {
-    RegionDesc* r = _cset_regions.at(i);
-    r->set_compacting(false);
-    rm->free_region(r);
+    _cset_regions.at(i)->set_compacting(false);
+  }
+  if (!_cset_regions.is_empty()) {
+    rm->free_regions_batched(_cset_regions.adr_at(0), _cset_regions.length());
   }
 
   // Finalize target regions and disclaim any unused trailing OS pages.

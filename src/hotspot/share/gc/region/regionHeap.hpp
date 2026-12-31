@@ -132,6 +132,10 @@ private:
   size_t                 _dynamic_young_max_bytes;
   size_t                 _dynamic_soft_max_bytes;
 
+  // Survival-rate & allocation-rate driven Young autotune.
+  jlong                  _last_minor_gc_ns;
+  size_t                 _autotune_young_bytes;
+
   // Allocation & trigger helpers.
   void update_os_memory_pressure();
   size_t effective_soft_max_bytes() const;
