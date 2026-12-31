@@ -730,7 +730,7 @@ void RegionCollector::phase2_sweep_and_select_cset(bool clear_all_soft_refs, uin
     size_t region_bytes = r->byte_size();
     uint live_pct = (uint)((live * 100) / region_bytes);
     bool in_tail = RegionGCCompactTailRegions && (r->index() >= tail_cutoff) && (live_pct < 95);
-    bool sparse  = clear_all_soft_refs || (live_pct < RegionGCCompactThresholdPercent) || in_tail;
+    bool sparse  = clear_all_soft_refs || (live_pct < _heap->effective_compact_threshold_percent()) || in_tail;
 
     if (sparse) {
       if (r->is_small()) {

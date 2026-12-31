@@ -28,6 +28,8 @@
 #include "gc/shared/fullGCForwarding.hpp"
 #include "gc/shared/gc_globals.hpp"
 #include "gc/shared/workerPolicy.hpp"
+#include "logging/log.hpp"
+#include "runtime/arguments.hpp"
 #include "runtime/globals_extension.hpp"
 #include "runtime/java.hpp"
 #include "runtime/os.hpp"
@@ -71,6 +73,72 @@ void RegionArguments::initialize_alignments() {
 
   SpaceAlignment = granule;
   HeapAlignment = compute_region_heap_alignment();
+}
+
+void RegionArguments::set_heap_size() {
+  // RegionGC is designed to run cleanly without -Xmx or -Xms:
+  // - Virtual address space reservation costs 0 RSS (all tables are demand-paged).
+  // - When neither -Xmx nor RAMPercentage flags are given, reserve up to 75% of
+  //   physical/container memory (keeping CompressedOops intact on large hosts)
+  //   instead of HotSpot's legacy 25% cap.
+  // - When -Xms is not given, keep MinHeapSize and InitialHeapSize minimal so
+  //   RegionGC commits strictly on demand and can shrink all the way back down.
+  const bool user_set_ram_pct = !FLAG_IS_DEFAULT(MaxRAMPercentage) ||
+                                !FLAG_IS_DEFAULT(MinRAMPercentage) ||
+                                !FLAG_IS_DEFAULT(InitialRAMPercentage);
+  const bool user_set_min  = !FLAG_IS_DEFAULT(MinHeapSize);
+  const bool user_set_init = !FLAG_IS_DEFAULT(InitialHeapSize);
+
+  const physical_memory_size_type phys_mem = os::physical_memory();
+
+  if (FLAG_IS_DEFAULT(MaxHeapSize) && !user_set_ram_pct) {
+    uint64_t target_max = (uint64_t)(((double)phys_mem * 75.0) / 100.0);
+    size_t reasonable_max = (size_t)MIN2(target_max, (uint64_t)SIZE_MAX);
+    reasonable_max = MAX2(reasonable_max, MaxHeapSize);
+
+    if (!FLAG_IS_DEFAULT(ErgoHeapSizeLimit) && ErgoHeapSizeLimit != 0) {
+      reasonable_max = MIN2(reasonable_max, ErgoHeapSizeLimit);
+    }
+
+    reasonable_max = limit_heap_by_allocatable_memory(reasonable_max);
+
+    if (user_set_init) {
+      reasonable_max = MAX2(reasonable_max, InitialHeapSize);
+    } else if (user_set_min) {
+      reasonable_max = MAX2(reasonable_max, MinHeapSize);
+    }
+
+#ifdef _LP64
+    if (UseCompressedOops) {
+      uintptr_t max_coop_heap = Arguments::max_heap_for_compressed_oops();
+      if (HeapBaseMinAddress + MaxHeapSize < max_coop_heap) {
+        max_coop_heap -= HeapBaseMinAddress;
+      }
+      if (reasonable_max > max_coop_heap) {
+        reasonable_max = max_coop_heap;
+      }
+    }
+#endif
+
+    FLAG_SET_ERGO(MaxHeapSize, reasonable_max);
+    log_debug(gc, heap)("RegionGC ergonomic MaxHeapSize=%zuM (75%% of %zuM physical/container RAM)",
+                        MaxHeapSize / M, (size_t)(phys_mem / M));
+  } else {
+    // User explicitly configured -Xmx or *RAMPercentage: honor standard HotSpot logic.
+    GCArguments::set_heap_size();
+  }
+
+  // If -Xms / MinHeapSize / InitialHeapSize were not explicitly specified, keep
+  // them minimal (aligned up later to HeapAlignment) so idle memory can shrink fully.
+  size_t min_floor = MIN2<size_t>(2 * M, MaxHeapSize);
+  if (!user_set_min && !user_set_init) {
+    FLAG_SET_ERGO(MinHeapSize, min_floor);
+    FLAG_SET_ERGO(InitialHeapSize, min_floor);
+  } else if (!user_set_min) {
+    FLAG_SET_ERGO(MinHeapSize, MIN2(min_floor, InitialHeapSize));
+  } else if (!user_set_init) {
+    FLAG_SET_ERGO(InitialHeapSize, MIN2(MAX2(min_floor, MinHeapSize), MaxHeapSize));
+  }
 }
 
 void RegionArguments::initialize() {

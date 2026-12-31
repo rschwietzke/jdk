@@ -26,6 +26,8 @@
 #include "gc/shared/gc_globals.hpp"
 #include "logging/log.hpp"
 #include "memory/allocation.inline.hpp"
+#include "memory/memoryReserver.hpp"
+#include "runtime/java.hpp"
 #include "runtime/os.hpp"
 #include "utilities/align.hpp"
 #include "utilities/bitMap.inline.hpp"
@@ -44,6 +46,7 @@ RegionManager::RegionManager() :
     _active_granules(0),
     _disclaimed_granules(0),
     _lowest_free_hint(0),
+    _granules_vs(),
     _granules(nullptr),
     _free_map(mtGC),
     _disclaimed_map(mtGC),
@@ -56,9 +59,8 @@ RegionManager::RegionManager() :
 }
 
 RegionManager::~RegionManager() {
-  if (_granules != nullptr) {
-    FREE_C_HEAP_ARRAY(_granules);
-  }
+  _granules_vs.release();
+  _granules = nullptr;
 }
 
 void RegionManager::initialize(ReservedHeapSpace heap_rs,
@@ -81,10 +83,16 @@ void RegionManager::initialize(ReservedHeapSpace heap_rs,
   assert(is_aligned(_reserved.byte_size(), _granule_bytes), "Heap size must be granule-aligned");
   _max_granules = (uint32_t)(_reserved.byte_size() >> _log_granule_bytes);
 
-  _granules = NEW_C_HEAP_ARRAY(RegionDesc, _max_granules, mtGC);
-  for (uint32_t i = 0; i < _max_granules; i++) {
-    _granules[i].init_free(i, granule_bottom(i), _granule_words);
+  // Reserve virtual space for RegionDesc array with 0 bytes committed at startup
+  // so large virtual reservations (e.g. zero--Xmx mode) consume 0 RSS for unused granules.
+  size_t desc_reserve_bytes = os::align_up_vm_allocation_granularity((size_t)_max_granules * sizeof(RegionDesc));
+  ReservedSpace desc_rs = MemoryReserver::reserve(desc_reserve_bytes, mtGC);
+  if (!desc_rs.is_reserved()) {
+    vm_exit_during_initialization("RegionGC: Could not reserve space for region descriptor table");
   }
+  const bool ok = _granules_vs.initialize(desc_rs, 0 /* committed_size */);
+  assert(ok, "VirtualSpace::initialize with 0 committed_size must succeed");
+  _granules = reinterpret_cast<RegionDesc*>(_granules_vs.low_boundary());
 
   _free_map.reinitialize(_max_granules);
   _disclaimed_map.reinitialize(_max_granules);
@@ -122,6 +130,15 @@ bool RegionManager::expand_committed_to(uint32_t target_granules) {
     return false;
   }
 
+  // Commit backing pages for new RegionDesc entries first.
+  size_t needed_desc_bytes = os::align_up_vm_page_size((size_t)target_granules * sizeof(RegionDesc));
+  if (needed_desc_bytes > _granules_vs.committed_size()) {
+    size_t desc_delta = needed_desc_bytes - _granules_vs.committed_size();
+    if (!_granules_vs.expand_by(desc_delta)) {
+      return false;
+    }
+  }
+
   // Align commit step to page_size (already satisfied since granule >= page_size).
   size_t old_bytes = (size_t)_committed_granules * _granule_bytes;
   size_t new_bytes = (size_t)target_granules * _granule_bytes;
@@ -133,7 +150,9 @@ bool RegionManager::expand_committed_to(uint32_t target_granules) {
   }
 
   uint32_t old_committed = _committed_granules;
-  _committed_granules = target_granules;
+  for (uint32_t i = old_committed; i < target_granules; i++) {
+    _granules[i].init_free(i, granule_bottom(i), _granule_words);
+  }
 
   // Expand card table, block offset table, and mark bitmap to cover new high-water mark.
   MemRegion new_covered(_reserved.start(), new_bytes / HeapWordSize);
@@ -141,6 +160,7 @@ bool RegionManager::expand_committed_to(uint32_t target_granules) {
   _bot->resize(new_bytes);
   _mark_bitmap->resize_committed(new_bytes);
 
+  _committed_granules = target_granules;
   _free_map.set_range(old_committed, target_granules, BitMap::small_range);
   if (_lowest_free_hint > old_committed) {
     _lowest_free_hint = old_committed;
@@ -332,6 +352,16 @@ size_t RegionManager::shrink_committed_tail() {
   os::uncommit_memory((char*)_reserved.start() + new_bytes, shrunk_bytes);
 
   _committed_granules = new_committed;
+
+  // Shrink demand-paged RegionDesc backing space to match new committed high-water mark.
+  size_t needed_desc_bytes = os::align_up_vm_page_size((size_t)_committed_granules * sizeof(RegionDesc));
+  if (_granules_vs.committed_size() > needed_desc_bytes) {
+    size_t desc_shrink = os::align_down_vm_page_size(_granules_vs.committed_size() - needed_desc_bytes);
+    if (desc_shrink > 0) {
+      _granules_vs.shrink_by(desc_shrink);
+    }
+  }
+
   if (_lowest_free_hint > _committed_granules) {
     _lowest_free_hint = _committed_granules;
   }

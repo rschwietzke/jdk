@@ -57,7 +57,8 @@ private:
   uint32_t           _disclaimed_granules;  // Free committed granules disclaimed via MADV_DONTNEED
   uint32_t           _lowest_free_hint;
 
-  RegionDesc*        _granules;             // Array of length _max_granules
+  VirtualSpace       _granules_vs;          // Demand-paged backing for _granules (0 RSS for uncommitted tail)
+  RegionDesc*        _granules;             // Array of length _max_granules (committed up to _committed_granules)
   CHeapBitMap        _free_map;             // 1 = free committed granule, 0 = active or uncommitted
   CHeapBitMap        _disclaimed_map;       // 1 = disclaimed (0 RSS)
 

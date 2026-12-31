@@ -126,7 +126,14 @@ private:
   size_t                 _young_trigger_bytes;
   size_t                 _old_trigger_bytes;
 
+  // Live OS / container memory-pressure adaptation (allows safe zero--Xmx operation).
+  uint                   _effective_headroom_percent;
+  uint                   _effective_compact_threshold_percent;
+  size_t                 _dynamic_young_max_bytes;
+  size_t                 _dynamic_soft_max_bytes;
+
   // Allocation & trigger helpers.
+  void update_os_memory_pressure();
   size_t effective_soft_max_bytes() const;
   size_t compute_young_trigger_bytes(size_t old_live) const;
   bool should_trigger_minor_gc_locked(size_t extra_bytes) const;
@@ -239,6 +246,7 @@ public:
   RegionGCTracer* gc_tracer() { return &_gc_tracer; }
   RegionYoungGCTracer* young_gc_tracer() { return &_young_gc_tracer; }
   GCMemoryManager* gc_memory_manager() { return &_memory_manager; }
+  uint effective_compact_threshold_percent() const { return _effective_compact_threshold_percent; }
 
   void clear_active_alloc_regions() {
     _current_small_region.store_relaxed(nullptr);

@@ -32,6 +32,7 @@ class CollectedHeap;
 class RegionArguments : public GCArguments {
 private:
   void initialize_alignments() override;
+  void set_heap_size() override;
   void initialize() override;
   size_t conservative_max_heap_alignment() override;
   CollectedHeap* create_heap() override;

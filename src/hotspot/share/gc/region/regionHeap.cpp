@@ -89,7 +89,11 @@ RegionHeap::RegionHeap() :
     _last_old_live_bytes(0),
     _gc_trigger_bytes(0),
     _young_trigger_bytes(0),
-    _old_trigger_bytes(0) {
+    _old_trigger_bytes(0),
+    _effective_headroom_percent(50),
+    _effective_compact_threshold_percent(75),
+    _dynamic_young_max_bytes(SIZE_MAX),
+    _dynamic_soft_max_bytes(SIZE_MAX) {
 }
 
 RegionHeap* RegionHeap::heap() {
@@ -141,6 +145,10 @@ jint RegionHeap::initialize() {
   _max_tlab_size = MIN2(CollectedHeap::max_tlab_size(),
                         align_object_size(_small_object_limit_words));
 
+  // Evaluate initial OS / container memory pressure before setting triggers.
+  _dynamic_soft_max_bytes = max_capacity();
+  update_os_memory_pressure();
+
   // Initial triggers before first GC.
   size_t soft_max = effective_soft_max_bytes();
   size_t init_trigger = MAX2<size_t>(RegionGCMinTriggerBytes,
@@ -150,7 +158,11 @@ jint RegionHeap::initialize() {
   _old_trigger_bytes = _gc_trigger_bytes;
   _young_trigger_bytes = compute_young_trigger_bytes(0);
 
-  log_info_p(gc, init)("RegionGC initialized: Granule=%zuK Small=%zuK(<=%zuK) Medium=%zuK(<=%zuK) Large>%zuK Max=%zuM SoftMax=%zuM Workers=%u Gen=%s YoungMin=%zuM Tenuring=%u Disclaim=%s",
+  physical_memory_size_type phys_mem = os::physical_memory();
+  physical_memory_size_type avail_mem = 0;
+  (void)os::available_memory(avail_mem);
+
+  log_info_p(gc, init)("RegionGC initialized: Granule=%zuK Small=%zuK(<=%zuK) Medium=%zuK(<=%zuK) Large>%zuK ReserveMax=%zuM Min=%zuM SoftMax=%zuM HostRAM=%zuM(avail=%zuM) Workers=%u Gen=%s YoungMin=%zuM Tenuring=%u Disclaim=%s",
                        RegionGranuleSize / K,
                        RegionSmallSize / K,
                        RegionSmallObjectLimit / K,
@@ -158,7 +170,10 @@ jint RegionHeap::initialize() {
                        RegionMediumObjectLimit / K,
                        RegionMediumObjectLimit / K,
                        max_byte_size / M,
+                       MinHeapSize / M,
                        soft_max / M,
+                       (size_t)(phys_mem / M),
+                       (size_t)(avail_mem / M),
                        ParallelGCThreads,
                        BOOL_TO_STR(RegionGCGenerational),
                        RegionGCYoungSizeMin / M,
@@ -218,22 +233,68 @@ bool RegionHeap::is_in(const void* p) const {
   return head->is_head() && head->is_allocated(p);
 }
 
+void RegionHeap::update_os_memory_pressure() {
+  physical_memory_size_type phys = os::physical_memory();
+  physical_memory_size_type avail = 0;
+  if (phys == 0 || !os::available_memory(avail)) {
+    _effective_headroom_percent = RegionGCHeadroomPercent;
+    _effective_compact_threshold_percent = RegionGCCompactThresholdPercent;
+    _dynamic_young_max_bytes = SIZE_MAX;
+    _dynamic_soft_max_bytes = max_capacity();
+    return;
+  }
+
+  uint avail_pct = (uint)MIN2<uint64_t>(100, (uint64_t(avail) * 100) / uint64_t(phys));
+  size_t active = _region_manager.active_bytes();
+
+  if (avail_pct < 10 || avail < 128 * M) {
+    // High OS/container memory pressure: tighten headroom, cap Young, compact aggressively,
+    // and dynamically lower soft-max so RegionGC returns pages before the OS OOM killer fires.
+    _effective_headroom_percent = MIN2<uint>(RegionGCHeadroomPercent, 15);
+    _effective_compact_threshold_percent = MAX2<uint>(RegionGCCompactThresholdPercent, 90);
+    _dynamic_young_max_bytes = clamp<size_t>((size_t)(avail / 8), 4 * M, 16 * M);
+    size_t headroom_cap = (size_t)(avail / 2);
+    _dynamic_soft_max_bytes = (active + headroom_cap >= active)
+                              ? MIN2(active + headroom_cap, max_capacity())
+                              : max_capacity();
+    log_debug(gc, ergo)("RegionGC high OS memory pressure: avail=%zuM/%zuM (%u%%) -> headroom=%u%% compact=%u%% youngMax=%zuM softMax=%zuM",
+                        (size_t)(avail / M), (size_t)(phys / M), avail_pct,
+                        _effective_headroom_percent, _effective_compact_threshold_percent,
+                        _dynamic_young_max_bytes / M, _dynamic_soft_max_bytes / M);
+  } else if (avail_pct < 25 || avail < 256 * M) {
+    // Moderate OS/container memory pressure: keep heap extra lean.
+    _effective_headroom_percent = MIN2<uint>(RegionGCHeadroomPercent, 25);
+    _effective_compact_threshold_percent = MAX2<uint>(RegionGCCompactThresholdPercent, 85);
+    _dynamic_young_max_bytes = clamp<size_t>((size_t)(avail / 4), 8 * M, 64 * M);
+    _dynamic_soft_max_bytes = max_capacity();
+    log_debug(gc, ergo)("RegionGC moderate OS memory pressure: avail=%zuM/%zuM (%u%%) -> headroom=%u%% compact=%u%% youngMax=%zuM",
+                        (size_t)(avail / M), (size_t)(phys / M), avail_pct,
+                        _effective_headroom_percent, _effective_compact_threshold_percent,
+                        _dynamic_young_max_bytes / M);
+  } else {
+    _effective_headroom_percent = RegionGCHeadroomPercent;
+    _effective_compact_threshold_percent = RegionGCCompactThresholdPercent;
+    _dynamic_young_max_bytes = SIZE_MAX;
+    _dynamic_soft_max_bytes = max_capacity();
+  }
+}
+
 size_t RegionHeap::effective_soft_max_bytes() const {
   size_t soft_max = AtomicAccess::load(&SoftMaxHeapSize);
-  if (soft_max == 0) {
-    return max_capacity();
-  }
-  return clamp(soft_max, MinHeapSize, max_capacity());
+  size_t base = (soft_max == 0) ? max_capacity() : clamp(soft_max, MinHeapSize, max_capacity());
+  return MIN2(base, MAX2(_dynamic_soft_max_bytes, MinHeapSize));
 }
 
 size_t RegionHeap::compute_young_trigger_bytes(size_t old_live) const {
   size_t soft_max = effective_soft_max_bytes();
   size_t young_min = MIN2<size_t>(RegionGCYoungSizeMin, soft_max / 2);
+  young_min = MIN2(young_min, _dynamic_young_max_bytes);
   young_min = MAX2<size_t>(young_min, RegionSmallSize * 4);
 
   size_t young_max = (RegionGCYoungSizeMax > 0)
                      ? RegionGCYoungSizeMax
                      : clamp<size_t>(soft_max / 4, young_min, 256 * M);
+  young_max = MIN2(young_max, _dynamic_young_max_bytes);
   young_max = MAX2(young_max, young_min);
 
   size_t scaled = (size_t)((double)old_live * (double)RegionGCYoungPercent / 100.0);
@@ -647,6 +708,8 @@ bool RegionHeap::collect_minor_at_safepoint() {
 }
 
 void RegionHeap::update_after_full_gc(size_t live_bytes) {
+  update_os_memory_pressure();
+
   _last_live_bytes = live_bytes;
   _last_old_live_bytes = live_bytes;
   _used_bytes.store_relaxed(live_bytes);
@@ -655,8 +718,8 @@ void RegionHeap::update_after_full_gc(size_t live_bytes) {
   _allocated_bytes_since_gc.store_relaxed(0);
   _allocated_bytes_since_full_gc.store_relaxed(0);
 
-  size_t headroom = (size_t)((double)live_bytes * (double)RegionGCHeadroomPercent / 100.0);
-  headroom = MAX2<size_t>(headroom, RegionGCMinTriggerBytes);
+  size_t headroom = (size_t)((double)live_bytes * (double)_effective_headroom_percent / 100.0);
+  headroom = MAX2<size_t>(headroom, MIN2<size_t>(RegionGCMinTriggerBytes, _dynamic_young_max_bytes));
 
   size_t soft_max = effective_soft_max_bytes();
   size_t target = live_bytes + headroom;
@@ -665,10 +728,11 @@ void RegionHeap::update_after_full_gc(size_t live_bytes) {
   }
   // Honor SoftMaxHeapSize, while ensuring at least minimal headroom if live > soft_max
   // to avoid pathological back-to-back GC thrashing.
-  if (live_bytes + RegionGCMinTriggerBytes <= soft_max) {
+  size_t min_headroom = MIN2<size_t>(RegionGCMinTriggerBytes, 4 * M);
+  if (live_bytes + min_headroom <= soft_max) {
     _gc_trigger_bytes = MIN2(target, soft_max);
   } else {
-    _gc_trigger_bytes = MIN2(live_bytes + RegionGCMinTriggerBytes, max_capacity());
+    _gc_trigger_bytes = MIN2(live_bytes + min_headroom, max_capacity());
   }
 
   _old_trigger_bytes = _gc_trigger_bytes;
@@ -681,6 +745,8 @@ void RegionHeap::update_after_minor_gc(size_t survived_young_bytes,
                                        size_t promoted_old_bytes,
                                        size_t old_bytes_total) {
   (void)promoted_old_bytes;
+  update_os_memory_pressure();
+
   size_t total_used = survived_young_bytes + old_bytes_total;
   _used_bytes.store_relaxed(total_used);
   _young_bytes.store_relaxed(survived_young_bytes);
