@@ -152,6 +152,7 @@ private:
   double                 _gc_cpu_ewma_pct;
   size_t                 _adaptive_eden_extra_bytes;
   uint                   _tenuring_threshold;
+  uint                   _periodic_reclaim_backoff;
   jlong                  _last_gc_end_ns;
   jlong                  _last_minor_gc_ns;
 
@@ -263,6 +264,7 @@ public:
                              jlong pause_ns);
   void update_after_full_gc(size_t live_old_bytes,
                             size_t old_used_total_bytes,
+                            size_t old_used_before_bytes,
                             bool shrunk_frontiers,
                             bool is_idle_gc,
                             jlong pause_ns);

@@ -228,6 +228,7 @@ LowmemHeap::LowmemHeap() :
     _gc_cpu_ewma_pct(0.0),
     _adaptive_eden_extra_bytes(0),
     _tenuring_threshold(MIN2<uint>(2, LowmemMaxTenuringThreshold)),
+    _periodic_reclaim_backoff(1),
     _last_gc_end_ns(0),
     _last_minor_gc_ns(0),
     _service_thread(nullptr),
@@ -463,8 +464,9 @@ void LowmemHeap::recompute_pacing() {
     young_pct = 100 - reserve;
   }
 
-  size_t avail_headroom = (soft_target > _old_used_bytes.load_relaxed())
-                          ? (soft_target - _old_used_bytes.load_relaxed())
+  size_t old_used = _old_used_bytes.load_relaxed();
+  size_t avail_headroom = (soft_target > old_used)
+                          ? (soft_target - old_used)
                           : 0;
   size_t young_budget = (avail_headroom / 100) * young_pct;
 
@@ -482,6 +484,21 @@ void LowmemHeap::recompute_pacing() {
 
   young_budget = clamp<size_t>(young_budget, y_min, y_max);
   young_budget = align_up(young_budget, _region_manager.small_bytes());
+
+  // Ensure Eden never exceeds the Minor GC worst-case copy-reserve bound for
+  // the remaining free heap (max_capacity - old_used), preventing tight -Xmx
+  // heaps from starving Minor GC into a Full GC loop.
+  size_t free_heap = (max_capacity() > old_used) ? (max_capacity() - old_used) : 0;
+  uint active_w = (_workers != nullptr) ? _workers->active_workers() : ParallelGCThreads;
+  size_t worker_slack = (size_t)(2 * active_w + 4) * _region_manager.small_bytes();
+  if (free_heap > worker_slack) {
+    // Minor GC pre-check requires young + 1.5*young + slack <= free_heap -> young <= 0.38*(free - slack).
+    size_t max_safe_young = ((free_heap - worker_slack) / 100) * 38;
+    max_safe_young = align_down(max_safe_young, _region_manager.small_bytes());
+    if (max_safe_young >= _region_manager.small_bytes()) {
+      young_budget = MIN2(young_budget, max_safe_young);
+    }
+  }
   _young_trigger_bytes = MIN2(young_budget, soft_max / 2);
 
   // Old trigger: stable live + tapered headroom (bounded by 85% of soft_max unless
@@ -558,9 +575,11 @@ bool LowmemHeap::should_trigger_full_gc_locked(size_t extra_bytes) const {
   if (old_now + extra_bytes > cap_92 && _old_promoted_since_full > 2 * M) {
     return true;
   }
-  // Periodic Old reclamation based on cumulative allocation ratio (no 1s thrash!).
+  // Periodic Old reclamation based on cumulative allocation ratio with
+  // exponential backoff when consecutive Full GCs find Old mostly live.
   if (old_now >= 32 * M) {
-    size_t reclaim_threshold = MAX2<size_t>(old_now * LowmemOldReclaimAllocRatio, 256 * M);
+    size_t base_threshold = MAX2<size_t>(old_now * LowmemOldReclaimAllocRatio, 256 * M);
+    size_t reclaim_threshold = base_threshold * _periodic_reclaim_backoff;
     if (_allocated_bytes_since_full_gc.load_relaxed() >= reclaim_threshold) {
       return true;
     }
@@ -1048,6 +1067,11 @@ void LowmemHeap::update_after_minor_gc(size_t survived_young_small_bytes,
   _old_promoted_since_full += promoted_old_bytes;
   _allocated_bytes_since_gc.store_relaxed(0);
 
+  // If significant new bytes promoted to Old, re-enable responsive periodic reclaim.
+  if (_old_promoted_since_full >= MAX2<size_t>(old_used_total_bytes / 4, 16 * M)) {
+    _periodic_reclaim_backoff = 1;
+  }
+
   // Fast-attack / slow-decay survival EWMA & dynamic tenuring burst bypass (from TinyGC).
   if (young_small_before_bytes >= _region_manager.small_bytes() * 2) {
     size_t retained = survived_young_small_bytes + promoted_old_bytes;
@@ -1080,6 +1104,7 @@ void LowmemHeap::update_after_minor_gc(size_t survived_young_small_bytes,
 
 void LowmemHeap::update_after_full_gc(size_t live_old_bytes,
                                       size_t old_used_total_bytes,
+                                      size_t old_used_before_bytes,
                                       bool shrunk_frontiers,
                                       bool is_idle_gc,
                                       jlong pause_ns) {
@@ -1091,6 +1116,17 @@ void LowmemHeap::update_after_full_gc(size_t live_old_bytes,
   _old_promoted_since_full = 0;
   _allocated_bytes_since_gc.store_relaxed(0);
   _allocated_bytes_since_full_gc.store_relaxed(0);
+
+  // Exponentially back off periodic Old reclaim when Full GC finds Old mostly live
+  // (< 12.5% reclaimed); reset immediately when a productive drop or idle GC occurs.
+  if (is_idle_gc) {
+    _periodic_reclaim_backoff = 1;
+  } else if (old_used_before_bytes >= 32 * M &&
+             old_used_total_bytes * 8 > old_used_before_bytes * 7) {
+    _periodic_reclaim_backoff = MIN2(_periodic_reclaim_backoff * 2, 16u);
+  } else {
+    _periodic_reclaim_backoff = 1;
+  }
 
   // Restore normal tenuring after a phase drop.
   if (live_old_bytes * 2 < prev_live) {

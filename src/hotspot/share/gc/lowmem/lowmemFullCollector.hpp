@@ -64,6 +64,8 @@ class LowmemFullCollector : public StackObj {
   void phase1_mark(bool clear_all_soft_refs, uint num_workers);
   void sweep_completely_dead(bool disclaim_now);
   void fill_gaps_and_trim_kept_region(LowmemRegionDesc* r);
+  void rebuild_kept_regions_parallel(const GrowableArrayCHeap<LowmemRegionDesc*, mtGC>& regions,
+                                     uint num_workers);
 
   // Returns true if Tier 1 handled collection; false if caller must run Tier 2.
   bool try_tier1_selective_evac(bool clear_all_soft_refs,

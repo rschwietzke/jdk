@@ -47,3 +47,34 @@ java -XX:+UseLowmemGC MyApp
 | `-XX:LowmemTrimNativeHeap` | `true` | No | Call `os::trim_native_heap()` after shrinks / idle GCs |
 | `-XX:GCTimeRatio` | `19` | No | Unified memory-vs-CPU dial (`19` = 5% GC CPU; lower tightens RAM) |
 | `-XX:SoftMaxHeapSize` | `MaxHeapSize` | Yes | Dynamic soft heap ceiling |
+
+## Release Benchmark Results
+
+Measured on OpenJDK 29 `linux-x86_64-server-release` (4 vCPU, 15 GiB RAM Linux VM). RSS values come from `/proc/self/status` (`VmHWM` Peak RSS and `VmRSS` End RSS). `LowmemGC(r=4)` uses `-XX:GCTimeRatio=4`.
+
+### Default Ergonomics (No `-Xmx` / `-Xms`)
+
+Format: `Wall / Peak RSS` (for `PhaseDropCache` and `TrueIdleShrink`, `Wall / End RSS` with `-XX:LowmemIdleGCIntervalMs=1000 -XX:LowmemWarmDisclaimDelayMs=500`, no `System.gc()`).
+
+| Workload | LowmemGC | LowmemGC(r=4) | G1GC | ParallelGC | SerialGC | ZGC |
+|---|---|---|---|---|---|---|
+| **TestGCOld** *(50M live + Old churn)* | 3.54s / 182.1M | 8.40s / **140.0M** | 3.22s / 1987.5M | **2.54s** / 955.9M | 3.57s / 1403.5M | 4.96s / 1278.9M |
+| **TestGCBasher** *(8s bytecode decompiler)* | 10.98s / 276.0M | 13.34s / **251.1M** | 11.10s / 1967.8M | **9.88s** / 1141.3M | 11.06s / 1680.7M | 10.50s / 1830.1M |
+| **GCBench** *(binary trees)* | 1.01s / 97.0M | 1.66s / **78.3M** | 1.30s / 692.6M | **0.98s** / 304.1M | 2.09s / 1363.3M | 1.92s / 921.6M |
+| **StreamingVectors** *(64M live + 1.5G 512K arrays)* | **0.93s** / 159.8M | 1.23s / **136.1M** | 1.44s / 675.5M | 1.31s / 391.5M | 1.81s / 1404.5M | 1.38s / 763.7M |
+| **MultiThreadAlloc** *(4 threads + 128M cache)* | 0.78s / 246.5M | 0.95s / **241.1M** | **0.74s** / 458.9M | **0.74s** / 422.0M | 0.75s / 684.7M | 1.56s / 693.2M |
+| **PhaseDropCache** *(200M → 4M + light traffic)* | 3.19s / **49.6M** | 3.36s / **49.2M** | 3.14s / 579.5M | 3.16s / 471.0M | 3.21s / 583.6M | 3.29s / 404.1M |
+| **TrueIdleShrink** *(200M → 2M + 3.5s idle)* | 4.17s / **47.6M** | 4.31s / **47.9M** | 4.21s / 284.0M | 4.19s / 344.5M | 4.13s / 249.7M | 4.88s / 257.9M |
+| **ShortCLI** *(short-lived CLI parser)* | 0.52s / 56.3M | **0.50s** / 55.7M | 0.53s / 59.8M | 0.52s / 54.8M | 0.51s / **49.9M** | 0.68s / 73.3M |
+
+### Tight Heap (`-Xmx160m` on `TestGCOld`, 50M live)
+
+| GC (`-Xmx160m`) | Wall | Peak RSS | End RSS |
+|---|---:|---:|---:|
+| **LowmemGC** | 4.01s | **156.5M** | **153.6M** |
+| **LowmemGC(r=4)** | 8.80s | **138.7M** | **122.9M** |
+| G1GC | 2.28s | 210.9M | 210.9M |
+| ParallelGC | **2.26s** | 187.5M | 187.5M |
+| SerialGC | 2.74s | 178.6M | 178.6M |
+| ZGC | 7.23s | 231.8M | 231.8M |
+

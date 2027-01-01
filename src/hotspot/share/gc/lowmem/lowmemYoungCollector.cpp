@@ -970,10 +970,16 @@ bool LowmemYoungCollector::collect() {
   }
 
   // Exact contiguous-run worst-case guarantee (fixes RegionGC Bug #2 & #3!):
-  // Account for conservative packing waste (up to 1.5x Small/Medium regions) +
-  // per-worker exclusive destination slack for To-Small, Old-Small, and Old-Medium.
-  uint32_t small_needed  = young_small_count + (young_small_count / 2) + 2 * num_workers + 2;
-  uint32_t medium_needed = young_medium_count + (young_medium_count / 2) + num_workers + 1;
+  // Only reserve destination runs for size classes actually present in Young,
+  // using exact worst-case packing bounds + per-worker exclusive destination slack.
+  uint32_t small_needed = (young_small_count > 0)
+      ? (young_small_count + (young_small_count + 1) / 2 + 2 * num_workers + 2)
+      : 0;
+  size_t med_min_fill = rm->medium_bytes() - LowmemMediumObjectLimit;
+  uint32_t medium_needed = (young_medium_count > 0)
+      ? (uint32_t)(((size_t)young_medium_count * rm->medium_bytes() + med_min_fill - 1) / med_min_fill)
+        + num_workers + 1
+      : 0;
   uint32_t total_low_granules_needed =
       small_needed * rm->small_granules() + medium_needed * rm->medium_granules();
 

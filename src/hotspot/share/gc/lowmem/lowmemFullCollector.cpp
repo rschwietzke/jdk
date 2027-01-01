@@ -234,9 +234,12 @@ public:
   void drain_local() {
     ScannerTask task;
     for (;;) {
-      flush_prefetch_ring();
       if (_task_queue.pop_overflow(task) || _task_queue.pop_local(task)) {
         dispatch_task(task, false);
+      } else if (_ring_tail != _ring_head) {
+        // Only drain the prefetch ring when the local task queue runs dry
+        // so the 8-slot pipeline keeps hiding DRAM latency on pointer-heavy graphs.
+        flush_prefetch_ring();
       } else {
         break;
       }
@@ -568,16 +571,29 @@ public:
         LowmemRegionDesc* r = _marked_regions->at(idx);
         HeapWord* cur = r->parse_start();
         HeapWord* lim = r->top();
-        while (cur < lim) {
-          cur = bitmap->get_next_marked_addr(cur, lim);
-          if (cur >= lim) break;
-          oop obj = cast_to_oop(cur);
-          Klass* k = obj->klass();
-          size_t sz = obj->size_given_klass(k);
-          if (!k->is_typeArray_klass()) {
-            obj->oop_iterate(&adjust);
+        if (!r->is_archive() && r->live_bytes() == r->used_bytes()) {
+          // 100%-live region: walk linearly without bitmap lookups.
+          while (cur < lim) {
+            oop obj = cast_to_oop(cur);
+            Klass* k = obj->klass();
+            size_t sz = obj->size_given_klass(k);
+            if (!k->is_typeArray_klass()) {
+              obj->oop_iterate(&adjust);
+            }
+            cur += sz;
           }
-          cur += sz;
+        } else {
+          while (cur < lim) {
+            cur = bitmap->get_next_marked_addr(cur, lim);
+            if (cur >= lim) break;
+            oop obj = cast_to_oop(cur);
+            Klass* k = obj->klass();
+            size_t sz = obj->size_given_klass(k);
+            if (!k->is_typeArray_klass()) {
+              obj->oop_iterate(&adjust);
+            }
+            cur += sz;
+          }
         }
       }
     }
@@ -735,32 +751,104 @@ void LowmemFullCollector::fill_gaps_and_trim_kept_region(LowmemRegionDesc* r) {
   if (r->is_archive()) {
     return;
   }
+  bool was_old = r->is_old();
+  r->set_generation(LowmemRegionDesc::Old);
+
+  // 100%-live previously-Old region: zero dead gaps, top unchanged, BOT already valid.
+  if (was_old && r->live_bytes() == r->used_bytes()) {
+    return;
+  }
+
   LowmemMarkBitMap* bitmap = _heap->mark_bitmap();
   LowmemBlockOffsetTable* bot = _heap->bot();
 
   HeapWord* cur = r->parse_start();
-  HeapWord* limit = r->top();
+  HeapWord* old_top = r->top();
   HeapWord* prev_end = cur;
 
-  while (cur < limit) {
-    HeapWord* next_marked = bitmap->get_next_marked_addr(cur, limit);
-    if (next_marked >= limit) {
+  if (r->live_bytes() == r->used_bytes()) {
+    // 100%-live newly-promoted Young region: no dead gaps, build BOT in one pass.
+    bot->rebuild_for_region(r);
+    _heap->region_manager()->disclaim_tail_pages(r);
+    return;
+  }
+
+  while (cur < old_top) {
+    HeapWord* next_marked = bitmap->get_next_marked_addr(cur, old_top);
+    if (next_marked >= old_top) {
       break;
     }
     if (next_marked > prev_end) {
       size_t gap_words = pointer_delta(next_marked, prev_end);
       CollectedHeap::fill_with_objects(prev_end, gap_words);
+      // Update BOT inline for newly written filler object(s) covering [prev_end, next_marked).
+      HeapWord* f = prev_end;
+      while (f < next_marked) {
+        size_t fsz = cast_to_oop(f)->size();
+        bot->update_for_block(f, f + fsz);
+        f += fsz;
+      }
     }
     oop obj = cast_to_oop(next_marked);
     size_t sz = obj->size();
+    if (!was_old) {
+      // Newly-promoted Young region: build BOT inline in this single pass.
+      bot->update_for_block(next_marked, next_marked + sz);
+    }
     prev_end = next_marked + sz;
     cur = prev_end;
   }
 
   r->set_top(prev_end);
-  r->set_generation(LowmemRegionDesc::Old);
-  bot->rebuild_for_region(r);
-  _heap->region_manager()->disclaim_tail_pages(r);
+
+  // Only disclaim tail pages when newly promoted or when top retreated across an
+  // OS page boundary (avoids redundant STW madvise TLB shootdowns on every Full GC).
+  const size_t page_sz = os::vm_page_size();
+  if (!was_old || align_up((char*)prev_end, page_sz) < align_up((char*)old_top, page_sz)) {
+    _heap->region_manager()->disclaim_tail_pages(r);
+  }
+}
+
+void LowmemFullCollector::rebuild_kept_regions_parallel(
+    const GrowableArrayCHeap<LowmemRegionDesc*, mtGC>& regions,
+    uint num_workers) {
+  if (regions.is_empty()) {
+    return;
+  }
+  GCTraceTime(Debug, gc, phases) tm("Rebuild Kept Regions", _heap->gc_timer());
+
+  if (num_workers <= 1 || regions.length() < 4) {
+    for (int i = 0; i < regions.length(); i++) {
+      fill_gaps_and_trim_kept_region(regions.at(i));
+    }
+    return;
+  }
+
+  class LowmemRebuildKeptTask : public WorkerTask {
+    LowmemFullCollector* _collector;
+    const GrowableArrayCHeap<LowmemRegionDesc*, mtGC>* _regions;
+    Atomic<int> _next_idx;
+  public:
+    LowmemRebuildKeptTask(LowmemFullCollector* collector,
+                          const GrowableArrayCHeap<LowmemRegionDesc*, mtGC>* regions) :
+        WorkerTask("LowmemGC Rebuild Kept"),
+        _collector(collector),
+        _regions(regions),
+        _next_idx(0) {}
+
+    void work(uint worker_id) override {
+      (void)worker_id;
+      int n = _regions->length();
+      for (;;) {
+        int idx = _next_idx.fetch_then_add(1, memory_order_relaxed);
+        if (idx >= n) break;
+        _collector->fill_gaps_and_trim_kept_region(_regions->at(idx));
+      }
+    }
+  };
+
+  LowmemRebuildKeptTask task(this, &regions);
+  _heap->workers()->run_task(&task, MIN2(num_workers, (uint)regions.length()));
 }
 
 bool LowmemFullCollector::try_tier1_selective_evac(bool clear_all_soft_refs,
@@ -801,7 +889,8 @@ bool LowmemFullCollector::try_tier1_selective_evac(bool clear_all_soft_refs,
     }
 
     if (r->is_archive() || r->is_pinned()) {
-      r->set_generation(LowmemRegionDesc::Old);
+      // Preserve existing generation until rebuild_kept_regions_parallel so
+      // newly-promoted pinned Young regions still get their BOT built!
       _kept_regions.append(r);
       return;
     }
@@ -812,8 +901,7 @@ bool LowmemFullCollector::try_tier1_selective_evac(bool clear_all_soft_refs,
 
     if (r->is_young()) {
       if (!eligible) {
-        // Dense Young region (>= threshold): promote in-place!
-        r->set_generation(LowmemRegionDesc::Old);
+        // Dense Young region (>= threshold): promote in-place (BOT built in rebuild phase).
         _kept_regions.append(r);
       } else {
         sparse_young_fallback.append(r);
@@ -924,10 +1012,8 @@ bool LowmemFullCollector::try_tier1_selective_evac(bool clear_all_soft_refs,
     }
     _cset_regions.clear();
 
-    // Fill dead gaps and rebuild BOT in all kept regions.
-    for (int i = 0; i < _kept_regions.length(); i++) {
-      fill_gaps_and_trim_kept_region(_kept_regions.at(i));
-    }
+    // Fill dead gaps and rebuild BOT in all kept regions in parallel.
+    rebuild_kept_regions_parallel(_kept_regions, num_workers);
     return true;
   }
 
@@ -961,10 +1047,8 @@ bool LowmemFullCollector::try_tier1_selective_evac(bool clear_all_soft_refs,
     _heap->workers()->run_task(&adjust_task, num_workers);
   }
 
-  // Fill dead gaps, trim tails, and rebuild BOT in kept regions AFTER adjustment.
-  for (int i = 0; i < _kept_regions.length(); i++) {
-    fill_gaps_and_trim_kept_region(_kept_regions.at(i));
-  }
+  // Fill dead gaps, trim tails, and rebuild BOT in kept regions in PARALLEL.
+  rebuild_kept_regions_parallel(_kept_regions, num_workers);
   for (int i = 0; i < _target_regions.length(); i++) {
     rm->disclaim_tail_pages(_target_regions.at(i));
   }
@@ -1018,7 +1102,6 @@ void LowmemFullCollector::do_tier2_sliding_compact(bool clear_all_soft_refs,
     }
     rm->clear_region_fast_attr(r);
     r->set_in_cset(false);
-    r->set_generation(LowmemRegionDesc::Old);
 
     if (r->is_archive() || r->is_pinned()) {
       fixed_low.append(r);
@@ -1026,6 +1109,7 @@ void LowmemFullCollector::do_tier2_sliding_compact(bool clear_all_soft_refs,
       // Dense prefix skip (from TinyGC / LeanGC).
       fixed_low.append(r);
     } else {
+      r->set_generation(LowmemRegionDesc::Old);
       in_dense_prefix = false;
       if (r->is_small()) {
         movable_small.append(r);
@@ -1289,10 +1373,8 @@ void LowmemFullCollector::do_tier2_sliding_compact(bool clear_all_soft_refs,
     preserved_marks.reclaim();
   }
 
-  // Fill dead gaps in fixed (dense-prefix / pinned) low-arena regions.
-  for (int i = 0; i < fixed_low.length(); i++) {
-    fill_gaps_and_trim_kept_region(fixed_low.at(i));
-  }
+  // Fill dead gaps in fixed (dense-prefix / pinned) low-arena regions in parallel.
+  rebuild_kept_regions_parallel(fixed_low, num_workers);
 }
 
 void LowmemFullCollector::collect(bool clear_all_soft_refs,
@@ -1317,6 +1399,7 @@ void LowmemFullCollector::collect(bool clear_all_soft_refs,
   _heap->increment_total_collections(true /* full */);
 
   size_t used_before = _heap->used();
+  size_t old_used_before = _heap->old_used_bytes();
   MetaspaceCombinedStats meta_before = MetaspaceUtils::get_combined_statistics();
 
   _heap->ensure_parsability(true /* retire_tlabs */);
@@ -1399,7 +1482,7 @@ void LowmemFullCollector::collect(bool clear_all_soft_refs,
   MetaspaceUtils::print_metaspace_change(meta_before);
 
   jlong pause_ns = os::javaTimeNanos() - pause_start_ns;
-  _heap->update_after_full_gc(live_old_bytes, used_old_bytes, shrunk, is_idle, pause_ns);
+  _heap->update_after_full_gc(live_old_bytes, used_old_bytes, old_used_before, shrunk, is_idle, pause_ns);
   _heap->resize_all_tlabs();
   if (VerifyAfterGC) {
     Universe::verify("After GC");
