@@ -835,7 +835,7 @@ size_t LeanHeap::compute_desired_old_bytes(size_t old_live_bytes,
   size_t headroom = base_hr;
   if (!snap_to_base && _adaptive_headroom_mult > 1.0) {
     // Ensure base_hr <= max_adaptive_hr even if eden_cap > LeanMaxAdaptiveHeadroomSize.
-    const size_t max_adaptive_hr = MAX2(base_hr, MAX2(max_hr, AtomicAccess::load(&LeanMaxAdaptiveHeadroomSize)));
+    const size_t max_adaptive_hr = MAX2(base_hr, AtomicAccess::load(&LeanMaxAdaptiveHeadroomSize));
     const double scaled_d = (double)old_live_bytes * ((double)hr_pct / 100.0) * _adaptive_headroom_mult;
     const size_t adaptive_hr = (scaled_d >= (double)max_adaptive_hr)
                                ? max_adaptive_hr

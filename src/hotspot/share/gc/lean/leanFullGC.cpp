@@ -471,9 +471,17 @@ public:
       log_info(gc, init)("LeanGC Green Tea Mark: disabled (could not reserve %zuM page state)", ps_res_bytes / M);
       return;
     }
-    if (!_bitmap_vs.initialize(bm_rs, 0) || !_state_vs.initialize(ps_rs, 0)) {
+    if (!_bitmap_vs.initialize_with_granularity(bm_rs, 0, page_sz)) {
       _bitmap_vs.release();
+      MemoryReserver::release(bm_rs);
+      MemoryReserver::release(ps_rs);
+      return;
+    }
+    if (!_state_vs.initialize_with_granularity(ps_rs, 0, page_sz)) {
       _state_vs.release();
+      _bitmap_vs.release();
+      MemoryReserver::release(bm_rs);
+      MemoryReserver::release(ps_rs);
       return;
     }
 
@@ -1034,6 +1042,9 @@ public:
       while (_queue->pop_local(task)) {
         dispatch_task(task, false);
       }
+      if (!_queue->is_empty()) {
+        continue;
+      }
 
       // 2. Drain local Green Tea page queue in FIFO order.
       if (_page_queue != nullptr) {
@@ -1050,11 +1061,15 @@ public:
       }
 
       // 3. Flush 2A prefetch ring; flushing can push new pages/tasks, so re-loop!
-      if (_pf_count == 0) {
-        break;
+      if (_pf_count > 0) {
+        drain_prefetch_ring();
+        continue;
       }
-      drain_prefetch_ring();
+      break;
     }
+    assert(_pf_count == 0, "prefetch ring must be empty");
+    assert(_queue->is_empty(), "task queue must be empty");
+    assert(_page_queue == nullptr || _page_queue->is_empty(), "page queue must be empty");
   }
 
   void drain_and_steal(LeanMarkTaskQueueSet* obj_qset,
