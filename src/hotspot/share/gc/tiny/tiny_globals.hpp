@@ -88,5 +88,17 @@
   product(bool, TinyReturnMemoryToOS, true, EXPERIMENTAL,                   \
           "Eagerly return freed regions outside the cushion to the OS "     \
           "via madvise(MADV_DONTNEED) at the end of GC.")                   \
+                                                                            \
+  product(uint, TinyGCCpuCircuitBreakerPercent, 50, EXPERIMENTAL,           \
+          "GC CPU percentage threshold above which TinyGC activates its "   \
+          "tight-heap circuit breaker to suppress low-ROI Old GC "          \
+          "thrashing (0 disables).")                                        \
+          range(0, 99)                                                      \
+                                                                            \
+  product(uintx, TinyIdleReclaimIntervalMs, 5000, EXPERIMENTAL,             \
+          "Idle time in milliseconds before TinyGC returns warm free "      \
+          "regions and runs a one-shot idle collection to shrink RSS "      \
+          "(0 disables).")                                                  \
+          range(0, NOT_LP64(max_uintx) LP64_ONLY(max_jlong / 1000000))
 
 #endif // SHARE_GC_TINY_TINY_GLOBALS_HPP

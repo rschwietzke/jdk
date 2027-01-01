@@ -54,12 +54,21 @@ private:
   }
 
 public:
+  static constexpr uint   SUBPAGE_SHIFT     = 13; // 8 KiB
+  static constexpr size_t SUBPAGE_WORDS     = ((size_t)1 << SUBPAGE_SHIFT) / HeapWordSize; // 1024 on LP64
+  static constexpr uint   WORDS_PER_SUBPAGE = (uint)(SUBPAGE_WORDS / BitsPerWord);          // 16 on LP64
+
   explicit TinyMarkBitMap(MemRegion covered);
 
   void initialize();
 
   // Lazily commit bitmap pages covering [start, low_end) and [high_start, end).
   void ensure_committed(HeapWord* low_end, HeapWord* high_start);
+
+  // Lazily commit bitmap pages covering only [start, low_end) (0 high-end RSS).
+  void ensure_committed_low(HeapWord* low_end) {
+    ensure_committed(low_end, _covered.end());
+  }
 
   // Zeroes all committed bitmap pages and returns physical RAM to the OS.
   void clear_and_release();
@@ -72,13 +81,40 @@ public:
     return is_marked(cast_from_oop<HeapWord*>(obj));
   }
 
-  bool mark(oop obj) {
-    size_t bit = addr_to_bit(cast_from_oop<HeapWord*>(obj));
+  bool mark(const HeapWord* addr) {
+    size_t bit = addr_to_bit(addr);
     if (_bm.at(bit)) {
       return false;
     }
     _bm.set_bit(bit);
     return true;
+  }
+
+  bool mark(oop obj) {
+    return mark(cast_from_oop<HeapWord*>(obj));
+  }
+
+  void set_bit_at(const HeapWord* addr) {
+    _bm.set_bit(addr_to_bit(addr));
+  }
+
+  BitMap::bm_word_t* word_ptr_for_subpage(uint32_t pg) const {
+    BitMap::bm_word_t* p = reinterpret_cast<BitMap::bm_word_t*>(_base) + (size_t)pg * WORDS_PER_SUBPAGE;
+    // On _mark_bitmap, if _low_committed_end == _high_committed_start (frontiers met or
+    // shared a 4 KiB OS page), pages above _low_committed_end are already committed via the high side.
+    assert((char*)(p + WORDS_PER_SUBPAGE) <= _low_committed_end ||
+           (_low_committed_end == _high_committed_start && (char*)(p + WORDS_PER_SUBPAGE) <= _base + _byte_size),
+           "subpage %u bitmap words out of committed range", pg);
+    return p;
+  }
+
+  BitMap::bm_word_t* word_addr_for(const HeapWord* addr) const {
+    size_t bit = addr_to_bit(addr);
+    return reinterpret_cast<BitMap::bm_word_t*>(_base) + (bit >> LogBitsPerWord);
+  }
+
+  BitMap::bm_word_t* word_addr_for(oop obj) const {
+    return word_addr_for(cast_from_oop<HeapWord*>(obj));
   }
 
   HeapWord* get_next_marked_addr(const HeapWord* start, const HeapWord* limit) const {

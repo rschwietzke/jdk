@@ -23,6 +23,7 @@
  */
 
 #include "gc/shared/gcLocker.hpp"
+#include "gc/tiny/tinyHeap.inline.hpp"
 #include "gc/tiny/tinyVMOperations.hpp"
 #include "runtime/java.hpp"
 

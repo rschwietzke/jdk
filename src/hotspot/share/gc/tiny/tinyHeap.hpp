@@ -88,8 +88,9 @@ private:
   // Active allocation region for Eden (accessed lock-free by mutators via CAS)
   Atomic<TinyRegion*> _current_eden;
 
-  // Current Old destination region during evacuation / promotion
+  // Current Old destination regions during evacuation / promotion
   TinyRegion* _current_old_alloc;
+  TinyRegion* _current_old_noscan_alloc;
 
   // Current ToSurvivor destination region during young evacuation
   TinyRegion* _current_survivor_alloc;
@@ -134,11 +135,21 @@ private:
   size_t _young_budget_bytes;
   Atomic<size_t> _young_allocated_bytes; // Eden + newly allocated humongous since last GC
 
-  // GC-CPU-adaptive Eden expansion (0..32 MB) for tiny-live / high-alloc workloads
-  jlong  _last_gc_end_ns;
+  // GC-CPU-adaptive Eden expansion (0..32 MB) and tight-heap circuit breaker
+  Atomic<jlong> _last_gc_end_ns;
   double _gc_cpu_ewma_pct;
   size_t _adaptive_eden_extra_bytes;
   double _young_surv_pct_ewma; // Fast-attack / slow-decay Young survival % for copy-reserve sizing
+  uint   _consecutive_low_yield_old_gcs;
+
+  // Zero-extra-thread idle reclamation state (owned by ServiceThread)
+  jlong       _idle_last_activity_ns;
+  uint        _idle_last_gc_count;
+  size_t      _idle_last_young_alloc_bytes;
+  TinyRegion* _idle_last_eden;
+  HeapWord*   _idle_last_eden_top;
+  bool        _idle_hysteresis_flushed;
+  bool        _idle_reclaimed_since_alloc;
 
   // Survivor aging & dynamic tenuring
   AgeTable _age_table;
@@ -146,10 +157,11 @@ private:
   uint32_t _to_survivor_region_limit;
   size_t   _young_promoted_words;
 
-  // Card table, BOT, and lazy mark bitmap
+  // Card table, BOT, and lazy mark/scanned bitmaps
   TinyCardTable*        _card_table;
   TinyBlockOffsetTable* _bot;
   TinyMarkBitMap*       _mark_bitmap;
+  TinyMarkBitMap*       _scanned_bitmap;
 
   // Reference processors (young-only discovery vs full-heap discovery)
   ReferenceProcessor* _young_ref_processor;
@@ -185,13 +197,16 @@ private:
   // Allocation inside Old/Survivor during GC (inline fast path, slow region refill)
   inline HeapWord* allocate_in_to_survivor(size_t word_size);
   inline HeapWord* allocate_in_old(size_t word_size);
+  inline HeapWord* allocate_in_old_noscan(size_t word_size);
   HeapWord* allocate_in_to_survivor_slow(size_t word_size);
   HeapWord* allocate_in_old_slow(size_t word_size);
+  HeapWord* allocate_in_old_noscan_slow(size_t word_size);
 
   // Region lifecycle & OS memory return
   void free_region(TinyRegion* r);
   void free_humongous_span(TinyRegion* start_region);
   void return_free_regions_to_os(bool eager_all);
+  bool flush_idle_free_regions_to_os(bool flush_cushions);
   void drain_pending_os_returns();
   void reclaim_pending_os_returns_at_safepoint();
   bool reclaim_queued_pending_locked(bool high_end);
@@ -199,6 +214,8 @@ private:
   void recompute_pacing();
   void update_old_pacing();
   bool should_trigger_old_gc() const;
+  bool is_tight_heap() const;
+  bool is_cpu_circuit_breaker_active() const;
 
   // Collection entry points (at safepoint)
   bool do_young_collection(bool clear_soft_refs);
@@ -244,19 +261,22 @@ public:
   GrowableArray<MemoryPool*> memory_pools() override;
 
   // Geometry & lookups
-  size_t   region_bytes() const  { return _region_bytes; }
-  size_t   region_words() const  { return _region_words; }
-  uint     region_shift() const  { return _region_shift; }
-  uint32_t num_regions() const   { return _num_regions; }
-  uint32_t high_frontier() const { return _high_frontier; }
-  size_t   humongous_threshold_words() const { return _humongous_threshold_words; }
+  size_t    region_bytes() const  { return _region_bytes; }
+  size_t    region_words() const  { return _region_words; }
+  uint      region_shift() const  { return _region_shift; }
+  uint32_t  num_regions() const   { return _num_regions; }
+  uint32_t  low_frontier() const  { return _low_frontier; }
+  uint32_t  high_frontier() const { return _high_frontier; }
+  HeapWord* heap_base() const     { return _reserved.start(); }
+  size_t    humongous_threshold_words() const { return _humongous_threshold_words; }
 
-  // Fast 1-byte-per-region attribute values during Young GC
+  // Fast 1-byte-per-region attribute values during Young GC and Old GC
   enum FastAttr : uint8_t {
     AttrNotInCSet      = 0,
     AttrInCSet         = 1,
     AttrToSurvivor     = 2,
-    AttrYoungHumongous = 3
+    AttrYoungHumongous = 3,
+    AttrOldNoScan      = 4
   };
 
   inline bool is_in_reserved(const void* addr) const;
@@ -264,6 +284,9 @@ public:
   inline TinyRegion* region_for(const void* addr) const;
   inline TinyRegion* region_at(uint32_t idx) const;
   inline uint8_t fast_attr_for(const void* addr) const;
+  const uint8_t* fast_attr_biased() const { return _fast_attr_biased; }
+
+  static inline bool is_noscan_klass(Klass* k);
 
   inline bool is_young_humongous(const TinyRegion* start_r) const;
   inline bool is_in_young(const void* p) const;
@@ -274,6 +297,11 @@ public:
   TinyCardTable* card_table() const { return _card_table; }
   TinyBlockOffsetTable* bot() const { return _bot; }
   TinyMarkBitMap* mark_bitmap() const { return _mark_bitmap; }
+  TinyMarkBitMap* scanned_bitmap() const { return _scanned_bitmap; }
+
+  // Zero-extra-thread idle reclamation hooks (called by ServiceThread)
+  bool has_idle_reclaim_work();
+  void do_idle_reclaim();
 
   // Capacity & usage
   size_t max_capacity() const override { return _reserved.byte_size(); }

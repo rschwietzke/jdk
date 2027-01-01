@@ -50,49 +50,399 @@
 #include "memory/universe.hpp"
 #include "oops/access.inline.hpp"
 #include "oops/compressedOops.inline.hpp"
+#include "oops/flatArrayKlass.hpp"
 #include "oops/method.hpp"
 #include "oops/objArrayKlass.inline.hpp"
 #include "oops/oop.inline.hpp"
+#include "oops/refArrayKlass.inline.hpp"
+#include "oops/refArrayOop.inline.hpp"
 #include "runtime/prefetch.inline.hpp"
 #include "runtime/threads.hpp"
+#include "runtime/vm_version.hpp"
 #include "services/memoryManager.hpp"
 #include "services/memoryService.hpp"
 #include "utilities/copy.hpp"
+#include "utilities/count_trailing_zeros.hpp"
 #include "utilities/growableArray.hpp"
+#include "utilities/powerOfTwo.hpp"
 #include "utilities/stack.inline.hpp"
+
+#if defined(AMD64) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define TINY_HAS_AVX2_TARGET 1
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
+static constexpr int TINY_REFARRAY_INLINE_THRESHOLD = 256;
+static constexpr int TINY_REFARRAY_BATCH_CAP        = 32;
+static constexpr int TINY_REFARRAY_BATCH_FLUSH      = 24;
+static constexpr int TINY_REFARRAY_AVX2_MIN_NARROW  = 16;
+static constexpr int TINY_REFARRAY_AVX2_MIN_WIDE    = 8;
 
 class TinyMarkContext {
 public:
+  static constexpr uint     SUBPAGE_SHIFT       = TinyMarkBitMap::SUBPAGE_SHIFT;      // 13 (8 KiB)
+  static constexpr uint     SUBPAGE_WORD_SHIFT  = SUBPAGE_SHIFT - LogHeapWordSize;    // 10 on LP64
+  static constexpr size_t   SUBPAGE_WORDS       = (size_t)1 << SUBPAGE_WORD_SHIFT;    // 1024 on LP64
+  static constexpr size_t   SUBPAGE_WORD_MASK   = SUBPAGE_WORDS - 1;                  // 0x3FF on LP64
+  static constexpr uint16_t SP_QUEUED           = 0x8000u;
+  static constexpr uint16_t SP_MULTI            = 0x4000u;
+  static constexpr uint16_t SP_OFFSET_MASK      = 0x07FFu;
+  static_assert(SUBPAGE_WORD_MASK <= SP_OFFSET_MASK, "sub-page word offset must fit in 11 bits");
+
   TinyHeap*                 _heap;
   TinyMarkBitMap*           _bitmap;
-  Stack<oop, mtGC>          _mark_stack;
+  TinyMarkBitMap*           _scanned_bitmap;
+  HeapWord*                 _heap_base;
+  HeapWord*                 _low_end;
+  uint32_t                  _num_subpages;
+  uint16_t*                 _sp_meta;
+  uint32_t*                 _fifo;
+  uint32_t                  _fifo_head;
+  uint32_t                  _fifo_tail;
+  uint32_t                  _fifo_mask;
+  Stack<oop, mtGC>          _humongous_stack;
   Stack<ObjArrayTask, mtGC> _objarray_stack;
 
   explicit TinyMarkContext(TinyHeap* heap)
     : _heap(heap),
       _bitmap(heap->mark_bitmap()),
-      _mark_stack(),
-      _objarray_stack() {}
+      _scanned_bitmap(heap->scanned_bitmap()),
+      _heap_base(heap->heap_base()),
+      _low_end(heap->heap_base() + ((size_t)heap->low_frontier() << (heap->region_shift() - LogHeapWordSize))),
+      _num_subpages(heap->low_frontier() << (heap->region_shift() - SUBPAGE_SHIFT)),
+      _sp_meta(nullptr),
+      _fifo(nullptr),
+      _fifo_head(0),
+      _fifo_tail(0),
+      _fifo_mask(0),
+      _humongous_stack(),
+      _objarray_stack() {
+    if (_num_subpages > 0) {
+      _sp_meta = NEW_C_HEAP_ARRAY(uint16_t, _num_subpages, mtGC);
+      memset(_sp_meta, 0, (size_t)_num_subpages * sizeof(uint16_t));
+      size_t fifo_cap = round_up_power_of_2((size_t)_num_subpages + 1);
+      _fifo = NEW_C_HEAP_ARRAY(uint32_t, fifo_cap, mtGC);
+      _fifo_mask = (uint32_t)(fifo_cap - 1);
+    }
+  }
 
   ~TinyMarkContext() {
-    _mark_stack.clear(true);
+    if (_sp_meta != nullptr) {
+      FREE_C_HEAP_ARRAY(_sp_meta);
+    }
+    if (_fifo != nullptr) {
+      FREE_C_HEAP_ARRAY(_fifo);
+    }
+    _humongous_stack.clear(true);
     _objarray_stack.clear(true);
+  }
+
+  inline bool fifo_is_empty() const { return _fifo_head == _fifo_tail; }
+
+  inline uint32_t fifo_pop() {
+    assert(!fifo_is_empty(), "empty FIFO");
+    return _fifo[_fifo_head++ & _fifo_mask];
+  }
+
+  inline uint32_t fifo_peek() const {
+    assert(!fifo_is_empty(), "empty FIFO");
+    return _fifo[_fifo_head & _fifo_mask];
+  }
+
+  inline void mark_and_enqueue(oop obj) {
+    HeapWord* addr = cast_from_oop<HeapWord*>(obj);
+    if (!_bitmap->mark(addr)) {
+      return;
+    }
+    if (_heap->fast_attr_for(addr) == TinyHeap::AttrOldNoScan) {
+      _heap->region_for(addr)->set_has_marked_noscan(true);
+      return;
+    }
+    if (addr < _low_end) [[likely]] {
+      size_t word_off = pointer_delta(addr, _heap_base);
+      uint32_t pg = (uint32_t)(word_off >> SUBPAGE_WORD_SHIFT);
+      assert(pg < _num_subpages, "subpage OOB: %u >= %u", pg, _num_subpages);
+      uint16_t meta = _sp_meta[pg];
+      if ((meta & SP_QUEUED) == 0) {
+        _sp_meta[pg] = SP_QUEUED | (uint16_t)(word_off & SUBPAGE_WORD_MASK);
+        assert((uint32_t)(_fifo_tail - _fifo_head) < (_fifo_mask + 1u), "FIFO overflow");
+        _fifo[_fifo_tail++ & _fifo_mask] = pg;
+      } else if ((meta & SP_MULTI) == 0) {
+        _sp_meta[pg] = meta | SP_MULTI;
+      }
+      return;
+    }
+    // High-end humongous bypass
+    TinyRegion* r = _heap->region_for(addr);
+    TinyRegion* sr = _heap->region_at(r->humongous_start());
+    sr->set_live_words(1);
+    if (!sr->fresh_humongous() && !sr->is_objarray_humongous()) {
+      return;
+    }
+    Prefetch::read(cast_from_oop<void*>(obj), 0);
+    _humongous_stack.push(obj);
   }
 
   template <typename T>
   inline void mark_and_push(T* p) {
     T heap_oop = RawAccess<>::oop_load(p);
     if (!CompressedOops::is_null(heap_oop)) {
-      oop obj = CompressedOops::decode_not_null(heap_oop);
-      if (_bitmap->mark(obj)) {
-        // Defer touching obj's header/klass until drain time so DRAM loads
-        // overlap with scanning the remaining fields of the parent object.
-        Prefetch::read(cast_from_oop<void*>(obj), 0);
-        _mark_stack.push(obj);
-      }
+      mark_and_enqueue(CompressedOops::decode_not_null(heap_oop));
     }
   }
 };
+
+static inline void flush_mark_batch(TinyMarkContext* ctx, HeapWord* const* batch, int n) {
+  TinyMarkBitMap* const bm = ctx->_bitmap;
+  for (int k = 0; k < n; k++) {
+    Prefetch::write(bm->word_addr_for(batch[k]), 0);
+  }
+  for (int k = 0; k < n; k++) {
+    ctx->mark_and_enqueue(cast_to_oop(batch[k]));
+  }
+}
+
+#ifdef TINY_HAS_AVX2_TARGET
+NOINLINE __attribute__((target("avx2")))
+static void avx2_scan_refarray_mark_narrow(TinyMarkContext* ctx, const narrowOop* slots, int len) {
+  const uintptr_t coop_base = reinterpret_cast<uintptr_t>(CompressedOops::base());
+  const int coop_shift = CompressedOops::shift();
+  const __m256i zero = _mm256_setzero_si256();
+  HeapWord* batch[TINY_REFARRAY_BATCH_CAP];
+  int batch_n = 0;
+  int i = 0;
+
+  for (; i + 8 <= len; i += 8) {
+    __m256i v  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(slots + i));
+    __m256i eq = _mm256_cmpeq_epi32(v, zero);
+    uint32_t mask = static_cast<uint32_t>(~_mm256_movemask_ps(_mm256_castsi256_ps(eq))) & 0xFFu;
+    while (mask != 0) {
+      unsigned lane = count_trailing_zeros(mask);
+      mask &= (mask - 1);
+      uint32_t raw = CompressedOops::narrow_oop_value(slots[i + (int)lane]);
+      assert(raw != 0, "null lane in non-null mask");
+      HeapWord* addr = reinterpret_cast<HeapWord*>(coop_base + (static_cast<uintptr_t>(raw) << coop_shift));
+      assert(is_object_aligned(addr), "unaligned oop: " PTR_FORMAT, p2i(addr));
+      assert(ctx->_heap->is_in_reserved(addr), "oop outside heap: " PTR_FORMAT, p2i(addr));
+      assert(batch_n < TINY_REFARRAY_BATCH_CAP, "batch overflow");
+      batch[batch_n++] = addr;
+    }
+    if (batch_n >= TINY_REFARRAY_BATCH_FLUSH) {
+      flush_mark_batch(ctx, batch, batch_n);
+      batch_n = 0;
+    }
+  }
+  for (; i < len; i++) {
+    uint32_t raw = CompressedOops::narrow_oop_value(slots[i]);
+    if (raw != 0) {
+      HeapWord* addr = reinterpret_cast<HeapWord*>(coop_base + (static_cast<uintptr_t>(raw) << coop_shift));
+      assert(is_object_aligned(addr), "unaligned oop: " PTR_FORMAT, p2i(addr));
+      assert(ctx->_heap->is_in_reserved(addr), "oop outside heap: " PTR_FORMAT, p2i(addr));
+      assert(batch_n < TINY_REFARRAY_BATCH_CAP, "batch overflow");
+      batch[batch_n++] = addr;
+    }
+  }
+  if (batch_n > 0) {
+    flush_mark_batch(ctx, batch, batch_n);
+  }
+}
+
+NOINLINE __attribute__((target("avx2")))
+static void avx2_scan_refarray_mark_wide(TinyMarkContext* ctx, oop* slots, int len) {
+  static_assert(sizeof(oop) == sizeof(uint64_t), "LP64 wide oop size");
+  const __m256i zero = _mm256_setzero_si256();
+  HeapWord* batch[TINY_REFARRAY_BATCH_CAP];
+  int batch_n = 0;
+  int i = 0;
+
+  for (; i + 4 <= len; i += 4) {
+    __m256i v  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(slots + i));
+    __m256i eq = _mm256_cmpeq_epi64(v, zero);
+    uint32_t mask = static_cast<uint32_t>(~_mm256_movemask_pd(_mm256_castsi256_pd(eq))) & 0xFu;
+    while (mask != 0) {
+      unsigned lane = count_trailing_zeros(mask);
+      mask &= (mask - 1);
+      oop o = RawAccess<>::oop_load(slots + i + (int)lane);
+      assert(!CompressedOops::is_null(o), "null lane in non-null mask");
+      assert(batch_n < TINY_REFARRAY_BATCH_CAP, "batch overflow");
+      batch[batch_n++] = cast_from_oop<HeapWord*>(o);
+    }
+    if (batch_n >= TINY_REFARRAY_BATCH_FLUSH) {
+      flush_mark_batch(ctx, batch, batch_n);
+      batch_n = 0;
+    }
+  }
+  for (; i < len; i++) {
+    oop o = RawAccess<>::oop_load(slots + i);
+    if (!CompressedOops::is_null(o)) {
+      assert(batch_n < TINY_REFARRAY_BATCH_CAP, "batch overflow");
+      batch[batch_n++] = cast_from_oop<HeapWord*>(o);
+    }
+  }
+  if (batch_n > 0) {
+    flush_mark_batch(ctx, batch, batch_n);
+  }
+}
+#endif // TINY_HAS_AVX2_TARGET
+
+static inline void sse2_or_swar_scan_refarray_mark_narrow(TinyMarkContext* ctx, const narrowOop* slots, int len) {
+  const uintptr_t coop_base = reinterpret_cast<uintptr_t>(CompressedOops::base());
+  const int coop_shift = CompressedOops::shift();
+  HeapWord* batch[TINY_REFARRAY_BATCH_CAP];
+  int batch_n = 0;
+  int i = 0;
+
+#if defined(__SSE2__)
+  const __m128i zero = _mm_setzero_si128();
+  for (; i + 8 <= len; i += 8) {
+    __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(slots + i));
+    __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(slots + i + 4));
+    uint32_t m0 = static_cast<uint32_t>(~_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(v0, zero)))) & 0xFu;
+    uint32_t m1 = static_cast<uint32_t>(~_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(v1, zero)))) & 0xFu;
+    uint32_t mask = m0 | (m1 << 4);
+    while (mask != 0) {
+      unsigned lane = count_trailing_zeros(mask);
+      mask &= (mask - 1);
+      uint32_t raw = CompressedOops::narrow_oop_value(slots[i + (int)lane]);
+      assert(raw != 0, "null lane in non-null mask");
+      HeapWord* addr = reinterpret_cast<HeapWord*>(coop_base + (static_cast<uintptr_t>(raw) << coop_shift));
+      assert(is_object_aligned(addr), "unaligned oop: " PTR_FORMAT, p2i(addr));
+      assert(ctx->_heap->is_in_reserved(addr), "oop outside heap: " PTR_FORMAT, p2i(addr));
+      assert(batch_n < TINY_REFARRAY_BATCH_CAP, "batch overflow");
+      batch[batch_n++] = addr;
+    }
+    if (batch_n >= TINY_REFARRAY_BATCH_FLUSH) {
+      flush_mark_batch(ctx, batch, batch_n);
+      batch_n = 0;
+    }
+  }
+  if (i + 4 <= len) {
+    __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(slots + i));
+    uint32_t mask = static_cast<uint32_t>(~_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(v0, zero)))) & 0xFu;
+    while (mask != 0) {
+      unsigned lane = count_trailing_zeros(mask);
+      mask &= (mask - 1);
+      uint32_t raw = CompressedOops::narrow_oop_value(slots[i + (int)lane]);
+      assert(raw != 0, "null lane in non-null mask");
+      HeapWord* addr = reinterpret_cast<HeapWord*>(coop_base + (static_cast<uintptr_t>(raw) << coop_shift));
+      assert(batch_n < TINY_REFARRAY_BATCH_CAP, "batch overflow");
+      batch[batch_n++] = addr;
+    }
+    i += 4;
+  }
+#else
+  for (; i + 8 <= len; i += 8) {
+    uint64_t w0, w1, w2, w3;
+    memcpy(&w0, slots + i,     sizeof(uint64_t));
+    memcpy(&w1, slots + i + 2, sizeof(uint64_t));
+    memcpy(&w2, slots + i + 4, sizeof(uint64_t));
+    memcpy(&w3, slots + i + 6, sizeof(uint64_t));
+    if ((w0 | w1 | w2 | w3) == 0) {
+      continue;
+    }
+    for (int k = 0; k < 8; k++) {
+      uint32_t raw = CompressedOops::narrow_oop_value(slots[i + k]);
+      if (raw != 0) {
+        HeapWord* addr = reinterpret_cast<HeapWord*>(coop_base + (static_cast<uintptr_t>(raw) << coop_shift));
+        assert(batch_n < TINY_REFARRAY_BATCH_CAP, "batch overflow");
+        batch[batch_n++] = addr;
+      }
+    }
+    if (batch_n >= TINY_REFARRAY_BATCH_FLUSH) {
+      flush_mark_batch(ctx, batch, batch_n);
+      batch_n = 0;
+    }
+  }
+#endif
+  for (; i < len; i++) {
+    uint32_t raw = CompressedOops::narrow_oop_value(slots[i]);
+    if (raw != 0) {
+      HeapWord* addr = reinterpret_cast<HeapWord*>(coop_base + (static_cast<uintptr_t>(raw) << coop_shift));
+      assert(is_object_aligned(addr), "unaligned oop: " PTR_FORMAT, p2i(addr));
+      assert(ctx->_heap->is_in_reserved(addr), "oop outside heap: " PTR_FORMAT, p2i(addr));
+      assert(batch_n < TINY_REFARRAY_BATCH_CAP, "batch overflow");
+      batch[batch_n++] = addr;
+    }
+  }
+  if (batch_n > 0) {
+    flush_mark_batch(ctx, batch, batch_n);
+  }
+}
+
+static inline void swar_scan_refarray_mark_wide(TinyMarkContext* ctx, oop* slots, int len) {
+  HeapWord* batch[TINY_REFARRAY_BATCH_CAP];
+  int batch_n = 0;
+  int i = 0;
+
+  for (; i + 4 <= len; i += 4) {
+    uint64_t w0, w1, w2, w3;
+    memcpy(&w0, slots + i,     sizeof(uint64_t));
+    memcpy(&w1, slots + i + 1, sizeof(uint64_t));
+    memcpy(&w2, slots + i + 2, sizeof(uint64_t));
+    memcpy(&w3, slots + i + 3, sizeof(uint64_t));
+    if ((w0 | w1 | w2 | w3) == 0) {
+      continue;
+    }
+    if (w0 != 0) {
+      assert(batch_n < TINY_REFARRAY_BATCH_CAP, "batch overflow");
+      batch[batch_n++] = cast_from_oop<HeapWord*>(RawAccess<>::oop_load(slots + i));
+    }
+    if (w1 != 0) {
+      assert(batch_n < TINY_REFARRAY_BATCH_CAP, "batch overflow");
+      batch[batch_n++] = cast_from_oop<HeapWord*>(RawAccess<>::oop_load(slots + i + 1));
+    }
+    if (w2 != 0) {
+      assert(batch_n < TINY_REFARRAY_BATCH_CAP, "batch overflow");
+      batch[batch_n++] = cast_from_oop<HeapWord*>(RawAccess<>::oop_load(slots + i + 2));
+    }
+    if (w3 != 0) {
+      assert(batch_n < TINY_REFARRAY_BATCH_CAP, "batch overflow");
+      batch[batch_n++] = cast_from_oop<HeapWord*>(RawAccess<>::oop_load(slots + i + 3));
+    }
+    if (batch_n >= TINY_REFARRAY_BATCH_FLUSH) {
+      flush_mark_batch(ctx, batch, batch_n);
+      batch_n = 0;
+    }
+  }
+  for (; i < len; i++) {
+    oop o = RawAccess<>::oop_load(slots + i);
+    if (!CompressedOops::is_null(o)) {
+      assert(batch_n < TINY_REFARRAY_BATCH_CAP, "batch overflow");
+      batch[batch_n++] = cast_from_oop<HeapWord*>(o);
+    }
+  }
+  if (batch_n > 0) {
+    flush_mark_batch(ctx, batch, batch_n);
+  }
+}
+
+static inline void scan_refarray_mark_range(TinyMarkContext* ctx, refArrayOop arr, int beg, int end) {
+  const int len = end - beg;
+  if (len <= 0) {
+    return;
+  }
+  if (UseCompressedOops) {
+    const narrowOop* slots = reinterpret_cast<const narrowOop*>(arr->base()) + beg;
+#ifdef TINY_HAS_AVX2_TARGET
+    if (len >= TINY_REFARRAY_AVX2_MIN_NARROW && VM_Version::supports_avx2()) {
+      avx2_scan_refarray_mark_narrow(ctx, slots, len);
+      return;
+    }
+#endif
+    sse2_or_swar_scan_refarray_mark_narrow(ctx, slots, len);
+  } else {
+    oop* slots = reinterpret_cast<oop*>(arr->base()) + beg;
+#ifdef TINY_HAS_AVX2_TARGET
+    if (len >= TINY_REFARRAY_AVX2_MIN_WIDE && VM_Version::supports_avx2()) {
+      avx2_scan_refarray_mark_wide(ctx, slots, len);
+      return;
+    }
+#endif
+    swar_scan_refarray_mark_wide(ctx, slots, len);
+  }
+}
 
 class TinyMarkOopClosure : public BasicOopIterateClosure {
   TinyMarkContext* _ctx;
@@ -152,44 +502,79 @@ class TinyMarkDrainClosure : public VoidClosure {
   TinyMarkOopClosure*        _mark_cl;
   TinyStackChunkMarkClosure* _chunk_mark_cl;
 
-  NOINLINE void process_stack_chunk(oop obj, Klass* klass, TinyHeap* heap, uint32_t high_frontier) {
+  NOINLINE uint32_t process_stack_chunk_low(oop obj, Klass* klass) {
     ContinuationGCSupport::transform_stack_chunk(obj, klass);
-    uint32_t idx = heap->region_index_for(obj);
-    if (idx >= high_frontier) {
-      TinyRegion* r = heap->region_at(idx);
-      heap->region_at(r->humongous_start())->set_live_words(1);
-    } else {
-      heap->region_at(idx)->add_live_words((uint32_t)obj->size_given_klass(klass));
-    }
+    uint32_t sz = (uint32_t)obj->size_given_klass(klass);
+    obj->oop_iterate(_chunk_mark_cl);
+    return sz;
+  }
+
+  NOINLINE void process_stack_chunk_humongous(oop obj, Klass* klass) {
+    ContinuationGCSupport::transform_stack_chunk(obj, klass);
     obj->oop_iterate(_chunk_mark_cl);
   }
 
-  inline void process_marked_object(oop obj, TinyHeap* heap, uint32_t high_frontier) {
+  inline uint32_t process_low_object(oop obj) {
     Klass* klass = obj->klass();
     if (klass->is_stack_chunk_instance_klass()) [[unlikely]] {
-      process_stack_chunk(obj, klass, heap, high_frontier);
-      return;
+      return process_stack_chunk_low(obj, klass);
     }
 
-    uint32_t idx = heap->region_index_for(obj);
-    if (idx >= high_frontier) {
-      TinyRegion* r = heap->region_at(idx);
-      heap->region_at(r->humongous_start())->set_live_words(1);
-    } else {
-      heap->region_at(idx)->add_live_words((uint32_t)obj->size_given_klass(klass));
+    uint32_t sz = (uint32_t)obj->size_given_klass(klass);
+    if (TinyHeap::is_noscan_klass(klass)) {
+      return sz;
     }
+    if (klass->is_refArray_klass()) {
+      refArrayOop arr = oop_cast<refArrayOop>(obj);
+      int len = arr->length();
+      if (len > 0) {
+        if (len <= TINY_REFARRAY_INLINE_THRESHOLD) {
+          scan_refarray_mark_range(_ctx, arr, 0, len);
+        } else {
+          _ctx->_objarray_stack.push(ObjArrayTask(arr, 0));
+        }
+      }
+      return sz;
+    }
+    if (klass->is_flatArray_klass()) {
+      if (FlatArrayKlass::cast(klass)->contains_oops()) {
+        objArrayOop arr = oop_cast<objArrayOop>(obj);
+        if (arr->length() > 0) {
+          _ctx->_objarray_stack.push(ObjArrayTask(arr, 0));
+        }
+      }
+      return sz;
+    }
+    OopIteratorClosureDispatch::oop_oop_iterate(_mark_cl, obj, klass);
+    return sz;
+  }
 
-    if (klass->is_typeArray_klass()) {
+  inline void process_humongous_object(oop obj) {
+    Klass* klass = obj->klass();
+    if (klass->is_stack_chunk_instance_klass()) [[unlikely]] {
+      process_stack_chunk_humongous(obj, klass);
       return;
     }
-    if (obj->is_array_with_oops()) {
-      objArrayOop arr = (objArrayOop)obj;
+    if (TinyHeap::is_noscan_klass(klass)) {
+      return;
+    }
+    if (klass->is_refArray_klass()) {
+      refArrayOop arr = oop_cast<refArrayOop>(obj);
       if (arr->length() > 0) {
         _ctx->_objarray_stack.push(ObjArrayTask(arr, 0));
       }
-    } else {
-      obj->oop_iterate(_mark_cl);
+      return;
     }
+    if (klass->is_flatArray_klass()) {
+      if (FlatArrayKlass::cast(klass)->contains_oops()) {
+        objArrayOop arr = oop_cast<objArrayOop>(obj);
+        if (arr->length() > 0) {
+          _ctx->_objarray_stack.push(ObjArrayTask(arr, 0));
+        }
+      }
+      return;
+    }
+    OopIteratorClosureDispatch::oop_oop_iterate(_mark_cl, obj, klass);
   }
 
 public:
@@ -200,41 +585,98 @@ public:
 
   void do_void() override {
     TinyHeap* const heap = _ctx->_heap;
-    const uint32_t high_frontier = heap->high_frontier();
-
-    // Small 8-slot prefetch ring buffer to hide DRAM latency on pointer-heavy graphs.
-    constexpr uint RING_SIZE = 8;
-    constexpr uint RING_MASK = RING_SIZE - 1;
-    oop ring[RING_SIZE];
-    uint head = 0;
-    uint count = 0;
+    TinyMarkBitMap* const mark_bm = _ctx->_bitmap;
+    TinyMarkBitMap* const scan_bm = _ctx->_scanned_bitmap;
+    HeapWord* const heap_base = _ctx->_heap_base;
+    uint16_t* const sp_meta = _ctx->_sp_meta;
+    const uint subpages_per_reg_shift = heap->region_shift() - TinyMarkContext::SUBPAGE_SHIFT;
 
     do {
-      while (!_ctx->_mark_stack.is_empty() || count > 0) {
-        while (count < RING_SIZE && !_ctx->_mark_stack.is_empty()) {
-          oop next = _ctx->_mark_stack.pop();
-          Prefetch::read(cast_from_oop<void*>(next), 0);
-          ring[(head + count) & RING_MASK] = next;
-          count++;
+      while (!_ctx->fifo_is_empty()) {
+        uint32_t pg = _ctx->fifo_pop();
+
+        // Prefetch next queued sub-page's representative object or bitmap words.
+        if (!_ctx->fifo_is_empty()) {
+          uint32_t next_pg = _ctx->fifo_peek();
+          uint16_t next_meta = sp_meta[next_pg];
+          if ((next_meta & TinyMarkContext::SP_MULTI) == 0) {
+            HeapWord* next_rep = heap_base +
+                                 ((size_t)next_pg << TinyMarkContext::SUBPAGE_WORD_SHIFT) +
+                                 (next_meta & TinyMarkContext::SP_OFFSET_MASK);
+            Prefetch::read(next_rep, 0);
+          } else {
+            Prefetch::read(mark_bm->word_ptr_for_subpage(next_pg), 0);
+            Prefetch::write(scan_bm->word_ptr_for_subpage(next_pg), 0);
+          }
         }
-        oop obj = ring[head];
-        head = (head + 1) & RING_MASK;
-        count--;
-        process_marked_object(obj, heap, high_frontier);
+
+        uint16_t meta = sp_meta[pg];
+        // Clear meta BEFORE scanning so self-page marks re-enqueue pg cleanly.
+        sp_meta[pg] = 0;
+
+        TinyRegion* r = heap->region_at(pg >> subpages_per_reg_shift);
+        HeapWord* pg_base = heap_base + ((size_t)pg << TinyMarkContext::SUBPAGE_WORD_SHIFT);
+
+        if ((meta & TinyMarkContext::SP_MULTI) == 0) {
+          // Green Tea representative-object fast path: scan single oop directly.
+          HeapWord* rep = pg_base + (meta & TinyMarkContext::SP_OFFSET_MASK);
+          assert(!scan_bm->is_marked(rep), "rep must not already be scanned");
+          scan_bm->set_bit_at(rep);
+          r->add_live_words(process_low_object(cast_to_oop(rep)));
+        } else {
+          // Dense sub-page path: snapshot gray = mark & ~scanned, commit scanned, scan ascending.
+          BitMap::bm_word_t* mw = mark_bm->word_ptr_for_subpage(pg);
+          BitMap::bm_word_t* sw = scan_bm->word_ptr_for_subpage(pg);
+          BitMap::bm_word_t gray[TinyMarkBitMap::WORDS_PER_SUBPAGE];
+          for (uint w = 0; w < TinyMarkBitMap::WORDS_PER_SUBPAGE; w++) {
+            BitMap::bm_word_t g = mw[w] & ~sw[w];
+            gray[w] = g;
+            sw[w] |= g;
+          }
+
+          uint32_t pg_live = 0;
+          for (uint w = 0; w < TinyMarkBitMap::WORDS_PER_SUBPAGE; w++) {
+            BitMap::bm_word_t g = gray[w];
+            if (g == 0) {
+              continue;
+            }
+            HeapWord* word_base = pg_base + ((size_t)w << LogBitsPerWord);
+            while (g != 0) {
+              unsigned bit = count_trailing_zeros(g);
+              g &= (g - 1);
+              if (g != 0) {
+                Prefetch::read(word_base + count_trailing_zeros(g), 0);
+              }
+              pg_live += process_low_object(cast_to_oop(word_base + bit));
+            }
+          }
+          r->add_live_words(pg_live);
+        }
       }
+
+      while (!_ctx->_humongous_stack.is_empty()) {
+        oop obj = _ctx->_humongous_stack.pop();
+        process_humongous_object(obj);
+      }
+
       if (!_ctx->_objarray_stack.is_empty()) {
         ObjArrayTask task = _ctx->_objarray_stack.pop();
-        objArrayOop arr = (objArrayOop)task.obj();
-        int beg = (int)task.index();
+        oop obj = task.obj();
+        objArrayOop arr = oop_cast<objArrayOop>(obj);
+        int beg = task.index();
         int len = arr->length();
         int stride = MIN2(len - beg, (int)ObjArrayMarkingStride);
         int end = beg + stride;
-        arr->oop_iterate_elements_range(_mark_cl, beg, end);
+        if (obj->klass()->is_refArray_klass()) {
+          scan_refarray_mark_range(_ctx, oop_cast<refArrayOop>(obj), beg, end);
+        } else {
+          arr->oop_iterate_elements_range(_mark_cl, beg, end);
+        }
         if (end < len) {
           _ctx->_objarray_stack.push(ObjArrayTask(arr, end));
         }
       }
-    } while (!_ctx->_mark_stack.is_empty() || !_ctx->_objarray_stack.is_empty());
+    } while (!_ctx->fifo_is_empty() || !_ctx->_humongous_stack.is_empty() || !_ctx->_objarray_stack.is_empty());
   }
 };
 
@@ -259,6 +701,280 @@ public:
   }
 };
 
+template <typename T>
+struct AdjustSlotEntry {
+  T*        slot;
+  HeapWord* target;
+};
+
+template <typename T>
+static inline void flush_adjust_batch(const AdjustSlotEntry<T>* batch, int n) {
+  for (int k = 0; k < n; k++) {
+    Prefetch::read(batch[k].target, 0);
+  }
+  for (int k = 0; k < n; k++) {
+    oop target = cast_to_oop(batch[k].target);
+    if (FullGCForwarding::is_forwarded(target)) {
+      oop new_obj = FullGCForwarding::forwardee(target);
+      RawAccess<IS_NOT_NULL>::oop_store(batch[k].slot, new_obj);
+    }
+  }
+}
+
+#ifdef TINY_HAS_AVX2_TARGET
+template <bool CheckCSetOnly>
+NOINLINE __attribute__((target("avx2")))
+static void avx2_adjust_refarray_narrow(narrowOop* slots, int len, const TinyHeap* heap) {
+  const uintptr_t coop_base = reinterpret_cast<uintptr_t>(CompressedOops::base());
+  const int coop_shift = CompressedOops::shift();
+  const uint8_t* const fast_attr_biased = heap->fast_attr_biased();
+  const uint region_shift = heap->region_shift();
+  const __m256i zero = _mm256_setzero_si256();
+  AdjustSlotEntry<narrowOop> batch[TINY_REFARRAY_BATCH_CAP];
+  int batch_n = 0;
+  int i = 0;
+
+  for (; i + 8 <= len; i += 8) {
+    __m256i v  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(slots + i));
+    __m256i eq = _mm256_cmpeq_epi32(v, zero);
+    uint32_t mask = static_cast<uint32_t>(~_mm256_movemask_ps(_mm256_castsi256_ps(eq))) & 0xFFu;
+    while (mask != 0) {
+      unsigned lane = count_trailing_zeros(mask);
+      mask &= (mask - 1);
+      int idx = i + (int)lane;
+      uint32_t raw = CompressedOops::narrow_oop_value(slots[idx]);
+      assert(raw != 0, "null lane in non-null mask");
+      HeapWord* addr = reinterpret_cast<HeapWord*>(coop_base + (static_cast<uintptr_t>(raw) << coop_shift));
+      assert(heap->is_in_reserved(addr), "oop outside heap: " PTR_FORMAT, p2i(addr));
+      if (CheckCSetOnly && fast_attr_biased[reinterpret_cast<uintptr_t>(addr) >> region_shift] != TinyHeap::AttrInCSet) {
+        continue;
+      }
+      assert(batch_n < TINY_REFARRAY_BATCH_CAP, "batch overflow");
+      batch[batch_n++] = { slots + idx, addr };
+    }
+    if (batch_n >= TINY_REFARRAY_BATCH_FLUSH) {
+      flush_adjust_batch(batch, batch_n);
+      batch_n = 0;
+    }
+  }
+  for (; i < len; i++) {
+    uint32_t raw = CompressedOops::narrow_oop_value(slots[i]);
+    if (raw != 0) {
+      HeapWord* addr = reinterpret_cast<HeapWord*>(coop_base + (static_cast<uintptr_t>(raw) << coop_shift));
+      assert(heap->is_in_reserved(addr), "oop outside heap: " PTR_FORMAT, p2i(addr));
+      if (CheckCSetOnly && fast_attr_biased[reinterpret_cast<uintptr_t>(addr) >> region_shift] != TinyHeap::AttrInCSet) {
+        continue;
+      }
+      assert(batch_n < TINY_REFARRAY_BATCH_CAP, "batch overflow");
+      batch[batch_n++] = { slots + i, addr };
+    }
+  }
+  if (batch_n > 0) {
+    flush_adjust_batch(batch, batch_n);
+  }
+}
+
+template <bool CheckCSetOnly>
+NOINLINE __attribute__((target("avx2")))
+static void avx2_adjust_refarray_wide(oop* slots, int len, const TinyHeap* heap) {
+  static_assert(sizeof(oop) == sizeof(uint64_t), "LP64 wide oop size");
+  const uint8_t* const fast_attr_biased = heap->fast_attr_biased();
+  const uint region_shift = heap->region_shift();
+  const __m256i zero = _mm256_setzero_si256();
+  AdjustSlotEntry<oop> batch[TINY_REFARRAY_BATCH_CAP];
+  int batch_n = 0;
+  int i = 0;
+
+  for (; i + 4 <= len; i += 4) {
+    __m256i v  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(slots + i));
+    __m256i eq = _mm256_cmpeq_epi64(v, zero);
+    uint32_t mask = static_cast<uint32_t>(~_mm256_movemask_pd(_mm256_castsi256_pd(eq))) & 0xFu;
+    while (mask != 0) {
+      unsigned lane = count_trailing_zeros(mask);
+      mask &= (mask - 1);
+      int idx = i + (int)lane;
+      oop o = RawAccess<>::oop_load(slots + idx);
+      assert(!CompressedOops::is_null(o), "null lane in non-null mask");
+      HeapWord* addr = cast_from_oop<HeapWord*>(o);
+      if (CheckCSetOnly && fast_attr_biased[reinterpret_cast<uintptr_t>(addr) >> region_shift] != TinyHeap::AttrInCSet) {
+        continue;
+      }
+      assert(batch_n < TINY_REFARRAY_BATCH_CAP, "batch overflow");
+      batch[batch_n++] = { slots + idx, addr };
+    }
+    if (batch_n >= TINY_REFARRAY_BATCH_FLUSH) {
+      flush_adjust_batch(batch, batch_n);
+      batch_n = 0;
+    }
+  }
+  for (; i < len; i++) {
+    oop o = RawAccess<>::oop_load(slots + i);
+    if (!CompressedOops::is_null(o)) {
+      HeapWord* addr = cast_from_oop<HeapWord*>(o);
+      if (CheckCSetOnly && fast_attr_biased[reinterpret_cast<uintptr_t>(addr) >> region_shift] != TinyHeap::AttrInCSet) {
+        continue;
+      }
+      assert(batch_n < TINY_REFARRAY_BATCH_CAP, "batch overflow");
+      batch[batch_n++] = { slots + i, addr };
+    }
+  }
+  if (batch_n > 0) {
+    flush_adjust_batch(batch, batch_n);
+  }
+}
+#endif // TINY_HAS_AVX2_TARGET
+
+template <bool CheckCSetOnly>
+static inline void sse2_or_swar_adjust_refarray_narrow(narrowOop* slots, int len, const TinyHeap* heap) {
+  const uintptr_t coop_base = reinterpret_cast<uintptr_t>(CompressedOops::base());
+  const int coop_shift = CompressedOops::shift();
+  const uint8_t* const fast_attr_biased = heap->fast_attr_biased();
+  const uint region_shift = heap->region_shift();
+  AdjustSlotEntry<narrowOop> batch[TINY_REFARRAY_BATCH_CAP];
+  int batch_n = 0;
+  int i = 0;
+
+#if defined(__SSE2__)
+  const __m128i zero = _mm_setzero_si128();
+  for (; i + 8 <= len; i += 8) {
+    __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(slots + i));
+    __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(slots + i + 4));
+    uint32_t m0 = static_cast<uint32_t>(~_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(v0, zero)))) & 0xFu;
+    uint32_t m1 = static_cast<uint32_t>(~_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(v1, zero)))) & 0xFu;
+    uint32_t mask = m0 | (m1 << 4);
+    while (mask != 0) {
+      unsigned lane = count_trailing_zeros(mask);
+      mask &= (mask - 1);
+      int idx = i + (int)lane;
+      uint32_t raw = CompressedOops::narrow_oop_value(slots[idx]);
+      assert(raw != 0, "null lane in non-null mask");
+      HeapWord* addr = reinterpret_cast<HeapWord*>(coop_base + (static_cast<uintptr_t>(raw) << coop_shift));
+      assert(heap->is_in_reserved(addr), "oop outside heap: " PTR_FORMAT, p2i(addr));
+      if (CheckCSetOnly && fast_attr_biased[reinterpret_cast<uintptr_t>(addr) >> region_shift] != TinyHeap::AttrInCSet) {
+        continue;
+      }
+      assert(batch_n < TINY_REFARRAY_BATCH_CAP, "batch overflow");
+      batch[batch_n++] = { slots + idx, addr };
+    }
+    if (batch_n >= TINY_REFARRAY_BATCH_FLUSH) {
+      flush_adjust_batch(batch, batch_n);
+      batch_n = 0;
+    }
+  }
+  if (i + 4 <= len) {
+    __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(slots + i));
+    uint32_t mask = static_cast<uint32_t>(~_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(v0, zero)))) & 0xFu;
+    while (mask != 0) {
+      unsigned lane = count_trailing_zeros(mask);
+      mask &= (mask - 1);
+      int idx = i + (int)lane;
+      uint32_t raw = CompressedOops::narrow_oop_value(slots[idx]);
+      assert(raw != 0, "null lane in non-null mask");
+      HeapWord* addr = reinterpret_cast<HeapWord*>(coop_base + (static_cast<uintptr_t>(raw) << coop_shift));
+      if (CheckCSetOnly && fast_attr_biased[reinterpret_cast<uintptr_t>(addr) >> region_shift] != TinyHeap::AttrInCSet) {
+        continue;
+      }
+      assert(batch_n < TINY_REFARRAY_BATCH_CAP, "batch overflow");
+      batch[batch_n++] = { slots + idx, addr };
+    }
+    i += 4;
+  }
+#else
+  for (; i + 8 <= len; i += 8) {
+    uint64_t w0, w1, w2, w3;
+    memcpy(&w0, slots + i,     sizeof(uint64_t));
+    memcpy(&w1, slots + i + 2, sizeof(uint64_t));
+    memcpy(&w2, slots + i + 4, sizeof(uint64_t));
+    memcpy(&w3, slots + i + 6, sizeof(uint64_t));
+    if ((w0 | w1 | w2 | w3) == 0) {
+      continue;
+    }
+    for (int k = 0; k < 8; k++) {
+      uint32_t raw = CompressedOops::narrow_oop_value(slots[i + k]);
+      if (raw != 0) {
+        HeapWord* addr = reinterpret_cast<HeapWord*>(coop_base + (static_cast<uintptr_t>(raw) << coop_shift));
+        if (CheckCSetOnly && fast_attr_biased[reinterpret_cast<uintptr_t>(addr) >> region_shift] != TinyHeap::AttrInCSet) {
+          continue;
+        }
+        assert(batch_n < TINY_REFARRAY_BATCH_CAP, "batch overflow");
+        batch[batch_n++] = { slots + i + k, addr };
+      }
+    }
+    if (batch_n >= TINY_REFARRAY_BATCH_FLUSH) {
+      flush_adjust_batch(batch, batch_n);
+      batch_n = 0;
+    }
+  }
+#endif
+  for (; i < len; i++) {
+    uint32_t raw = CompressedOops::narrow_oop_value(slots[i]);
+    if (raw != 0) {
+      HeapWord* addr = reinterpret_cast<HeapWord*>(coop_base + (static_cast<uintptr_t>(raw) << coop_shift));
+      assert(heap->is_in_reserved(addr), "oop outside heap: " PTR_FORMAT, p2i(addr));
+      if (CheckCSetOnly && fast_attr_biased[reinterpret_cast<uintptr_t>(addr) >> region_shift] != TinyHeap::AttrInCSet) {
+        continue;
+      }
+      assert(batch_n < TINY_REFARRAY_BATCH_CAP, "batch overflow");
+      batch[batch_n++] = { slots + i, addr };
+    }
+  }
+  if (batch_n > 0) {
+    flush_adjust_batch(batch, batch_n);
+  }
+}
+
+template <bool CheckCSetOnly>
+static inline void swar_adjust_refarray_wide(oop* slots, int len, const TinyHeap* heap) {
+  const uint8_t* const fast_attr_biased = heap->fast_attr_biased();
+  const uint region_shift = heap->region_shift();
+  AdjustSlotEntry<oop> batch[TINY_REFARRAY_BATCH_CAP];
+  int batch_n = 0;
+  int i = 0;
+
+  auto push_wide = [&](int idx) {
+    oop o = RawAccess<>::oop_load(slots + idx);
+    HeapWord* addr = cast_from_oop<HeapWord*>(o);
+    if (CheckCSetOnly && fast_attr_biased[reinterpret_cast<uintptr_t>(addr) >> region_shift] != TinyHeap::AttrInCSet) {
+      return;
+    }
+    assert(batch_n < TINY_REFARRAY_BATCH_CAP, "batch overflow");
+    batch[batch_n++] = { slots + idx, addr };
+  };
+
+  for (; i + 4 <= len; i += 4) {
+    uint64_t w0, w1, w2, w3;
+    memcpy(&w0, slots + i,     sizeof(uint64_t));
+    memcpy(&w1, slots + i + 1, sizeof(uint64_t));
+    memcpy(&w2, slots + i + 2, sizeof(uint64_t));
+    memcpy(&w3, slots + i + 3, sizeof(uint64_t));
+    if ((w0 | w1 | w2 | w3) == 0) {
+      continue;
+    }
+    if (w0 != 0) push_wide(i);
+    if (w1 != 0) push_wide(i + 1);
+    if (w2 != 0) push_wide(i + 2);
+    if (w3 != 0) push_wide(i + 3);
+    if (batch_n >= TINY_REFARRAY_BATCH_FLUSH) {
+      flush_adjust_batch(batch, batch_n);
+      batch_n = 0;
+    }
+  }
+  for (; i < len; i++) {
+    oop o = RawAccess<>::oop_load(slots + i);
+    if (!CompressedOops::is_null(o)) {
+      HeapWord* addr = cast_from_oop<HeapWord*>(o);
+      if (CheckCSetOnly && fast_attr_biased[reinterpret_cast<uintptr_t>(addr) >> region_shift] != TinyHeap::AttrInCSet) {
+        continue;
+      }
+      assert(batch_n < TINY_REFARRAY_BATCH_CAP, "batch overflow");
+      batch[batch_n++] = { slots + i, addr };
+    }
+  }
+  if (batch_n > 0) {
+    flush_adjust_batch(batch, batch_n);
+  }
+}
+
 class TinyAdjustPointerClosure : public BasicOopIterateClosure {
   TinyHeap* _heap;
   bool      _check_cset_only;
@@ -281,9 +997,40 @@ class TinyAdjustPointerClosure : public BasicOopIterateClosure {
     }
   }
 
+  template <bool CheckCSetOnly>
+  inline void adjust_refarray_impl(refArrayOop arr, int len) {
+    if (UseCompressedOops) {
+      narrowOop* slots = reinterpret_cast<narrowOop*>(arr->base());
+#ifdef TINY_HAS_AVX2_TARGET
+      if (len >= TINY_REFARRAY_AVX2_MIN_NARROW && VM_Version::supports_avx2()) {
+        avx2_adjust_refarray_narrow<CheckCSetOnly>(slots, len, _heap);
+        return;
+      }
+#endif
+      sse2_or_swar_adjust_refarray_narrow<CheckCSetOnly>(slots, len, _heap);
+    } else {
+      oop* slots = reinterpret_cast<oop*>(arr->base());
+#ifdef TINY_HAS_AVX2_TARGET
+      if (len >= TINY_REFARRAY_AVX2_MIN_WIDE && VM_Version::supports_avx2()) {
+        avx2_adjust_refarray_wide<CheckCSetOnly>(slots, len, _heap);
+        return;
+      }
+#endif
+      swar_adjust_refarray_wide<CheckCSetOnly>(slots, len, _heap);
+    }
+  }
+
 public:
   TinyAdjustPointerClosure(TinyHeap* heap, bool check_cset_only)
     : _heap(heap), _check_cset_only(check_cset_only) {}
+
+  inline void adjust_refarray(refArrayOop arr, int len) {
+    if (_check_cset_only) {
+      adjust_refarray_impl<true>(arr, len);
+    } else {
+      adjust_refarray_impl<false>(arr, len);
+    }
+  }
 
   ReferenceIterationMode reference_iteration_mode() override { return DO_FIELDS; }
 
@@ -291,14 +1038,28 @@ public:
   void do_oop(narrowOop* p) override { do_oop_work(p); }
 };
 
+static inline void adjust_object_pointers(oop obj, Klass* klass, TinyAdjustPointerClosure* adjust_cl) {
+  if (klass->is_refArray_klass()) {
+    refArrayOop arr = oop_cast<refArrayOop>(obj);
+    int len = arr->length();
+    if (len > 0) {
+      adjust_cl->adjust_refarray(arr, len);
+    }
+    return;
+  }
+  OopIteratorClosureDispatch::oop_oop_iterate(adjust_cl, obj, klass);
+}
+
 void TinyHeap::mark_live_objects(bool clear_soft_refs) {
   if (_pending_bitmap_release) {
     _mark_bitmap->clear_and_release();
+    _scanned_bitmap->clear_and_release();
     _pending_bitmap_release = false;
   }
   HeapWord* low_end = _reserved.start() + ((size_t)_low_frontier << (_region_shift - LogHeapWordSize));
   HeapWord* high_start = _reserved.start() + ((size_t)_high_frontier << (_region_shift - LogHeapWordSize));
   _mark_bitmap->ensure_committed(low_end, high_start);
+  _scanned_bitmap->ensure_committed_low(low_end);
 
   // Reset live counters & cset flags on active regions only (skip freed/OS-returned gaps).
   auto reset_list = [&](const GrowableArrayCHeap<uint32_t, mtGC>& list) {
@@ -310,7 +1071,18 @@ void TinyHeap::mark_live_objects(bool clear_soft_refs) {
   };
   reset_list(_eden_regions);
   reset_list(_survivor_regions);
-  reset_list(_old_regions);
+  for (int i = 0; i < _old_regions.length(); i++) {
+    uint32_t idx = _old_regions.at(i);
+    TinyRegion* r = &_regions[idx];
+    r->set_live_words(0);
+    r->set_in_cset(false);
+    if (r->is_noscan()) {
+      assert(!r->is_archive(), "archive region must not be noscan");
+      assert(_fast_attr[idx] == AttrNotInCSet, "fast_attr leak before mark at idx %u", idx);
+      _fast_attr[idx] = AttrOldNoScan;
+      r->set_has_marked_noscan(false);
+    }
+  }
   reset_list(_humongous_regions);
 
   ClassUnloadingContext unloading_ctx(1 /* num_nmethod_unlink_workers */,
@@ -345,6 +1117,33 @@ void TinyHeap::mark_live_objects(bool clear_soft_refs) {
     ReferenceProcessorPhaseTimes pt(_old_timer, _full_ref_processor->max_num_queues());
     TinyFullRefProcProxyTask task(is_alive, mark_cl, drain_cl);
     _full_ref_processor->process_discovered_references(task, nullptr, pt);
+  }
+
+  // Finalize live_words for noscan Old regions in one sequential bitmap pass and clear AttrOldNoScan.
+  // Must run AFTER ReferenceProcessor (so resurrected referents in noscan Old are counted)
+  // and BEFORE free_completely_dead_regions().
+  for (int i = 0; i < _old_regions.length(); i++) {
+    uint32_t idx = _old_regions.at(i);
+    TinyRegion* r = &_regions[idx];
+    if (r->is_noscan()) {
+      _fast_attr[idx] = AttrNotInCSet;
+      if (r->has_marked_noscan()) {
+        uint32_t live = 0;
+        HeapWord* p = r->bottom();
+        HeapWord* limit = r->top();
+        while (p < limit) {
+          p = _mark_bitmap->get_next_marked_addr(p, limit);
+          if (p >= limit) {
+            break;
+          }
+          size_t sz = cast_to_oop(p)->size();
+          live += (uint32_t)sz;
+          p += sz;
+        }
+        r->set_live_words(live);
+        r->set_has_marked_noscan(false);
+      }
+    }
   }
 
   CodeCache::on_gc_marking_cycle_finish();
@@ -399,6 +1198,7 @@ void TinyHeap::free_completely_dead_regions() {
   _humongous_regions.trunc_to(hw);
   _humongous_bytes = new_hum_bytes;
   _current_old_alloc = nullptr;
+  _current_old_noscan_alloc = nullptr;
 }
 
 static bool has_contiguous_high_span(TinyRegion* regions,
@@ -497,9 +1297,10 @@ static void adjust_and_fill_archive_span(TinyHeap* heap,
     }
     fill_gap(prev_end, p);
     oop obj = cast_to_oop(p);
-    size_t sz = obj->size();
-    if (adjust_cl != nullptr && !obj->is_typeArray()) {
-      obj->oop_iterate(adjust_cl);
+    Klass* klass = obj->klass();
+    size_t sz = obj->size_given_klass(klass);
+    if (adjust_cl != nullptr && !TinyHeap::is_noscan_klass(klass)) {
+      adjust_object_pointers(obj, klass, adjust_cl);
     }
     record_span_offsets(p, p + sz);
     prev_end = p + sz;
@@ -560,12 +1361,15 @@ void TinyHeap::do_emergency_compact(bool mark_already_done, bool clear_soft_refs
   // Phase 2a: Assign compacted destinations for non-archive small objects bottom-up.
   GrowableArrayCHeap<uint32_t, mtGC>  dst_reg_indices(small_live.length() + 1);
   GrowableArrayCHeap<HeapWord*, mtGC> new_small_tops(small_live.length() + 1);
+  GrowableArrayCHeap<bool, mtGC>      dst_all_noscan(small_live.length() + 1);
   uint32_t dst_reg = next_non_archive(dense_prefix_end);
   HeapWord* dst_top = (dst_reg < _low_frontier) ? _regions[dst_reg].bottom() : nullptr;
   bool any_small_live = false;
+  bool cur_dst_noscan = true;
 
   for (int i = 0; i < small_live.length(); i++) {
     TinyRegion* r = &_regions[small_live.at(i)];
+    const bool src_noscan = r->is_noscan();
     HeapWord* p = r->bottom();
     HeapWord* limit = r->top();
     while (p < limit) {
@@ -574,15 +1378,22 @@ void TinyHeap::do_emergency_compact(bool mark_already_done, bool clear_soft_refs
         break;
       }
       oop obj = cast_to_oop(p);
-      size_t sz = obj->size();
+      Klass* klass = obj->klass();
+      size_t sz = obj->size_given_klass(klass);
+      bool obj_noscan = src_noscan || is_noscan_klass(klass);
       any_small_live = true;
 
       if (pointer_delta(_regions[dst_reg].end(), dst_top) < sz) {
         dst_reg_indices.append(dst_reg);
         new_small_tops.append(dst_top);
+        dst_all_noscan.append(cur_dst_noscan);
         dst_reg = next_non_archive(dst_reg + 1);
         assert(dst_reg < _low_frontier, "compaction cannot exceed low_frontier");
         dst_top = _regions[dst_reg].bottom();
+        cur_dst_noscan = true;
+      }
+      if (!obj_noscan) {
+        cur_dst_noscan = false;
       }
 
       HeapWord* new_addr = dst_top;
@@ -601,6 +1412,7 @@ void TinyHeap::do_emergency_compact(bool mark_already_done, bool clear_soft_refs
   if (any_small_live) {
     dst_reg_indices.append(dst_reg);
     new_small_tops.append(dst_top);
+    dst_all_noscan.append(cur_dst_noscan);
   }
 
   // Phase 2b: Assign compacted destinations for humongous spans top-down ending at _num_regions.
@@ -652,6 +1464,10 @@ void TinyHeap::do_emergency_compact(bool mark_already_done, bool clear_soft_refs
       if (r->is_archive()) {
         continue;
       }
+      const bool noscan = r->is_noscan();
+      if (noscan && r->live_words() >= r->used_words()) {
+        continue;
+      }
       HeapWord* prev_end = r->bottom();
       HeapWord* p = r->bottom();
       HeapWord* limit = r->top();
@@ -670,9 +1486,10 @@ void TinyHeap::do_emergency_compact(bool mark_already_done, bool clear_soft_refs
           }
         }
         oop obj = cast_to_oop(p);
-        size_t sz = obj->size();
-        if (!obj->is_typeArray()) {
-          obj->oop_iterate(&adjust_cl);
+        Klass* klass = obj->klass();
+        size_t sz = obj->size_given_klass(klass);
+        if (!noscan && !is_noscan_klass(klass)) {
+          adjust_object_pointers(obj, klass, &adjust_cl);
         }
         prev_end = p + sz;
         p = prev_end;
@@ -685,6 +1502,9 @@ void TinyHeap::do_emergency_compact(bool mark_already_done, bool clear_soft_refs
 
     for (int i = 0; i < small_live.length(); i++) {
       TinyRegion* r = &_regions[small_live.at(i)];
+      if (r->is_noscan()) {
+        continue;
+      }
       HeapWord* p = r->bottom();
       HeapWord* limit = r->top();
       while (p < limit) {
@@ -693,9 +1513,10 @@ void TinyHeap::do_emergency_compact(bool mark_already_done, bool clear_soft_refs
           break;
         }
         oop obj = cast_to_oop(p);
-        size_t sz = obj->size();
-        if (!obj->is_typeArray()) {
-          obj->oop_iterate(&adjust_cl);
+        Klass* klass = obj->klass();
+        size_t sz = obj->size_given_klass(klass);
+        if (!is_noscan_klass(klass)) {
+          adjust_object_pointers(obj, klass, &adjust_cl);
         }
         p += sz;
       }
@@ -703,9 +1524,13 @@ void TinyHeap::do_emergency_compact(bool mark_already_done, bool clear_soft_refs
 
     for (int i = 0; i < hum_live.length(); i++) {
       TinyRegion* sr = &_regions[hum_live.at(i)];
+      if (!sr->fresh_humongous() && !sr->is_objarray_humongous()) {
+        continue;
+      }
       oop obj = cast_to_oop(sr->bottom());
-      if (!obj->is_typeArray()) {
-        obj->oop_iterate(&adjust_cl);
+      Klass* klass = obj->klass();
+      if (!is_noscan_klass(klass)) {
+        adjust_object_pointers(obj, klass, &adjust_cl);
       }
     }
 
@@ -783,6 +1608,8 @@ void TinyHeap::do_emergency_compact(bool mark_already_done, bool clear_soft_refs
     r->set_saved_top(r->top());
     r->set_in_cset(false);
     r->set_live_words(0);
+    r->set_noscan(dst_all_noscan.at(i));
+    r->set_has_marked_noscan(false);
     _card_table->clear_range(r->bottom(), r->end());
 
     // Rebuild BOT entries for compacted Old region.
@@ -796,9 +1623,16 @@ void TinyHeap::do_emergency_compact(bool mark_already_done, bool clear_soft_refs
     _old_regions.append(idx);
   }
   _old_bytes = (size_t)_old_regions.length() * _region_bytes;
-  _current_old_alloc = (dst_reg_indices.length() > 0)
-                       ? &_regions[dst_reg_indices.at(dst_reg_indices.length() - 1)]
-                       : nullptr;
+  _current_old_alloc = nullptr;
+  _current_old_noscan_alloc = nullptr;
+  if (dst_reg_indices.length() > 0) {
+    TinyRegion* last_r = &_regions[dst_reg_indices.at(dst_reg_indices.length() - 1)];
+    if (last_r->is_noscan()) {
+      _current_old_noscan_alloc = last_r;
+    } else {
+      _current_old_alloc = last_r;
+    }
+  }
 
   // Rebuild high-end region descriptors for compacted humongous spans.
   for (uint32_t i = _high_frontier; i < _num_regions; i++) {
@@ -846,17 +1680,24 @@ void TinyHeap::do_emergency_compact(bool mark_already_done, bool clear_soft_refs
 bool TinyHeap::do_old_collection(bool clear_soft_refs,
                                  bool force_compact,
                                  uint32_t needed_humongous_span) {
+  bool cb_escape_hatch = false;
+  if (!force_compact &&
+      is_cpu_circuit_breaker_active() &&
+      _consecutive_low_yield_old_gcs >= 2) {
+    clear_soft_refs = true;
+    force_compact = true;
+    cb_escape_hatch = true;
+    _consecutive_low_yield_old_gcs = 0;
+    log_info(gc, ergo)("TinyGC CPU circuit breaker escape hatch: "
+                       "gc_cpu=%.1f%% >= %u%%, escalating to Tier 2 + clear_soft_refs",
+                       _gc_cpu_ewma_pct, TinyGCCpuCircuitBreakerPercent);
+  }
+
   IsSTWGCActiveMark gc_active_mark;
   SvcGCMarker sgcm(SvcGCMarker::FULL);
   GCIdMark gc_id_mark;
-  GCTraceTime(Info, gc) tm(force_compact ? "Pause Full (Tiny Compact)" : "Pause Old (Tiny Mixed)",
-                           nullptr, gc_cause(), true);
-  TraceMemoryManagerStats tmms(_old_manager, gc_cause(), "end of major GC");
 
   print_before_gc();
-  size_t used_before = used();
-  size_t cap_before = capacity();
-  jlong gc_start_ns = os::javaTimeNanos();
   increment_total_collections(true);
   const bool should_verify = total_collections() >= VerifyGCStartAt;
   if (should_verify && VerifyBeforeGC) {
@@ -864,7 +1705,16 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
     Universe::verify("Before GC");
   }
 
-  gc_prologue();
+  {
+    GCTraceTime(Info, gc) tm(force_compact ? "Pause Full (Tiny Compact)" : "Pause Old (Tiny Mixed)",
+                             nullptr, gc_cause(), true);
+    TraceMemoryManagerStats tmms(_old_manager, gc_cause(), "end of major GC");
+
+    size_t used_before = used();
+    size_t cap_before = capacity();
+    jlong gc_start_ns = os::javaTimeNanos();
+
+    gc_prologue();
   COMPILER2_PRESENT(DerivedPointerTable::clear());
   _old_timer->register_gc_start();
   pre_full_gc_dump(_old_timer);
@@ -898,10 +1748,14 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
 
     const size_t half_reg = _region_words / 2;
     auto worst_case_dst_for = [&](size_t live_words) -> uint32_t {
-      return (uint32_t)(((live_words + half_reg - 1) / half_reg) + 2);
+      return (uint32_t)(((live_words + half_reg - 1) / half_reg) + 3);
     };
 
-    const size_t sparse_word_limit = (_region_words * TinyMixedLiveThresholdPercent) / 100;
+    uint effective_mixed_pct = TinyMixedLiveThresholdPercent;
+    if (is_cpu_circuit_breaker_active() && FLAG_IS_DEFAULT(TinyMixedLiveThresholdPercent)) {
+      effective_mixed_pct = MAX2(effective_mixed_pct, 85u);
+    }
+    const size_t sparse_word_limit = (_region_words * effective_mixed_pct) / 100;
 
     // Promote dense Eden/Survivor regions (>= sparse_word_limit) in-place to Old
     // by filling any dead gaps and populating their BOT, avoiding redundant copying
@@ -910,6 +1764,7 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
       HeapWord* prev_end = r->bottom();
       HeapWord* p = r->bottom();
       HeapWord* limit = r->top();
+      bool all_noscan = true;
       while (p < limit) {
         p = _mark_bitmap->get_next_marked_addr(p, limit);
         if (p >= limit) {
@@ -924,7 +1779,12 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
             f += fsz;
           }
         }
-        size_t sz = cast_to_oop(p)->size();
+        oop obj = cast_to_oop(p);
+        Klass* klass = obj->klass();
+        if (all_noscan && !is_noscan_klass(klass)) {
+          all_noscan = false;
+        }
+        size_t sz = obj->size_given_klass(klass);
         _bot->update_for_block(p, p + sz);
         prev_end = p + sz;
         p = prev_end;
@@ -933,6 +1793,8 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
       r->set_saved_top(prev_end);
       r->set_state(TinyRegion::Old);
       r->set_in_cset(false);
+      r->set_noscan(all_noscan);
+      r->set_has_marked_noscan(false);
       _old_regions.append(r->index());
       _old_bytes += _region_bytes;
     };
@@ -1032,6 +1894,7 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
           r->set_saved_top(r->top());
         }
         _current_old_alloc = nullptr;
+        _current_old_noscan_alloc = nullptr;
 
         // Evacuate all live objects out of evac_set into fresh destination Old regions.
         for (int i = 0; i < evac_set.length(); i++) {
@@ -1046,7 +1909,9 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
             oop obj = cast_to_oop(p);
             Klass* klass = obj->klass();
             size_t sz = obj->size_given_klass(klass);
-            HeapWord* dst = allocate_in_old(sz);
+            HeapWord* dst = is_noscan_klass(klass)
+                            ? allocate_in_old_noscan(sz)
+                            : allocate_in_old(sz);
             guarantee(dst != nullptr, "destination reserve check guarantees space");
             Copy::aligned_disjoint_words(p, dst, sz);
             oop new_obj = cast_to_oop(dst);
@@ -1078,6 +1943,10 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
             if (r->in_cset() || r->is_archive()) {
               continue;
             }
+            const bool noscan = r->is_noscan();
+            if (noscan && r->live_words() >= r->used_words()) {
+              continue;
+            }
             HeapWord* prev_end = r->bottom();
             HeapWord* p = r->bottom();
             HeapWord* limit = r->saved_top();
@@ -1096,9 +1965,10 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
                 }
               }
               oop obj = cast_to_oop(p);
-              size_t sz = obj->size();
-              if (!obj->is_typeArray()) {
-                obj->oop_iterate(&adjust_cl);
+              Klass* klass = obj->klass();
+              size_t sz = obj->size_given_klass(klass);
+              if (!noscan && !is_noscan_klass(klass)) {
+                adjust_object_pointers(obj, klass, &adjust_cl);
               }
               prev_end = p + sz;
               p = prev_end;
@@ -1112,13 +1982,17 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
           // Newly evacuated destination Old regions (100% live from bottom to top).
           for (int i = pre_old_count; i < _old_regions.length(); i++) {
             TinyRegion* r = &_regions[_old_regions.at(i)];
+            if (r->is_noscan()) {
+              continue;
+            }
             HeapWord* p = r->bottom();
             HeapWord* limit = r->top();
             while (p < limit) {
               oop obj = cast_to_oop(p);
-              size_t sz = obj->size();
-              if (!obj->is_typeArray()) {
-                obj->oop_iterate(&adjust_cl);
+              Klass* klass = obj->klass();
+              size_t sz = obj->size_given_klass(klass);
+              if (!is_noscan_klass(klass)) {
+                adjust_object_pointers(obj, klass, &adjust_cl);
               }
               p += sz;
             }
@@ -1131,8 +2005,9 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
               continue;
             }
             oop obj = cast_to_oop(sr->bottom());
-            if (!obj->is_typeArray()) {
-              obj->oop_iterate(&adjust_cl);
+            Klass* klass = obj->klass();
+            if (!is_noscan_klass(klass)) {
+              adjust_object_pointers(obj, klass, &adjust_cl);
             }
           }
 
@@ -1236,8 +2111,20 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
 
   // Eagerly return freed regions outside the warm cushions to OS.
   return_free_regions_to_os(true /* eager_all */);
-  update_old_pacing();
   update_gc_cpu_pacing(gc_start_ns, os::javaTimeNanos());
+  {
+    size_t used_after = used();
+    size_t reclaimed_bytes = (used_before > used_after) ? (used_before - used_after) : 0;
+    size_t low_yield_threshold = MAX2(_region_bytes * 2, (max_capacity() * 3) / 100);
+    if (cb_escape_hatch || clear_soft_refs || gc_cause() == GCCause::_z_proactive) {
+      _consecutive_low_yield_old_gcs = 0;
+    } else if (is_cpu_circuit_breaker_active() && reclaimed_bytes < low_yield_threshold) {
+      _consecutive_low_yield_old_gcs++;
+    } else {
+      _consecutive_low_yield_old_gcs = 0;
+    }
+  }
+  update_old_pacing();
   recompute_pacing();
 
   // If a phase ended and live data dropped sharply, re-enable Survivor aging.
@@ -1263,7 +2150,9 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
                      _old_bytes / K, _humongous_bytes / K, evacuated_regions,
                      _os_returned_regions.load_relaxed());
 
-  gc_epilogue();
+    gc_epilogue();
+  }
+
   print_after_gc();
   if (should_verify && VerifyAfterGC) {
     Universe::verify("After GC");

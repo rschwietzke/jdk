@@ -27,6 +27,7 @@
 
 #include "gc/tiny/tinyHeap.hpp"
 #include "gc/tiny/tiny_globals.hpp"
+#include "oops/instanceKlass.hpp"
 #include "oops/oop.inline.hpp"
 
 inline bool TinyHeap::is_in_reserved(const void* addr) const {
@@ -90,6 +91,14 @@ inline HeapWord* TinyHeap::allocate_in_to_survivor(size_t word_size) {
   return allocate_in_to_survivor_slow(word_size);
 }
 
+inline bool TinyHeap::is_noscan_klass(Klass* k) {
+  if (k->is_typeArray_klass()) {
+    return true;
+  }
+  return k->kind() == Klass::InstanceKlassKind &&
+         InstanceKlass::cast(k)->nonstatic_oop_map_count() == 0;
+}
+
 inline HeapWord* TinyHeap::allocate_in_old(size_t word_size) {
   if (_current_old_alloc != nullptr) {
     HeapWord* res = _current_old_alloc->allocate(word_size);
@@ -99,6 +108,17 @@ inline HeapWord* TinyHeap::allocate_in_old(size_t word_size) {
     }
   }
   return allocate_in_old_slow(word_size);
+}
+
+inline HeapWord* TinyHeap::allocate_in_old_noscan(size_t word_size) {
+  if (_current_old_noscan_alloc != nullptr) {
+    HeapWord* res = _current_old_noscan_alloc->allocate(word_size);
+    if (res != nullptr) {
+      _bot->update_for_block(res, res + word_size);
+      return res;
+    }
+  }
+  return allocate_in_old_noscan_slow(word_size);
 }
 
 #endif // SHARE_GC_TINY_TINYHEAP_INLINE_HPP

@@ -44,6 +44,10 @@
 #include "services/gcNotifier.hpp"
 #include "services/lowMemoryDetector.hpp"
 #include "services/threadIdTable.hpp"
+#if INCLUDE_TINYGC
+#include "gc/shared/gc_globals.hpp"
+#include "gc/tiny/tinyHeap.hpp"
+#endif
 
 JavaThread* ServiceThread::_instance = nullptr;
 JvmtiDeferredEvent* ServiceThread::_jvmti_event = nullptr;
@@ -85,6 +89,7 @@ void ServiceThread::service_thread_entry(JavaThread* jt, TRAPS) {
     bool cldg_cleanup_work = false;
     bool jvmti_tagmap_work = false;
     bool oopmap_cache_work = false;
+    TINYGC_ONLY(bool tiny_idle_work = false;)
     {
       // Need state transition ThreadBlockInVM so that this thread
       // will be handled by safepoint correctly when this thread is
@@ -112,10 +117,15 @@ void ServiceThread::service_thread_entry(JavaThread* jt, TRAPS) {
               (cldg_cleanup_work = ClassLoaderDataGraph::should_clean_metaspaces_and_reset()) |
               (jvmti_tagmap_work = JvmtiTagMap::has_object_free_events_and_reset()) |
               (oopmap_cache_work = OopMapCache::has_cleanup_work())
+              TINYGC_ONLY(| (tiny_idle_work = (UseTinyGC && TinyHeap::heap()->has_idle_reclaim_work())))
              ) == 0) {
         // Wait until notified that there is some work to do or timer expires.
         // Some cleanup requests don't notify the ServiceThread so work needs to be done at periodic intervals.
-        ml.wait(ServiceThreadCleanupInterval);
+        intx wait_ms = ServiceThreadCleanupInterval;
+        TINYGC_ONLY(if (UseTinyGC && TinyIdleReclaimIntervalMs > 0) {
+          wait_ms = MIN2(wait_ms, (intx)MAX2((uintx)100, TinyIdleReclaimIntervalMs / 4));
+        })
+        ml.wait(wait_ms);
       }
 
       if (has_jvmti_events) {
@@ -169,6 +179,8 @@ void ServiceThread::service_thread_entry(JavaThread* jt, TRAPS) {
     if (oopmap_cache_work) {
       OopMapCache::cleanup();
     }
+
+    TINYGC_ONLY(if (tiny_idle_work) { TinyHeap::heap()->do_idle_reclaim(); })
   }
 }
 

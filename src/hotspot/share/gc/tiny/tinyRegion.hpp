@@ -122,6 +122,8 @@ private:
   bool             _is_objarray_humongous; // Cached !obj->is_typeArray() for StartsHumongous
   bool             _os_returned;        // True if MADV_DONTNEED already issued
   bool             _is_archive;         // Part of loaded CDS archived heap prefix
+  bool             _is_noscan;          // Old region containing exclusively pointer-free objects
+  bool             _has_marked_noscan;  // At least one object marked in this noscan region during Old mark
 
 public:
   void init(uint32_t index, HeapWord* bottom, HeapWord* end) {
@@ -143,6 +145,8 @@ public:
     _is_objarray_humongous = false;
     _os_returned = false;
     _is_archive = false;
+    _is_noscan = false;
+    _has_marked_noscan = false;
   }
 
   HeapWord* bottom() const       { return _bottom; }
@@ -209,6 +213,12 @@ public:
   bool is_archive() const                { return _is_archive; }
   void set_archive(bool v)               { _is_archive = v; }
 
+  bool is_noscan() const                 { return _is_noscan; }
+  void set_noscan(bool v)                { _is_noscan = v; }
+
+  bool has_marked_noscan() const         { return _has_marked_noscan; }
+  void set_has_marked_noscan(bool v)     { _has_marked_noscan = v; }
+
   uint32_t first_obj_offset() const      { return _first_obj_offset; }
   void set_first_obj_offset(uint32_t w)  { _first_obj_offset = w; }
   HeapWord* parse_start() const          { return _bottom + _first_obj_offset; }
@@ -258,7 +268,11 @@ public:
     _fresh_humongous = false;
     _is_objarray_humongous = false;
     _is_archive = false;
+    _is_noscan = false;
+    _has_marked_noscan = false;
   }
 };
+
+static_assert(sizeof(TinyRegion) <= 64, "TinyRegion must fit in a single 64-byte cache line");
 
 #endif // SHARE_GC_TINY_TINYREGION_HPP

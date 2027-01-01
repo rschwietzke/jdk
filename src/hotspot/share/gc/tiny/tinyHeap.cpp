@@ -137,6 +137,7 @@ TinyHeap::TinyHeap()
     _fast_attr_biased(nullptr),
     _current_eden(nullptr),
     _current_old_alloc(nullptr),
+    _current_old_noscan_alloc(nullptr),
     _current_survivor_alloc(nullptr),
     _young_pre_old_alloc(nullptr),
     _young_surv_scan_idx(0),
@@ -169,6 +170,14 @@ TinyHeap::TinyHeap()
     _gc_cpu_ewma_pct(0.0),
     _adaptive_eden_extra_bytes(0),
     _young_surv_pct_ewma(25.0),
+    _consecutive_low_yield_old_gcs(0),
+    _idle_last_activity_ns(0),
+    _idle_last_gc_count(0),
+    _idle_last_young_alloc_bytes(0),
+    _idle_last_eden(nullptr),
+    _idle_last_eden_top(nullptr),
+    _idle_hysteresis_flushed(false),
+    _idle_reclaimed_since_alloc(false),
     _age_table(false /* global */),
     _tenuring_threshold(TinyMaxTenuringThreshold),
     _to_survivor_region_limit(2),
@@ -176,6 +185,7 @@ TinyHeap::TinyHeap()
     _card_table(nullptr),
     _bot(nullptr),
     _mark_bitmap(nullptr),
+    _scanned_bitmap(nullptr),
     _young_ref_processor(nullptr),
     _full_ref_processor(nullptr),
     _young_manager(new GCMemoryManager("Tiny Young")),
@@ -247,10 +257,14 @@ jint TinyHeap::initialize() {
   _mark_bitmap = new TinyMarkBitMap(_reserved);
   _mark_bitmap->initialize();
 
+  _scanned_bitmap = new TinyMarkBitMap(_reserved);
+  _scanned_bitmap->initialize();
+
   FullGCForwarding::initialize(_reserved);
 
-  // Keep TLAB filler objects below humongous threshold.
-  _filler_array_max_size = _humongous_threshold_words;
+  // Match G1: allow a single filler array up to one full region so whole-region
+  // TLAB retirement never violates fill_with_object_impl's filler_array_max_size assert.
+  _filler_array_max_size = _region_words;
 
   // Initial live-set-driven soft pacing before first GC.
   _soft_target_bytes = MIN2(MAX2(TinyMinSoftTargetBytes, (size_t)(4 * M)), max_capacity());
@@ -261,7 +275,7 @@ jint TinyHeap::initialize() {
   _young_budget_bytes = MIN2(MAX2(init_young, (size_t)(4 * M)), max_capacity() / 2);
 
   GCInitLogger::print();
-  log_info(gc, init)("TinyGC: region=%zuK, humongous>=%zuK, virtual_max=%zuM, soft_floor=%zuM, headroom=%u%%, cushion=%u/%u regions, GCTimeRatio=%u (<=%.1f%%)",
+  log_info(gc, init)("TinyGC: region=%zuK, humongous>=%zuK, virtual_max=%zuM, soft_floor=%zuM, headroom=%u%%, cushion=%u/%u regions, GCTimeRatio=%u (<=%.1f%%), cb=%u%%, idle=%zums",
                      _region_bytes / K,
                      (_humongous_threshold_words * HeapWordSize) / K,
                      max_capacity() / M,
@@ -270,7 +284,9 @@ jint TinyHeap::initialize() {
                      TinyEdenCushionRegions,
                      TinyHumongousCushionRegions,
                      GCTimeRatio,
-                     100.0 / (1.0 + (double)GCTimeRatio));
+                     100.0 / (1.0 + (double)GCTimeRatio),
+                     TinyGCCpuCircuitBreakerPercent,
+                     TinyIdleReclaimIntervalMs);
 
   return JNI_OK;
 }
@@ -454,6 +470,8 @@ TinyRegion* TinyHeap::allocate_low_region(TinyRegion::State new_state) {
   candidate->set_saved_top(candidate->bottom());
   candidate->set_live_words(0);
   candidate->set_in_cset(false);
+  candidate->set_noscan(false);
+  candidate->set_has_marked_noscan(false);
   candidate->reset_free_idle_gcs();
   candidate->set_state(new_state);
 
@@ -788,6 +806,21 @@ HeapWord* TinyHeap::allocate_in_old_slow(size_t word_size) {
   return res;
 }
 
+HeapWord* TinyHeap::allocate_in_old_noscan_slow(size_t word_size) {
+  TinyRegion* r = allocate_low_region(TinyRegion::Old);
+  if (r == nullptr) {
+    // One-way invariant: regular Old may hold noscan objects when no new region is free.
+    return allocate_in_old(word_size);
+  }
+  r->set_noscan(true);
+  _current_old_noscan_alloc = r;
+  _old_bytes += _region_bytes;
+  HeapWord* res = r->allocate(word_size);
+  assert(res != nullptr, "fresh noscan Old region must fit small object");
+  _bot->update_for_block(res, res + word_size);
+  return res;
+}
+
 void TinyHeap::free_region(TinyRegion* r) {
   r->reset_to_free();
   if (r->index() < _low_frontier && r->index() < _low_free_hint) {
@@ -889,6 +922,7 @@ void TinyHeap::drain_pending_os_returns() {
 
   if (release_bitmap) {
     _mark_bitmap->clear_and_release();
+    _scanned_bitmap->clear_and_release();
   }
 
 #ifdef LINUX
@@ -1017,14 +1051,230 @@ void TinyHeap::return_free_regions_to_os(bool eager_all) {
 #endif
 }
 
+bool TinyHeap::flush_idle_free_regions_to_os(bool flush_cushions) {
+  if (!TinyReturnMemoryToOS) {
+    return false;
+  }
+#ifdef LINUX
+  bool queued = false;
+  {
+    MutexLocker ml(Heap_lock);
+    if (CollectedHeap::is_shutting_down()) {
+      return false;
+    }
+    MutexLocker pl(_pending_os_returns_lock, Mutex::_no_safepoint_check_flag);
+    uint32_t batches_added = 0;
+    uint32_t batch_start = UINT32_MAX;
+    uint32_t batch_len = 0;
+
+    auto flush_batch = [&]() {
+      if (batch_len == 0) {
+        return;
+      }
+      for (uint32_t k = 0; k < batch_len; k++) {
+        TinyRegion* r = &_regions[batch_start + k];
+        r->release_set_state(TinyRegion::PendingReturn);
+      }
+      _pending_os_returns.append(PendingReturnBatch{ batch_start, batch_len });
+      batches_added++;
+      batch_start = UINT32_MAX;
+      batch_len = 0;
+    };
+
+    // Low end [0, _low_frontier): keep cushion (or <= 2 warm regions when flushing cushions).
+    uint32_t low_keep = flush_cushions
+                        ? MIN2((uint32_t)2, (uint32_t)TinyEdenCushionRegions)
+                        : (uint32_t)TinyEdenCushionRegions;
+    uint32_t kept_low = 0;
+    for (uint32_t i = 0; i < _low_frontier; i++) {
+      TinyRegion* r = &_regions[i];
+      if (r->is_free() && !r->os_returned()) {
+        if (kept_low < low_keep) {
+          kept_low++;
+          flush_batch();
+        } else {
+          if (batch_len == 0) {
+            batch_start = i;
+          }
+          batch_len++;
+        }
+      } else {
+        flush_batch();
+      }
+    }
+    flush_batch();
+
+    // High end [_high_frontier, _num_regions): keep highest-index cushion (or 0 when flushing cushions).
+    uint32_t high_keep = flush_cushions ? 0u : (uint32_t)TinyHumongousCushionRegions;
+    uint32_t high_cutoff = _num_regions;
+    if (high_keep > 0) {
+      uint32_t kept_high = 0;
+      for (int64_t i = (int64_t)_num_regions - 1; i >= (int64_t)_high_frontier; i--) {
+        TinyRegion* r = &_regions[i];
+        if (r->is_free() && !r->os_returned()) {
+          kept_high++;
+          if (kept_high == high_keep) {
+            high_cutoff = (uint32_t)i;
+            break;
+          }
+        }
+      }
+      if (kept_high < high_keep) {
+        high_cutoff = _high_frontier;
+      }
+    }
+    for (uint32_t i = _high_frontier; i < high_cutoff; i++) {
+      TinyRegion* r = &_regions[i];
+      if (r->is_free() && !r->os_returned()) {
+        if (batch_len == 0) {
+          batch_start = i;
+        }
+        batch_len++;
+      } else {
+        flush_batch();
+      }
+    }
+    flush_batch();
+
+    queued = (batches_added > 0) || _pending_bitmap_release;
+  }
+  return queued;
+#else
+  return false;
+#endif
+}
+
+bool TinyHeap::has_idle_reclaim_work() {
+  if (TinyIdleReclaimIntervalMs == 0 || !is_init_completed()) {
+    return false;
+  }
+  jlong now_ns = os::javaTimeNanos();
+  uint gc_count = total_collections();
+  size_t young_alloc = _young_allocated_bytes.load_relaxed();
+  TinyRegion* cur_eden = _current_eden.load_acquire();
+  HeapWord* cur_eden_top = (cur_eden != nullptr) ? cur_eden->top() : nullptr;
+
+  if (_idle_last_activity_ns == 0 ||
+      gc_count != _idle_last_gc_count ||
+      young_alloc != _idle_last_young_alloc_bytes ||
+      cur_eden != _idle_last_eden ||
+      cur_eden_top != _idle_last_eden_top) {
+    _idle_last_activity_ns = now_ns;
+    _idle_last_gc_count = gc_count;
+    _idle_last_young_alloc_bytes = young_alloc;
+    _idle_last_eden = cur_eden;
+    _idle_last_eden_top = cur_eden_top;
+    _idle_hysteresis_flushed = false;
+    _idle_reclaimed_since_alloc = false;
+    return false;
+  }
+
+  if (_idle_reclaimed_since_alloc) {
+    return false;
+  }
+
+  jlong last_event_ns = MAX2(_idle_last_activity_ns, _last_gc_end_ns.load_relaxed());
+  if (now_ns <= last_event_ns) {
+    return false;
+  }
+  jlong idle_ns = now_ns - last_event_ns;
+  jlong interval_ns = (jlong)TinyIdleReclaimIntervalMs * 1000000LL;
+  return (!_idle_hysteresis_flushed && idle_ns >= interval_ns / 2) ||
+         (idle_ns >= interval_ns);
+}
+
+void TinyHeap::do_idle_reclaim() {
+  if (TinyIdleReclaimIntervalMs == 0 || !is_init_completed()) {
+    return;
+  }
+  jlong now_ns = os::javaTimeNanos();
+  jlong last_event_ns = MAX2(_idle_last_activity_ns, _last_gc_end_ns.load_relaxed());
+  if (now_ns <= last_event_ns) {
+    return;
+  }
+  jlong idle_ns = now_ns - last_event_ns;
+  jlong interval_ns = (jlong)TinyIdleReclaimIntervalMs * 1000000LL;
+
+  // Step A: Zero-safepoint hysteresis flush at half-interval.
+  if (idle_ns >= interval_ns / 2 && !_idle_hysteresis_flushed) {
+    if (flush_idle_free_regions_to_os(false /* flush_cushions */)) {
+      drain_pending_os_returns();
+    }
+    _idle_hysteresis_flushed = true;
+    if (idle_ns < interval_ns) {
+      return;
+    }
+  }
+
+  // Step B: One-shot idle GC + full cushion uncommit at full interval.
+  if (idle_ns >= interval_ns && !_idle_reclaimed_since_alloc) {
+    bool need_idle_gc = false;
+    {
+      MutexLocker ml(Heap_lock);
+      if (CollectedHeap::is_shutting_down()) {
+        return;
+      }
+      size_t archive_bytes = (size_t)_archive_region_count * _region_bytes;
+      size_t non_archive_used = (used() > archive_bytes) ? (used() - archive_bytes) : 0;
+      size_t young_used = _eden_bytes + _survivor_bytes + _young_humongous_bytes;
+      need_idle_gc = !GCLocker::is_active() &&
+                     (non_archive_used > TinyMinSoftTargetBytes || young_used > _region_bytes * 4);
+    }
+
+    if (need_idle_gc) {
+      log_info(gc, ergo)("TinyGC idle reclamation: triggering one-shot idle collection after %zums idle",
+                         (size_t)(idle_ns / 1000000LL));
+      collect(GCCause::_z_proactive);
+    }
+
+    if (flush_idle_free_regions_to_os(true /* flush_cushions */)) {
+      drain_pending_os_returns();
+    }
+
+    // Re-snapshot post-reclaim state so ServiceThread stays at 0 idle CPU until new allocation.
+    _idle_last_gc_count = total_collections();
+    _idle_last_young_alloc_bytes = _young_allocated_bytes.load_relaxed();
+    TinyRegion* cur_eden = _current_eden.load_acquire();
+    _idle_last_eden = cur_eden;
+    _idle_last_eden_top = (cur_eden != nullptr) ? cur_eden->top() : nullptr;
+    _idle_hysteresis_flushed = true;
+    _idle_reclaimed_since_alloc = true;
+  }
+}
+
+bool TinyHeap::is_tight_heap() const {
+  return FLAG_IS_CMDLINE(MaxHeapSize) || used() >= (max_capacity() * 75) / 100;
+}
+
+bool TinyHeap::is_cpu_circuit_breaker_active() const {
+  return TinyGCCpuCircuitBreakerPercent > 0 &&
+         _gc_cpu_ewma_pct >= (double)TinyGCCpuCircuitBreakerPercent &&
+         is_tight_heap();
+}
+
 void TinyHeap::update_gc_cpu_pacing(jlong gc_start_ns, jlong gc_end_ns) {
+  if (gc_cause() == GCCause::_z_proactive) {
+    _adaptive_eden_extra_bytes = 0;
+    _gc_cpu_ewma_pct *= 0.25;
+    _consecutive_low_yield_old_gcs = 0;
+    _last_gc_end_ns.store_relaxed(gc_end_ns);
+    return;
+  }
+  jlong prev_end_ns = _last_gc_end_ns.load_relaxed();
   if (gc_end_ns <= gc_start_ns) {
-    _last_gc_end_ns = gc_end_ns;
+    _last_gc_end_ns.store_relaxed(gc_end_ns);
     return;
   }
   jlong pause_ns = gc_end_ns - gc_start_ns;
-  if (_last_gc_end_ns > 0 && gc_end_ns > _last_gc_end_ns) {
-    jlong interval_ns = MAX2(pause_ns, gc_end_ns - _last_gc_end_ns);
+  if (prev_end_ns > 0 && gc_end_ns > prev_end_ns) {
+    jlong interval_ns = MAX2(pause_ns, gc_end_ns - prev_end_ns);
+    const jlong idle_gap_ns = (jlong)5000 * 1000000LL; // 5s idle gap
+    if (interval_ns > idle_gap_ns) {
+      _adaptive_eden_extra_bytes = 0;
+      _gc_cpu_ewma_pct *= 0.25;
+      _consecutive_low_yield_old_gcs = 0;
+    }
+
     double sample_pct = (100.0 * (double)pause_ns) / (double)interval_ns;
     _gc_cpu_ewma_pct = (_gc_cpu_ewma_pct == 0.0)
                        ? sample_pct
@@ -1056,7 +1306,7 @@ void TinyHeap::update_gc_cpu_pacing(jlong gc_start_ns, jlong gc_end_ns) {
       }
     }
   }
-  _last_gc_end_ns = gc_end_ns;
+  _last_gc_end_ns.store_relaxed(gc_end_ns);
 }
 
 void TinyHeap::recompute_pacing() {
@@ -1097,7 +1347,11 @@ void TinyHeap::recompute_pacing() {
   if (max_capacity() > live) {
     size_t max_safe_young = MAX2(_region_bytes,
                                  ((max_capacity() - live) * effective_young_pct) / 100);
-    young_budget = MIN2(young_budget, max_safe_young);
+    if (is_cpu_circuit_breaker_active()) {
+      young_budget = max_safe_young;
+    } else {
+      young_budget = MIN2(young_budget, max_safe_young);
+    }
   } else {
     young_budget = _region_bytes;
   }
@@ -1115,14 +1369,21 @@ void TinyHeap::update_old_pacing() {
   size_t trigger = true_tenured_live + compute_tapered_headroom(true_tenured_live);
   trigger = MAX2(trigger, TinyMinSoftTargetBytes * 2);
 
-  size_t cap_limit = (max_capacity() * 85) / 100;
+  const bool breaker = is_cpu_circuit_breaker_active();
+  size_t cap_limit = (max_capacity() * (breaker ? 93 : 85)) / 100;
   if (true_tenured_live < cap_limit) {
     trigger = MIN2(trigger, cap_limit);
+    if (breaker) {
+      size_t rem = (max_capacity() > true_tenured_live) ? (max_capacity() - true_tenured_live) : 0;
+      size_t stretched = MIN2(cap_limit, true_tenured_live + MAX2((rem * 3) / 4, (size_t)(4 * M)));
+      trigger = MAX2(trigger, stretched);
+    }
   } else {
-    // Near-full tight -Xmx: allow at least half the remaining headroom (or 4 MB)
-    // of tenured growth before triggering another Old GC.
+    // Near-full tight -Xmx: allow at least half (or 3/4 under circuit breaker)
+    // of remaining headroom (or 4 MB) of tenured growth before another Old GC.
     size_t rem = (max_capacity() > true_tenured_live) ? (max_capacity() - true_tenured_live) : 0;
-    trigger = MIN2(max_capacity(), true_tenured_live + MAX2(rem / 2, (size_t)(4 * M)));
+    size_t grow = breaker ? ((rem * 3) / 4) : (rem / 2);
+    trigger = MIN2(max_capacity(), true_tenured_live + MAX2(grow, (size_t)(4 * M)));
   }
   _old_gc_trigger_bytes = trigger;
 }
@@ -1135,7 +1396,8 @@ bool TinyHeap::should_trigger_old_gc() const {
     return true;
   }
   // Safety net only when tenured itself grew materially near MaxHeapSize.
-  if (tenured >= (max_capacity() * 92) / 100 &&
+  size_t safety_pct = is_cpu_circuit_breaker_active() ? 95 : 92;
+  if (tenured >= (max_capacity() * safety_pct) / 100 &&
       tenured > _last_old_live_bytes + (2 * M)) {
     return true;
   }
@@ -1485,6 +1747,11 @@ void TinyHeap::verify(VerifyOption option) {
     const TinyRegion& r = _regions[i];
     guarantee(!r.is_humongous() && !r.is_uncommitted() && !r.is_to_survivor(),
               "Invalid region state %u in low half at idx %u", (uint)r.state(), i);
+    guarantee(_fast_attr[i] == AttrNotInCSet,
+              "Leaked fast_attr %u at low idx %u", (uint)_fast_attr[i], i);
+    guarantee(!r.is_noscan() || (r.is_old() && !r.is_archive()),
+              "Invalid noscan flag on low idx %u (state=%u, archive=%d)",
+              i, (uint)r.state(), r.is_archive());
   }
   for (uint32_t i = _low_frontier; i < _high_frontier; i++) {
     guarantee(_regions[i].is_uncommitted(),
@@ -1494,6 +1761,21 @@ void TinyHeap::verify(VerifyOption option) {
     const TinyRegion& r = _regions[i];
     guarantee(r.is_free() || r.is_pending_return() || r.is_humongous(),
               "Non-humongous state %u in high half at idx %u", (uint)r.state(), i);
+    guarantee(_fast_attr[i] == AttrNotInCSet,
+              "Leaked fast_attr %u at high idx %u", (uint)_fast_attr[i], i);
+    guarantee(!r.is_noscan(),
+              "Invalid noscan flag on high idx %u", i);
+  }
+
+  if (_current_old_alloc != nullptr) {
+    guarantee(_current_old_alloc->is_old() && !_current_old_alloc->is_noscan() &&
+              !_current_old_alloc->is_archive(),
+              "Invalid _current_old_alloc region %u", _current_old_alloc->index());
+  }
+  if (_current_old_noscan_alloc != nullptr) {
+    guarantee(_current_old_noscan_alloc->is_old() && _current_old_noscan_alloc->is_noscan() &&
+              !_current_old_noscan_alloc->is_archive(),
+              "Invalid _current_old_noscan_alloc region %u", _current_old_noscan_alloc->index());
   }
 
   guarantee(_eden_bytes == (size_t)_eden_regions.length() * _region_bytes, "Eden byte accounting mismatch");
@@ -1515,14 +1797,23 @@ void TinyHeap::verify(VerifyOption option) {
       while (p < t) {
         oop obj = cast_to_oop(p);
         guarantee(oopDesc::is_oop(obj), "Invalid oop " PTR_FORMAT " in region %u", p2i(obj), idx);
-        size_t sz = obj->size();
+        Klass* klass = obj->klass();
+        const bool noscan_obj = is_noscan_klass(klass);
+        if (r->is_noscan()) {
+          guarantee(noscan_obj,
+                    "Verify failed: non-noscan object " PTR_FORMAT " (klass=" PTR_FORMAT ") in noscan Old region %u",
+                    p2i(obj), p2i(klass), idx);
+        }
+        size_t sz = obj->size_given_klass(klass);
         HeapWord* limit = r->is_archive() ? _archive_end : t;
         guarantee(p + sz <= limit, "Object " PTR_FORMAT " (sz=%zu) overflows region %u top " PTR_FORMAT,
                   p2i(obj), sz, idx, p2i(limit));
-        TinyVerifyOopClosure vcl(this, r, obj,
-                                 is_old_gen && check_old_to_young_cards,
-                                 false /* imprecise_humongous_card */);
-        obj->oop_iterate(&vcl);
+        if (!noscan_obj) {
+          TinyVerifyOopClosure vcl(this, r, obj,
+                                   is_old_gen && check_old_to_young_cards,
+                                   false /* imprecise_humongous_card */);
+          OopIteratorClosureDispatch::oop_oop_iterate(&vcl, obj, klass);
+        }
         p += sz;
       }
     }

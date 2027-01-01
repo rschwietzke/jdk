@@ -549,6 +549,9 @@ void TinyHeap::scan_dirty_old_and_humongous_cards() {
   int pre_old_count = _old_regions.length();
   for (int i = 0; i < pre_old_count; i++) {
     TinyRegion* r = &_regions[_old_regions.at(i)];
+    if (r->is_noscan()) {
+      continue;
+    }
     scan_dirty_cards_in_old_region(r, r->saved_top());
   }
 
@@ -611,6 +614,10 @@ void TinyHeap::scan_evacuated_objs() {
 
     while (_young_old_scan_idx < _old_regions.length()) {
       TinyRegion* r = &_regions[_old_regions.at(_young_old_scan_idx)];
+      if (r->is_noscan()) {
+        _young_old_scan_idx++;
+        continue;
+      }
       if (scan_region(r, old_cl)) {
         progress = true;
       }
@@ -670,7 +677,7 @@ oop TinyHeap::copy_to_survivor_or_old(oop old_obj, bool& dst_is_young) {
   }
 
   if (dst == nullptr) {
-    dst = allocate_in_old(s);
+    dst = is_noscan_klass(klass) ? allocate_in_old_noscan(s) : allocate_in_old(s);
     if (dst == nullptr) {
       handle_promotion_failure(old_obj);
       dst_is_young = true;
@@ -726,13 +733,8 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
   IsSTWGCActiveMark gc_active_mark;
   SvcGCMarker sgcm(SvcGCMarker::MINOR);
   GCIdMark gc_id_mark;
-  GCTraceTime(Info, gc) tm("Pause Young (Tiny)", nullptr, gc_cause(), true);
-  TraceMemoryManagerStats tmms(_young_manager, gc_cause(), "end of minor GC");
 
   print_before_gc();
-  size_t used_before = used();
-  size_t cap_before = capacity();
-  jlong gc_start_ns = os::javaTimeNanos();
   increment_total_collections(false);
   const bool should_verify = total_collections() >= VerifyGCStartAt;
   if (should_verify && VerifyBeforeGC) {
@@ -740,7 +742,15 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
     Universe::verify("Before GC");
   }
 
-  gc_prologue();
+  {
+    GCTraceTime(Info, gc) tm("Pause Young (Tiny)", nullptr, gc_cause(), true);
+    TraceMemoryManagerStats tmms(_young_manager, gc_cause(), "end of minor GC");
+
+    size_t used_before = used();
+    size_t cap_before = capacity();
+    jlong gc_start_ns = os::javaTimeNanos();
+
+    gc_prologue();
   COMPILER2_PRESENT(DerivedPointerTable::clear());
 
   _young_timer->register_gc_start();
@@ -975,7 +985,7 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
       if (surv_pct > _young_surv_pct_ewma) {
         _young_surv_pct_ewma = surv_pct;
       } else {
-        _young_surv_pct_ewma = 0.80 * _young_surv_pct_ewma + 0.20 * surv_pct;
+        _young_surv_pct_ewma = 0.65 * _young_surv_pct_ewma + 0.35 * surv_pct;
       }
     }
 
@@ -1012,7 +1022,9 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
                      _old_bytes / K, _humongous_bytes / K, eager_reclaimed_humongous,
                      _os_returned_regions.load_relaxed());
 
-  gc_epilogue();
+    gc_epilogue();
+  }
+
   print_after_gc();
   if (!_promotion_failed && should_verify && VerifyAfterGC) {
     Universe::verify("After GC");
