@@ -230,7 +230,7 @@ public final class ImageReader implements AutoCloseable {
         // There are >30,000 nodes in a complete jimage tree, and even relatively
         // common tasks (e.g. starting up javac) load somewhere in the region of
         // 1000 classes. Thus, an initial capacity of 2000 is a reasonable guess.
-        private static final int INITIAL_NODE_CACHE_CAPACITY = 2000;
+        private static final int INITIAL_NODE_CACHE_CAPACITY = 256;
 
         static final class ReaderKey {
             private final Path imagePath;

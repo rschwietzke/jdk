@@ -49,7 +49,7 @@ public class Util {
     // -- Caches --
 
     // The number of temp buffers in our pool
-    private static final int TEMP_BUF_POOL_SIZE = IOUtil.IOV_MAX;
+    private static final int TEMP_BUF_POOL_SIZE = Math.min(IOUtil.IOV_MAX, 16);
 
     // The max size allowed for a cached temp buffer, in bytes
     private static final long MAX_CACHED_BUFFER_SIZE = getMaxCachedBufferSize();
@@ -71,7 +71,7 @@ public class Util {
 
     /**
      * Returns the max size allowed for a cached temp buffers, in
-     * bytes. It defaults to Long.MAX_VALUE. It can be set with the
+     * bytes. It defaults to 64 KiB. It can be set with the
      * jdk.nio.maxCachedBufferSize property. Even though
      * ByteBuffer.capacity() returns an int, we're using a long here
      * for potential future-proofing.
@@ -90,7 +90,7 @@ public class Util {
                 // if the string is not well formed, ignore the system property
             }
         }
-        return Long.MAX_VALUE;
+        return 64 * 1024L;
     }
 
     /**

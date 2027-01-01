@@ -86,10 +86,12 @@ const char* Arena::tag_desc[] = {
 class ChunkPool {
   // Our four static pools
   static constexpr int _num_pools = 4;
+  static constexpr size_t _max_cached_chunks = 8;
   static ChunkPool _pools[_num_pools];
 
   Chunk*       _first;
   const size_t _size;         // (inner payload) size of the chunks this pool serves
+  size_t       _count;
 
   // Returns null if pool is empty.
   Chunk* take_from_pool() {
@@ -97,14 +99,20 @@ class ChunkPool {
     Chunk* c = _first;
     if (_first != nullptr) {
       _first = _first->next();
+      _count--;
     }
     return c;
   }
   void return_to_pool(Chunk* chunk) {
     assert(chunk->length() == _size, "wrong pool for this chunk");
     ChunkPoolLocker lock;
+    if (_count >= _max_cached_chunks) {
+      os::free(chunk);
+      return;
+    }
     chunk->set_next(_first);
     _first = chunk;
+    _count++;
   }
 
   // Clear this pool of all contained chunks
@@ -120,6 +128,7 @@ class ChunkPool {
       cur = next;
     }
     _first = nullptr;
+    _count = 0;
   }
 
   // Given a (inner payload) size, return the pool responsible for it, or null if the size is non-standard
@@ -133,7 +142,7 @@ class ChunkPool {
   }
 
 public:
-  ChunkPool(size_t size) : _first(nullptr), _size(size) {}
+  ChunkPool(size_t size) : _first(nullptr), _size(size), _count(0) {}
 
   static void clean() {
     NativeHeapTrimmer::SuspendMark sm("chunk pool cleaner");

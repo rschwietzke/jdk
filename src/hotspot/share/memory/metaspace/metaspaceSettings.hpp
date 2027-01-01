@@ -35,7 +35,7 @@ namespace metaspace {
 class Settings : public AllStatic {
 
   // Granularity, in bytes, metaspace is committed with.
-  static constexpr size_t _commit_granule_bytes = 64 * K;
+  static constexpr size_t _commit_granule_bytes = 16 * K;
 
   // Granularity, in words, metaspace is committed with.
   static constexpr size_t _commit_granule_words = _commit_granule_bytes / BytesPerWord;

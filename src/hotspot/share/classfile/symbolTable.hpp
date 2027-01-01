@@ -106,7 +106,7 @@ public:
   enum {
     symbol_alloc_batch_size = 8,
     // Pick initial size based on java -version size measurements
-    symbol_alloc_arena_size = 360*K // TODO (revisit)
+    symbol_alloc_arena_size = 64*K // TODO (revisit)
   };
 
   static void create_table();

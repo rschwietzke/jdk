@@ -171,11 +171,14 @@ void CompressedKlassPointers::calc_lowest_highest_narrow_klass_id() {
 // set this encoding scheme. Used by CDS at runtime to re-instate the scheme used to pre-compute klass ids for
 // archived heap objects.
 void CompressedKlassPointers::initialize_for_given_encoding(address addr, size_t len, address requested_base, int requested_shift) {
-  if (len > max_klass_range_size()) {
+  const size_t max_len = MIN2(max_klass_range_size(),
+                              LP64_ONLY((size_t)nth_bit(narrow_klass_pointer_bits() + requested_shift))
+                              NOT_LP64(max_klass_range_size()));
+  if (len > max_len) {
     stringStream ss;
     ss.print("Class space size and CDS archive size combined (%zu) "
-             "exceed the maximum possible size (%zu)",
-             len, max_klass_range_size());
+             "exceed the maximum possible size (%zu) for narrow klass shift %d",
+             len, max_len, requested_shift);
     vm_exit_during_initialization(ss.base());
   }
 

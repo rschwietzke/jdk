@@ -1104,7 +1104,7 @@ int ArchiveBuilder::precomputed_narrow_klass_shift() {
   //
   // Note that all of this may change in the future, if we decide to correct the pre-calculated
   // narrow Klass IDs at archive load time.
-  return UseCompactObjectHeaders ?  CompressedKlassPointers::max_shift() : 0;
+  return UseCompactObjectHeaders ? 7 : 0;
 }
 
 void ArchiveBuilder::relocate_to_requested() {

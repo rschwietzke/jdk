@@ -134,7 +134,7 @@ public abstract class ZoneRulesProvider {
     /**
      * The lookup from zone ID to provider.
      */
-    private static final ConcurrentMap<String, ZoneRulesProvider> ZONES = new ConcurrentHashMap<>(512, 0.75f, 2);
+    private static final ConcurrentMap<String, ZoneRulesProvider> ZONES = new ConcurrentHashMap<>(32, 0.75f, 2);
 
     /**
      * The zone ID data

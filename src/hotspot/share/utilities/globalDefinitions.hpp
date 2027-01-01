@@ -1052,8 +1052,8 @@ const juint    badRegWordVal      = 0xDEADDA7A;             // value used to zap
 #define       badAddress        ((address)::badAddressVal)
 #define       badHeapWord       (::badHeapWordVal)
 
-// Default TaskQueue size is 16K (32-bit) or 128K (64-bit)
-const uint TASKQUEUE_SIZE = (NOT_LP64(1<<14) LP64_ONLY(1<<17));
+// Default TaskQueue size is 16K
+const uint TASKQUEUE_SIZE = (1<<14);
 
 //----------------------------------------------------------------------------------------------------
 // Utility functions for bitfield manipulations

@@ -453,7 +453,7 @@ public abstract class ClassValue<T> {
          *  It would be pointless to make this much smaller than the Class and ClassValueMap objects themselves.
          *  Must be a power of 2.
          */
-        private static final int INITIAL_ENTRIES = 32;
+        private static final int INITIAL_ENTRIES = 8;
 
         /** Build a backing map for ClassValues.
          *  Also, create an empty cache array and install it on the class.

@@ -118,7 +118,7 @@ private:
   JFR_ONLY(DEFINE_TRACE_ID_FIELD;)
 
   // Initial size of a package entry's list of qualified exports.
-  enum {QUAL_EXP_SIZE = 43};
+  enum {QUAL_EXP_SIZE = 8};
 
   // a bit map indicating which CDS classpath entries have defined classes in this package.
   volatile int _defined_by_cds_in_class_path;

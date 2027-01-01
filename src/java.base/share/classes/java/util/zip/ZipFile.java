@@ -691,6 +691,9 @@ public class ZipFile implements ZipConstants, Closeable {
         // The outstanding inputstreams that need to be closed
         final Set<InputStream> istreams;
 
+        // Maximum number of cached Inflater objects per ZipFile
+        private static final int MAX_INFLATER_CACHE_SIZE = 4;
+
         // List of cached Inflater objects for decompression
         List<Inflater> inflaterCache;
 
@@ -732,14 +735,14 @@ public class ZipFile implements ZipConstants, Closeable {
             if (inflaters != null) {
                 synchronized (inflaters) {
                     // double checked!
-                    if (inflaters == this.inflaterCache) {
+                    if (inflaters == this.inflaterCache && inflaters.size() < MAX_INFLATER_CACHE_SIZE) {
                         inf.reset();
                         inflaters.add(inf);
                         return;
                     }
                 }
             }
-            // inflaters cache already closed - just end it.
+            // inflaters cache already closed or full - just end it.
             inf.end();
         }
 

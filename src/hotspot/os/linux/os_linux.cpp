@@ -4616,6 +4616,11 @@ void os::init(void) {
   g_mallinfo = CAST_TO_FN_PTR(mallinfo_func_t, dlsym(RTLD_DEFAULT, "mallinfo"));
   g_mallinfo2 = CAST_TO_FN_PTR(mallinfo2_func_t, dlsym(RTLD_DEFAULT, "mallinfo2"));
   g_malloc_info = CAST_TO_FN_PTR(malloc_info_func_t, dlsym(RTLD_DEFAULT, "malloc_info"));
+#ifdef M_ARENA_MAX
+  if (getenv("MALLOC_ARENA_MAX") == nullptr && getenv("GLIBC_TUNABLES") == nullptr) {
+    mallopt(M_ARENA_MAX, 2);
+  }
+#endif
 #endif // __GLIBC__
 
   os::Linux::CPUPerfTicks pticks;

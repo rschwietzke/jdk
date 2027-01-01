@@ -167,7 +167,7 @@ public class BuiltinClassLoader
                 = (Map<String, LoadedModule>) archivedClassLoaders.packageToModule();
             packageToModule = map;
         } else {
-            packageToModule = new ConcurrentHashMap<>(1024);
+            packageToModule = new ConcurrentHashMap<>(128);
         }
     }
 

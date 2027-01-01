@@ -552,7 +552,15 @@ void CodeCache::add_heap(ReservedSpace rs, const char* name, CodeBlobType code_b
   add_heap(heap);
 
   // Reserve Space
-  size_t size_initial = MIN2(InitialCodeCacheSize, rs.size());
+  size_t default_initial = InitialCodeCacheSize;
+  if (FLAG_IS_DEFAULT(InitialCodeCacheSize) && SegmentedCodeCache) {
+    if (code_blob_type == CodeBlobType::NonNMethod) {
+      default_initial = MIN2(InitialCodeCacheSize, (size_t)(1024 * K));
+    } else {
+      default_initial = MIN2(InitialCodeCacheSize, (size_t)(128 * K));
+    }
+  }
+  size_t size_initial = MIN2(default_initial, rs.size());
   size_initial = align_up(size_initial, rs.page_size());
   if (!heap->reserve(rs, size_initial, CodeCacheSegmentSize)) {
     vm_exit_during_initialization(err_msg("Could not reserve enough space in %s (%zuK)",

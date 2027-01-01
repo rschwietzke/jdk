@@ -91,10 +91,10 @@
   product(ccstr, ExtraSharedClassListFile, nullptr,                         \
           "Extra classlist for building the CDS archive file")              \
                                                                             \
-  product(int, ArchiveRelocationMode, 1, DIAGNOSTIC,                        \
+  product(int, ArchiveRelocationMode, 0, DIAGNOSTIC,                        \
            "(0) first map at preferred address, and if "                    \
-           "unsuccessful, map at alternative address; "                     \
-           "(1) always map at alternative address (default); "              \
+           "unsuccessful, map at alternative address (default); "           \
+           "(1) always map at alternative address; "                        \
            "(2) always map at preferred address, and if unsuccessful, "     \
            "do not map the archive")                                        \
            range(0, 2)                                                      \

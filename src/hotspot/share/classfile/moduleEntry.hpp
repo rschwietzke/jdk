@@ -83,7 +83,7 @@ private:
   CDS_JAVA_HEAP_ONLY(int _archived_module_index;)
 
   JFR_ONLY(DEFINE_TRACE_ID_FIELD;)
-  enum {MODULE_READS_SIZE = 101};      // Initial size of list of modules that the module can read.
+  enum {MODULE_READS_SIZE = 8};        // Initial size of list of modules that the module can read.
 
 public:
   ModuleEntry(Handle module_handle,

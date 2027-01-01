@@ -107,9 +107,9 @@
 
 // Default and minimum StringTable and SymbolTable size values
 // Must be powers of 2
-const size_t defaultStringTableSize = NOT_LP64(1024) LP64_ONLY(65536);
+const size_t defaultStringTableSize = NOT_LP64(1024) LP64_ONLY(4096);
 const size_t minimumStringTableSize = 128;
-const size_t defaultSymbolTableSize = 32768; // 2^15
+const size_t defaultSymbolTableSize = 4096; // 2^12
 const size_t minimumSymbolTableSize = 1024;
 
 #ifdef _LP64
@@ -1411,7 +1411,7 @@ const int ObjectAlignmentInBytes = 8;
           range(128 * K, max_uintx)                                         \
           constraint(MaxMetaspaceSizeConstraintFunc,AfterErgo)              \
                                                                             \
-  product(size_t, CompressedClassSpaceSize, 1*G,                            \
+  product(size_t, CompressedClassSpaceSize, 256*M,                          \
           "Maximum size of class area in Metaspace when compressed "        \
           "class pointers are used")                                        \
           range(1*M, LP64_ONLY(4*G) NOT_LP64(max_uintx))                    \
@@ -1443,7 +1443,7 @@ const int ObjectAlignmentInBytes = 8;
           range(0, 100)                                                     \
           constraint(MaxHeapFreeRatioConstraintFunc,AfterErgo)              \
                                                                             \
-  product(intx, SoftRefLRUPolicyMSPerMB, 1000,                              \
+  product(intx, SoftRefLRUPolicyMSPerMB, 100,                               \
           "Number of milliseconds per MB of free space in the heap")        \
           range(0, max_intx)                                                \
           constraint(SoftRefLRUPolicyMSPerMBConstraintFunc,AfterMemoryInit) \
@@ -2004,11 +2004,11 @@ const int ObjectAlignmentInBytes = 8;
           "of spins on the order of O(2^value)")                            \
           range(1, 30)                                                      \
                                                                             \
-  product(uint, TrimNativeHeapInterval, 0,                                  \
+  product(uint, TrimNativeHeapInterval, 5000,                               \
           "Interval, in ms, at which the JVM will trim the native heap if " \
           "the platform supports that. Lower values will reclaim memory "   \
           "more eagerly at the cost of higher overhead. A value of 0 "      \
-          "(default) disables native heap trimming.")                       \
+          "disables native heap trimming.")                                 \
           range(0, UINT_MAX)                                                \
                                                                             \
   develop(bool, SimulateFullAddressSpace, false,                            \
