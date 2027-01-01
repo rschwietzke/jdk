@@ -22,12 +22,12 @@
  *
  */
 
+#include "gc/liny/linyArguments.hpp"
+#include "gc/liny/linyHeap.hpp"
 #include "gc/shared/cardTable.hpp"
 #include "gc/shared/fullGCForwarding.hpp"
 #include "gc/shared/gcArguments.hpp"
 #include "gc/shared/gc_globals.hpp"
-#include "gc/tiny/tinyArguments.hpp"
-#include "gc/tiny/tinyHeap.hpp"
 #include "logging/log.hpp"
 #include "runtime/arguments.hpp"
 #include "runtime/globals.hpp"
@@ -36,39 +36,41 @@
 #include "utilities/align.hpp"
 #include "utilities/powerOfTwo.hpp"
 
-static size_t compute_tiny_heap_alignment() {
-  size_t alignment = MAX2((size_t)CardTable::ct_max_alignment_constraint(), TinyRegionSize);
+static size_t compute_liny_heap_alignment() {
+  size_t alignment = MAX2((size_t)CardTable::ct_max_alignment_constraint(), LinyRegionSize);
   if (UseLargePages) {
     alignment = lcm(os::large_page_size(), alignment);
   }
   return alignment;
 }
 
-void TinyArguments::initialize_alignments() {
+void LinyArguments::initialize_alignments() {
   CardTable::initialize_card_size();
 
-  if (!is_power_of_2(TinyRegionSize)) {
-    size_t rounded = round_up_power_of_2(TinyRegionSize);
+  if (!is_power_of_2(LinyRegionSize)) {
+    size_t rounded = round_up_power_of_2(LinyRegionSize);
     rounded = clamp(rounded, (size_t)(64 * K), (size_t)(1 * M));
-    log_warning(gc, ergo)("TinyRegionSize (%zu) is not a power of 2; adjusting to %zu",
-                          TinyRegionSize, rounded);
-    FLAG_SET_ERGO(TinyRegionSize, rounded);
+    log_warning(gc, ergo)("LinyRegionSize (%zu) is not a power of 2; adjusting to %zu",
+                          LinyRegionSize, rounded);
+    FLAG_SET_ERGO(LinyRegionSize, rounded);
   }
 
-  SpaceAlignment = TinyRegionSize;
-  HeapAlignment  = compute_tiny_heap_alignment();
+  SpaceAlignment = LinyRegionSize;
+  HeapAlignment  = compute_liny_heap_alignment();
 }
 
-void TinyArguments::set_heap_size() {
-  // Native-app sizing: when the user does not pass -Xmx or -Xms, reserve a
-  // generous virtual ceiling (default 4 GB, clamped to physical/cgroup RAM and
-  // compressed-oop limits) without forcing a large initial heap floor.
+void LinyArguments::set_heap_size() {
+  // Native-app sizing: when -Xmx is omitted, reserve up to the zero-based
+  // compressed-oops ceiling (~30 GiB on x86_64), clamped to physical/cgroup
+  // RAM (and optional LinyMaxHeapSize) while starting with only ~2 MiB committed.
   const physical_memory_size_type avail_mem = os::physical_memory();
   const size_t align = conservative_max_heap_alignment();
 
   if (FLAG_IS_DEFAULT(MaxHeapSize)) {
-    size_t ceiling = (size_t)MIN2((uint64_t)avail_mem, (uint64_t)TinyMaxHeapSize);
-    ceiling = limit_heap_by_allocatable_memory(ceiling);
+    uint64_t ceiling_u64 = (uint64_t)avail_mem;
+    if (LinyMaxHeapSize > 0) {
+      ceiling_u64 = MIN2(ceiling_u64, (uint64_t)LinyMaxHeapSize);
+    }
 
 #ifdef _LP64
     if (UseCompressedOops) {
@@ -76,12 +78,11 @@ void TinyArguments::set_heap_size() {
       if (max_coop_heap > HeapBaseMinAddress) {
         max_coop_heap -= HeapBaseMinAddress;
       }
-      if (ceiling > max_coop_heap) {
-        ceiling = max_coop_heap;
-      }
+      ceiling_u64 = MIN2(ceiling_u64, (uint64_t)max_coop_heap);
     }
 #endif
 
+    size_t ceiling = limit_heap_by_allocatable_memory((size_t)ceiling_u64);
     ceiling = align_down(ceiling, align);
     if (ceiling < align * 2) {
       ceiling = align * 2;
@@ -94,7 +95,7 @@ void TinyArguments::set_heap_size() {
     }
 
     FLAG_SET_ERGO(MaxHeapSize, ceiling);
-    log_debug(gc, heap)("TinyGC ergonomic virtual ceiling (MaxHeapSize): %zuM", ceiling / M);
+    log_debug(gc, heap)("LinyGC ergonomic virtual ceiling (MaxHeapSize): %zuM", ceiling / M);
   }
 
   if (InitialHeapSize == 0) {
@@ -109,20 +110,25 @@ void TinyArguments::set_heap_size() {
   }
 }
 
-void TinyArguments::initialize() {
+void LinyArguments::initialize() {
   GCArguments::initialize();
-  assert(UseTinyGC, "Sanity");
+  assert(UseLinyGC, "Sanity");
 
-  // Disable class unloading (all CLDs stay strong; CodeCache still flushes
-  // not-entrant and cold nmethods during Old/Full GC).
-  if (!FLAG_IS_DEFAULT(ClassUnloading) && ClassUnloading) {
-    log_warning(gc, ergo)("TinyGC does not support class unloading; disabling ClassUnloading");
-  }
-  FLAG_SET_ERGO(ClassUnloading, false);
+  // LinyGC supports full STW class unloading during Major/Full GC; disable
+  // concurrent-mark class unloading flag since LinyGC has no concurrent mark.
   FLAG_SET_ERGO(ClassUnloadingWithConcurrentMark, false);
 
+  // Tighter Metaspace free ratios (adopted from LeanGC) so unloaded classes
+  // return Metaspace chunks promptly without bloating RSS.
+  if (FLAG_IS_DEFAULT(MinMetaspaceFreeRatio)) {
+    FLAG_SET_ERGO(MinMetaspaceFreeRatio, MIN2(10u, (uint)MaxMetaspaceFreeRatio));
+  }
+  if (FLAG_IS_DEFAULT(MaxMetaspaceFreeRatio)) {
+    FLAG_SET_ERGO(MaxMetaspaceFreeRatio, MAX2(20u, (uint)MinMetaspaceFreeRatio));
+  }
+
   if (FLAG_IS_DEFAULT(MaxTenuringThreshold)) {
-    FLAG_SET_ERGO(MaxTenuringThreshold, TinyMaxTenuringThreshold);
+    FLAG_SET_ERGO(MaxTenuringThreshold, LinyMaxTenuringThreshold);
   }
 
   // Standard HotSpot -XX:GCTimeRatio dial: target GC CPU = 100 / (1 + GCTimeRatio).
@@ -131,19 +137,19 @@ void TinyArguments::initialize() {
   if (FLAG_IS_DEFAULT(GCTimeRatio)) {
     FLAG_SET_DEFAULT(GCTimeRatio, 19);
   } else if (GCTimeRatio < 19) {
-    if (FLAG_IS_DEFAULT(TinyHeapHeadroomPercent)) {
+    if (FLAG_IS_DEFAULT(LinyHeapHeadroomPercent)) {
       uint scaled_headroom = 30 + (70 * GCTimeRatio) / 19;
-      FLAG_SET_ERGO(TinyHeapHeadroomPercent, scaled_headroom);
+      FLAG_SET_ERGO(LinyHeapHeadroomPercent, scaled_headroom);
     }
     if (GCTimeRatio <= 4) {
-      if (FLAG_IS_DEFAULT(TinyEdenCushionRegions)) {
-        FLAG_SET_ERGO(TinyEdenCushionRegions, 4);
+      if (FLAG_IS_DEFAULT(LinyEdenCushionRegions)) {
+        FLAG_SET_ERGO(LinyEdenCushionRegions, 4);
       }
-      if (FLAG_IS_DEFAULT(TinyHumongousCushionRegions)) {
-        FLAG_SET_ERGO(TinyHumongousCushionRegions, GCTimeRatio <= 1 ? 8 : 16);
+      if (FLAG_IS_DEFAULT(LinyHumongousCushionRegions)) {
+        FLAG_SET_ERGO(LinyHumongousCushionRegions, GCTimeRatio <= 1 ? 8 : 16);
       }
-      if (FLAG_IS_DEFAULT(TinyMixedLiveThresholdPercent)) {
-        FLAG_SET_ERGO(TinyMixedLiveThresholdPercent, GCTimeRatio <= 1 ? 85 : 80);
+      if (FLAG_IS_DEFAULT(LinyMixedLiveThresholdPercent)) {
+        FLAG_SET_ERGO(LinyMixedLiveThresholdPercent, GCTimeRatio <= 1 ? 85 : 80);
       }
     }
   }
@@ -151,10 +157,10 @@ void TinyArguments::initialize() {
   FullGCForwarding::initialize_flags(MaxHeapSize);
 }
 
-size_t TinyArguments::conservative_max_heap_alignment() {
-  return compute_tiny_heap_alignment();
+size_t LinyArguments::conservative_max_heap_alignment() {
+  return compute_liny_heap_alignment();
 }
 
-CollectedHeap* TinyArguments::create_heap() {
-  return new TinyHeap();
+CollectedHeap* LinyArguments::create_heap() {
+  return new LinyHeap();
 }

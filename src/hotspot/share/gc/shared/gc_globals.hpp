@@ -45,8 +45,8 @@
 #if INCLUDE_ZGC
 #include "gc/z/z_globals.hpp"
 #endif
-#if INCLUDE_TINYGC
-#include "gc/tiny/tiny_globals.hpp"
+#if INCLUDE_LINYGC
+#include "gc/liny/liny_globals.hpp"
 #endif
 
 constexpr uint MaxGCCardSizeInBytes = NOT_LP64(512) LP64_ONLY(1024);
@@ -106,7 +106,7 @@ constexpr uint MaxGCCardSizeInBytes = NOT_LP64(512) LP64_ONLY(1024);
     range,                                                                  \
     constraint))                                                            \
                                                                             \
-  TINYGC_ONLY(GC_TINY_FLAGS(                                                \
+  LINYGC_ONLY(GC_LINY_FLAGS(                                                \
     develop,                                                                \
     develop_pd,                                                             \
     product,                                                                \
@@ -134,8 +134,8 @@ constexpr uint MaxGCCardSizeInBytes = NOT_LP64(512) LP64_ONLY(1024);
   product(bool, UseShenandoahGC, false,                                     \
           "Use the Shenandoah garbage collector")                           \
                                                                             \
-  product(bool, UseTinyGC, false, EXPERIMENTAL,                             \
-          "Use the Tiny regional generational garbage collector")           \
+  product(bool, UseLinyGC, false,                                           \
+          "Use the Liny regional low-memory generational garbage collector")\
                                                                             \
   /* notice: the max range value here is INT_MAX not UINT_MAX  */           \
   /* to protect from overflows                                 */           \

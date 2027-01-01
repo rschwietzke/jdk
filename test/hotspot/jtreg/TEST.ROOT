@@ -69,7 +69,7 @@ requires.properties= \
     vm.gc.Shenandoah \
     vm.gc.Epsilon \
     vm.gc.Z \
-    vm.gc.Tiny \
+    vm.gc.Liny \
     vm.cpu.features \
     vm.pageSize \
     vm.debug \

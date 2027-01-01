@@ -23,19 +23,24 @@
  */
 
 #include "classfile/javaClasses.hpp"
+#include "gc/liny/linyHeap.inline.hpp"
+#include "gc/liny/linyMemoryPool.hpp"
+#include "gc/liny/linyVMOperations.hpp"
 #include "gc/shared/barrierSetNMethod.hpp"
 #include "gc/shared/cardTableBarrierSet.hpp"
 #include "gc/shared/collectedHeap.inline.hpp"
+#include "gc/shared/concurrentGCThread.hpp"
 #include "gc/shared/fullGCForwarding.hpp"
 #include "gc/shared/gcInitLogger.hpp"
 #include "gc/shared/gcLocker.inline.hpp"
 #include "gc/shared/gc_globals.hpp"
 #include "gc/shared/locationPrinter.inline.hpp"
+#include "gc/shared/partialArraySplitter.inline.hpp"
 #include "gc/shared/referencePolicy.hpp"
 #include "gc/shared/scavengableNMethods.hpp"
-#include "gc/tiny/tinyHeap.inline.hpp"
-#include "gc/tiny/tinyMemoryPool.hpp"
-#include "gc/tiny/tinyVMOperations.hpp"
+#include "gc/shared/suspendibleThreadSet.hpp"
+#include "gc/shared/taskqueue.inline.hpp"
+#include "gc/shared/workerThread.hpp"
 #include "logging/log.hpp"
 #include "memory/memoryReserver.hpp"
 #include "memory/metaspaceCounters.hpp"
@@ -47,6 +52,7 @@
 #include "runtime/java.hpp"
 #include "runtime/mutexLocker.hpp"
 #include "runtime/os.hpp"
+#include "runtime/safepoint.hpp"
 #include "runtime/safepointVerifiers.hpp"
 #include "runtime/vmThread.hpp"
 #include "services/memoryManager.hpp"
@@ -60,30 +66,30 @@
 #include <sys/mman.h>
 #endif
 
-class TinyIsScavengable : public BoolObjectClosure {
+class LinyIsScavengable : public BoolObjectClosure {
 public:
   bool do_object_b(oop obj) override {
-    return TinyHeap::heap()->is_in_young(obj);
+    return LinyHeap::heap()->is_in_young(obj);
   }
 };
 
-static TinyIsScavengable _tiny_is_scavengable;
+static LinyIsScavengable _liny_is_scavengable;
 
-class TinyYoungSubjectToDiscovery : public BoolObjectClosure {
+class LinyYoungSubjectToDiscovery : public BoolObjectClosure {
 public:
   bool do_object_b(oop obj) override {
-    return TinyHeap::heap()->is_in_young(obj);
+    return LinyHeap::heap()->is_in_young(obj);
   }
 };
 
-static TinyYoungSubjectToDiscovery _tiny_young_discovery;
-static AlwaysTrueClosure _tiny_full_discovery;
+static LinyYoungSubjectToDiscovery _liny_young_discovery;
+static AlwaysTrueClosure _liny_full_discovery;
 
-class TinySoftRefPolicy : public ReferencePolicy {
-  TinyHeap* _heap;
+class LinySoftRefPolicy : public ReferencePolicy {
+  LinyHeap* _heap;
   uint64_t  _max_interval;
 public:
-  explicit TinySoftRefPolicy(TinyHeap* heap) : _heap(heap), _max_interval(0) {}
+  explicit LinySoftRefPolicy(LinyHeap* heap) : _heap(heap), _max_interval(0) {}
 
   void setup() override {
     const size_t used_bytes = _heap->used_at_last_gc();
@@ -92,8 +98,8 @@ public:
       const size_t free_bytes = (MaxHeapSize > used_bytes) ? (MaxHeapSize - used_bytes) : 0;
       free_mb = free_bytes / M;
     } else {
-      // Adaptive native-app mode (no explicit -Xmx): measure headroom against TinyGC's
-      // active soft target rather than the 4 GB virtual ceiling, and taper with used_bytes
+      // Adaptive native-app mode (no explicit -Xmx): measure headroom against LinyGC's
+      // active soft target rather than the virtual ceiling, and taper with used_bytes
       // to cut any SoftReference cache expansion feedback loop.
       const size_t target = _heap->soft_target_bytes();
       const size_t free_bytes = (target > used_bytes) ? (target - used_bytes) : 0;
@@ -120,7 +126,50 @@ public:
   }
 };
 
-TinyHeap::TinyHeap()
+// ---------------------------------------------------------------------------
+// LinyServiceThread (0% idle CPU thread for true-idle shrink & native trim)
+// ---------------------------------------------------------------------------
+
+class LinyServiceThread : public ConcurrentGCThread {
+  LinyHeap* _heap;
+  Monitor   _monitor;
+
+protected:
+  void run_service() override {
+    while (!should_terminate()) {
+      {
+        MonitorLocker ml(&_monitor, Mutex::_no_safepoint_check_flag);
+        if (should_terminate()) {
+          break;
+        }
+        ml.wait(500);
+      }
+      if (should_terminate()) {
+        break;
+      }
+      if (!is_init_completed()) {
+        continue;
+      }
+      _heap->service_tick();
+    }
+  }
+
+  void stop_service() override {
+    MonitorLocker ml(&_monitor, Mutex::_no_safepoint_check_flag);
+    ml.notify_all();
+  }
+
+public:
+  explicit LinyServiceThread(LinyHeap* heap)
+    : ConcurrentGCThread(),
+      _heap(heap),
+      _monitor(Mutex::nosafepoint, "LinyGCService_lock") {
+    set_name("LinyGC Service");
+    create_and_start();
+  }
+};
+
+LinyHeap::LinyHeap()
   : CollectedHeap(),
     _region_bytes(0),
     _region_words(0),
@@ -149,7 +198,7 @@ TinyHeap::TinyHeap()
     _humongous_regions(16),
     _young_hum_objarr_queue(8),
     _pending_os_returns(8),
-    _pending_os_returns_lock(new Mutex(Mutex::nosafepoint, "TinyPendingReturn_lock")),
+    _pending_os_returns_lock(new Mutex(Mutex::nosafepoint, "LinyPendingReturn_lock")),
     _pending_bitmap_release(false),
     _eden_bytes(0),
     _survivor_bytes(0),
@@ -158,6 +207,7 @@ TinyHeap::TinyHeap()
     _young_humongous_bytes(0),
     _committed_regions(0),
     _os_returned_regions(0),
+    _pending_os_return_regions(0),
     _last_live_bytes(0),
     _last_old_live_bytes(0),
     _old_gc_trigger_bytes(0),
@@ -166,20 +216,31 @@ TinyHeap::TinyHeap()
     _young_budget_bytes(0),
     _young_allocated_bytes(0),
     _last_gc_end_ns(0),
+    _last_old_gc_ns(0),
     _gc_cpu_ewma_pct(0.0),
     _adaptive_eden_extra_bytes(0),
     _young_surv_pct_ewma(25.0),
+    _last_native_trim_ns(0),
+    _last_gc_activity_ns(0),
+    _idle_gc_done(false),
+    _trim_native_requested(false),
     _age_table(false /* global */),
-    _tenuring_threshold(TinyMaxTenuringThreshold),
+    _tenuring_threshold(LinyMaxTenuringThreshold),
     _to_survivor_region_limit(2),
     _young_promoted_words(0),
     _card_table(nullptr),
     _bot(nullptr),
     _mark_bitmap(nullptr),
+    _workers(nullptr),
+    _max_workers(1),
+    _mark_task_queues(nullptr),
+    _worker_mark_queues(nullptr),
+    _worker_splitters(nullptr),
+    _service_thread(nullptr),
     _young_ref_processor(nullptr),
     _full_ref_processor(nullptr),
-    _young_manager(new GCMemoryManager("Tiny Young")),
-    _old_manager(new GCMemoryManager("Tiny Old")),
+    _young_manager(new GCMemoryManager("Liny Young")),
+    _old_manager(new GCMemoryManager("Liny Old")),
     _pool(nullptr),
     _young_timer(new STWGCTimer()),
     _old_timer(new STWGCTimer()),
@@ -191,8 +252,8 @@ TinyHeap::TinyHeap()
   GCLocker::initialize();
 }
 
-jint TinyHeap::initialize() {
-  _region_bytes = TinyRegionSize;
+jint LinyHeap::initialize() {
+  _region_bytes = LinyRegionSize;
   _region_words = _region_bytes / HeapWordSize;
   _region_shift = log2i_exact(_region_bytes);
   _humongous_threshold_words = _region_words / 2;
@@ -204,7 +265,7 @@ jint TinyHeap::initialize() {
 
   ReservedHeapSpace heap_rs = Universe::reserve_heap(total_reserved, HeapAlignment);
   if (!heap_rs.is_reserved()) {
-    vm_shutdown_during_initialization("Could not reserve space for TinyGC object heap");
+    vm_shutdown_during_initialization("Could not reserve space for LinyGC object heap");
     return JNI_ENOMEM;
   }
 
@@ -216,108 +277,176 @@ jint TinyHeap::initialize() {
   _high_frontier = _num_regions;
 
   // Map region descriptor array lazily (anonymous RW zero-filled pages -> untouched
-  // middle regions stay at 0 bytes physical RSS).
-  size_t desc_bytes = align_up((size_t)_num_regions * sizeof(TinyRegion), os::vm_page_size());
+  // middle regions stay at 0 bytes physical RSS even with a 30 GiB virtual ceiling).
+  size_t desc_bytes = align_up((size_t)_num_regions * sizeof(LinyRegion), os::vm_page_size());
   ReservedSpace desc_rs = MemoryReserver::reserve(desc_bytes, os::vm_allocation_granularity(),
                                                   os::vm_page_size(), mtGC);
   if (!desc_rs.is_reserved()) {
-    vm_shutdown_during_initialization("Could not reserve TinyGC region descriptors");
+    vm_shutdown_during_initialization("Could not reserve LinyGC region descriptors");
     return JNI_ENOMEM;
   }
   os::commit_memory_or_exit(desc_rs.base(), desc_rs.size(), os::vm_page_size(), !ExecMem,
-                            "TinyGC region descriptors");
+                            "LinyGC region descriptors");
   MemTracker::record_virtual_memory_tag(desc_rs, mtGC);
-  _regions = reinterpret_cast<TinyRegion*>(desc_rs.base());
+  _regions = reinterpret_cast<LinyRegion*>(desc_rs.base());
 
-  // Allocate compact 1-byte-per-region fast attribute table (32 KB for 4 GB heap).
-  _fast_attr = NEW_C_HEAP_ARRAY(uint8_t, _num_regions, mtGC);
-  memset(_fast_attr, AttrNotInCSet, _num_regions);
+  // Map compact 1-byte-per-region fast attribute table lazily (zero-filled anonymous
+  // pages == AttrNotInCSet, keeping untouched middle pages at 0 bytes physical RSS).
+  size_t attr_bytes = align_up((size_t)_num_regions, os::vm_page_size());
+  ReservedSpace attr_rs = MemoryReserver::reserve(attr_bytes, os::vm_allocation_granularity(),
+                                                  os::vm_page_size(), mtGC);
+  if (!attr_rs.is_reserved()) {
+    vm_shutdown_during_initialization("Could not reserve LinyGC fast attribute table");
+    return JNI_ENOMEM;
+  }
+  os::commit_memory_or_exit(attr_rs.base(), attr_rs.size(), os::vm_page_size(), !ExecMem,
+                            "LinyGC fast attribute table");
+  MemTracker::record_virtual_memory_tag(attr_rs, mtGC);
+  _fast_attr = reinterpret_cast<uint8_t*>(attr_rs.base());
   _fast_attr_biased = _fast_attr - (uintptr_t(_reserved.start()) >> _region_shift);
 
   // Card table, BOT, and lazy mark bitmap (0 bytes committed initially).
-  _card_table = new TinyCardTable(_reserved);
-  _card_table->initialize_tiny();
+  _card_table = new LinyCardTable(_reserved);
+  _card_table->initialize_liny();
 
   CardTableBarrierSet* bs = new CardTableBarrierSet(_card_table);
   BarrierSet::set_barrier_set(bs);
 
-  _bot = new TinyBlockOffsetTable(_reserved);
+  _bot = new LinyBlockOffsetTable(_reserved);
   _bot->initialize();
 
-  _mark_bitmap = new TinyMarkBitMap(_reserved);
+  _mark_bitmap = new LinyMarkBitMap(_reserved);
   _mark_bitmap->initialize();
 
   FullGCForwarding::initialize(_reserved);
 
-  // Keep TLAB filler objects below humongous threshold.
-  _filler_array_max_size = _humongous_threshold_words;
+  // Filler arrays are never referenced so they may span up to a full region.
+  // Keep stack chunks below the humongous threshold (matching G1).
+  _filler_array_max_size = _region_words;
+  _stack_chunk_max_size  = _humongous_threshold_words;
 
   // Initial live-set-driven soft pacing before first GC.
-  _soft_target_bytes = MIN2(MAX2(TinyMinSoftTargetBytes, (size_t)(4 * M)), max_capacity());
-  _old_gc_trigger_bytes = MIN2(MAX2(TinyMinSoftTargetBytes * 2, (size_t)(8 * M)),
+  _soft_target_bytes = MIN2(MAX2(LinyMinSoftTargetBytes, (size_t)(4 * M)), max_capacity());
+  _old_gc_trigger_bytes = MIN2(MAX2(LinyMinSoftTargetBytes * 2, (size_t)(8 * M)),
                                (max_capacity() * 75) / 100);
-  size_t init_young = MAX2((size_t)TinyEdenCushionRegions * _region_bytes,
-                           (_soft_target_bytes * TinyYoungPercent) / 100);
+  size_t init_young = MAX2((size_t)LinyEdenCushionRegions * _region_bytes,
+                           (_soft_target_bytes * LinyYoungPercent) / 100);
   _young_budget_bytes = MIN2(MAX2(init_young, (size_t)(4 * M)), max_capacity() / 2);
 
+  jlong now_ns = os::javaTimeNanos();
+  _last_old_gc_ns = now_ns;
+  _last_native_trim_ns = now_ns;
+  _last_gc_activity_ns.store_relaxed(now_ns);
+
+  // Parallel Major GC worker pool (adopted from LeanGC).
+  if (LinyParallelMajorGC) {
+    uint n = (LinyParallelGCThreads > 0)
+             ? LinyParallelGCThreads
+             : MIN2((uint)os::active_processor_count(), 4u);
+    if (n > 1) {
+      _workers = new WorkerThreads("LinyGC Worker", n);
+      _workers->initialize_workers();
+      _workers->set_active_workers(n);
+      _max_workers = n;
+
+      _mark_task_queues = new LinyMarkTaskQueueSet(n);
+      _worker_mark_queues = NEW_C_HEAP_ARRAY(LinyMarkTaskQueue*, n, mtGC);
+      _worker_splitters = NEW_C_HEAP_ARRAY(PartialArraySplitter, n, mtGC);
+      for (uint i = 0; i < n; ++i) {
+        _worker_mark_queues[i] = new LinyMarkTaskQueue();
+        _mark_task_queues->register_queue(i, _worker_mark_queues[i]);
+        ::new (&_worker_splitters[i]) PartialArraySplitter(n);
+      }
+      log_info(gc, init)("LinyGC Parallel Major GC: Enabled (%u workers)", n);
+    }
+  }
+
+  // Sleeping 0%-CPU service thread for true-idle shrink & native C-heap trim.
+  if (LinyPeriodicIdleGCIntervalMs > 0) {
+    _service_thread = new LinyServiceThread(this);
+    if (_service_thread->osthread() == nullptr) {
+      vm_shutdown_during_initialization("Could not create LinyGC service thread");
+      return JNI_ENOMEM;
+    }
+  }
+
   GCInitLogger::print();
-  log_info(gc, init)("TinyGC: region=%zuK, humongous>=%zuK, virtual_max=%zuM, soft_floor=%zuM, headroom=%u%%, cushion=%u/%u regions, GCTimeRatio=%u (<=%.1f%%)",
+  log_info(gc, init)("LinyGC: region=%zuK, humongous>=%zuK, virtual_max=%zuM, soft_floor=%zuM, headroom=%u%%, cushion=%u/%u regions, GCTimeRatio=%u (<=%.1f%%), workers=%u, idle=%ums",
                      _region_bytes / K,
                      (_humongous_threshold_words * HeapWordSize) / K,
                      max_capacity() / M,
-                     TinyMinSoftTargetBytes / M,
-                     TinyHeapHeadroomPercent,
-                     TinyEdenCushionRegions,
-                     TinyHumongousCushionRegions,
+                     LinyMinSoftTargetBytes / M,
+                     LinyHeapHeadroomPercent,
+                     LinyEdenCushionRegions,
+                     LinyHumongousCushionRegions,
                      GCTimeRatio,
-                     100.0 / (1.0 + (double)GCTimeRatio));
+                     100.0 / (1.0 + (double)GCTimeRatio),
+                     _max_workers,
+                     LinyPeriodicIdleGCIntervalMs);
 
   return JNI_OK;
 }
 
-void TinyHeap::post_initialize() {
+void LinyHeap::post_initialize() {
   CollectedHeap::post_initialize();
 
-  ReferenceProcessor::set_default_soft_ref_policy(new TinySoftRefPolicy(this));
+  ReferenceProcessor::set_default_soft_ref_policy(new LinySoftRefPolicy(this));
 
-  _young_ref_processor = new ReferenceProcessor(&_tiny_young_discovery);
-  _full_ref_processor  = new ReferenceProcessor(&_tiny_full_discovery);
+  _young_ref_processor = new ReferenceProcessor(&_liny_young_discovery);
+  _full_ref_processor  = new ReferenceProcessor(&_liny_full_discovery,
+                                                _max_workers /* mt_processing_degree */,
+                                                _max_workers /* mt_discovery_degree */);
 
-  ScavengableNMethods::initialize(&_tiny_is_scavengable);
+  ScavengableNMethods::initialize(&_liny_is_scavengable);
 }
 
-void TinyHeap::initialize_serviceability() {
-  _pool = new TinyMemoryPool(this);
+void LinyHeap::initialize_serviceability() {
+  _pool = new LinyMemoryPool(this);
   _young_manager->add_pool(_pool);
   _old_manager->add_pool(_pool);
 }
 
-GrowableArray<GCMemoryManager*> TinyHeap::memory_managers() {
+void LinyHeap::safepoint_synchronize_begin() {
+  SuspendibleThreadSet::synchronize();
+}
+
+void LinyHeap::safepoint_synchronize_end() {
+  SuspendibleThreadSet::desynchronize();
+}
+
+void LinyHeap::stop() {
+  if (_service_thread != nullptr) {
+    _service_thread->stop();
+  }
+}
+
+GrowableArray<GCMemoryManager*> LinyHeap::memory_managers() {
   GrowableArray<GCMemoryManager*> managers(2);
   managers.append(_young_manager);
   managers.append(_old_manager);
   return managers;
 }
 
-GrowableArray<MemoryPool*> TinyHeap::memory_pools() {
+GrowableArray<MemoryPool*> LinyHeap::memory_pools() {
   GrowableArray<MemoryPool*> pools(1);
   pools.append(_pool);
   return pools;
 }
 
-size_t TinyHeap::capacity() const {
-  // Active committed (non-OS-returned) region capacity.
-  size_t returned = _os_returned_regions.load_relaxed();
+size_t LinyHeap::capacity() const {
+  // Active committed (non-OS-returned and non-pending-return) region capacity.
+  size_t returned = _os_returned_regions.load_relaxed() +
+                    _pending_os_return_regions.load_relaxed();
   size_t active = (_committed_regions > returned)
                   ? (_committed_regions - returned) : 0;
   return active * _region_bytes;
 }
 
-size_t TinyHeap::used() const {
+size_t LinyHeap::used() const {
   return _eden_bytes + _survivor_bytes + _old_bytes + _humongous_bytes;
 }
 
-bool TinyHeap::is_in(const void* p) const {
+bool LinyHeap::is_in(const void* p) const {
   if (!is_in_reserved(p)) {
     return false;
   }
@@ -325,22 +454,35 @@ bool TinyHeap::is_in(const void* p) const {
   if (idx >= _low_frontier && idx < _high_frontier) {
     return false;
   }
-  const TinyRegion* r = &_regions[idx];
+  const LinyRegion* r = &_regions[idx];
   if (r->is_free() || r->is_pending_return() || r->is_uncommitted()) {
     return false;
   }
   if (r->is_continues_humongous()) {
-    const TinyRegion* sr = &_regions[r->humongous_start()];
+    const LinyRegion* sr = &_regions[r->humongous_start()];
     return p >= sr->bottom() && p < sr->top();
   }
   return p >= r->bottom() && p < r->top();
 }
 
-bool TinyHeap::requires_barriers(stackChunkOop obj) const {
+bool LinyHeap::requires_barriers(stackChunkOop obj) const {
   return !is_in_young(obj);
 }
 
-bool TinyHeap::commit_low_regions(uint32_t target_frontier) {
+void LinyHeap::recommit_returned_region(LinyRegion* r) {
+  if (!r->os_returned()) {
+    return;
+  }
+#ifndef LINUX
+  os::commit_memory_or_exit((char*)r->bottom(), _region_bytes, os::vm_page_size(), !ExecMem,
+                            "LinyGC region recommit");
+#endif
+  r->set_os_returned(false);
+  assert(_os_returned_regions.load_relaxed() > 0, "accounting");
+  _os_returned_regions.sub_then_fetch(1u);
+}
+
+bool LinyHeap::commit_low_regions(uint32_t target_frontier) {
   assert(target_frontier <= _high_frontier, "frontier collision");
   if (target_frontier <= _low_frontier) {
     return true;
@@ -361,7 +503,7 @@ bool TinyHeap::commit_low_regions(uint32_t target_frontier) {
   for (uint32_t i = _low_frontier; i < target_frontier; i++) {
     HeapWord* r_bot = _reserved.start() + ((size_t)i << (_region_shift - LogHeapWordSize));
     _regions[i].init(i, r_bot, r_bot + _region_words);
-    _regions[i].set_state(TinyRegion::Free);
+    _regions[i].set_state(LinyRegion::Free);
   }
 
   _low_frontier = target_frontier;
@@ -369,7 +511,7 @@ bool TinyHeap::commit_low_regions(uint32_t target_frontier) {
   return true;
 }
 
-bool TinyHeap::commit_high_regions(uint32_t target_frontier) {
+bool LinyHeap::commit_high_regions(uint32_t target_frontier) {
   assert(target_frontier >= _low_frontier, "frontier collision");
   if (target_frontier >= _high_frontier) {
     return true;
@@ -388,7 +530,7 @@ bool TinyHeap::commit_high_regions(uint32_t target_frontier) {
   for (uint32_t i = target_frontier; i < _high_frontier; i++) {
     HeapWord* r_bot = _reserved.start() + ((size_t)i << (_region_shift - LogHeapWordSize));
     _regions[i].init(i, r_bot, r_bot + _region_words);
-    _regions[i].set_state(TinyRegion::Free);
+    _regions[i].set_state(LinyRegion::Free);
   }
 
   _high_frontier = target_frontier;
@@ -396,19 +538,16 @@ bool TinyHeap::commit_high_regions(uint32_t target_frontier) {
   return true;
 }
 
-TinyRegion* TinyHeap::allocate_low_region(TinyRegion::State new_state) {
+LinyRegion* LinyHeap::allocate_low_region(LinyRegion::State new_state) {
   // Prefer lowest-index warm (!os_returned) Free region to avoid zero-page faults
   // on mutator Eden refills and during STW Young GC Survivor/Old promotions.
-  // Advance _low_free_hint only past regions that are neither Free nor PendingReturn
-  // so asynchronous PendingReturn->Free transitions in drain_pending_os_returns()
-  // are never skipped.
-  auto find_free_low = [&]() -> TinyRegion* {
-    TinyRegion* c = nullptr;
+  auto find_free_low = [&]() -> LinyRegion* {
+    LinyRegion* c = nullptr;
     bool seen_free_or_pending = false;
     for (uint32_t i = _low_free_hint; i < _low_frontier; i++) {
-      TinyRegion* r = &_regions[i];
-      TinyRegion::State st = r->state_acquire();
-      if (st == TinyRegion::Free) {
+      LinyRegion* r = &_regions[i];
+      LinyRegion::State st = r->state_acquire();
+      if (st == LinyRegion::Free) {
         if (!r->os_returned()) {
           if (!seen_free_or_pending) {
             _low_free_hint = i;
@@ -419,7 +558,7 @@ TinyRegion* TinyHeap::allocate_low_region(TinyRegion::State new_state) {
         if (c == nullptr) {
           c = r;
         }
-      } else if (st == TinyRegion::PendingReturn) {
+      } else if (st == LinyRegion::PendingReturn) {
         seen_free_or_pending = true;
       } else if (!seen_free_or_pending) {
         _low_free_hint = i + 1;
@@ -428,7 +567,7 @@ TinyRegion* TinyHeap::allocate_low_region(TinyRegion::State new_state) {
     return c;
   };
 
-  TinyRegion* candidate = find_free_low();
+  LinyRegion* candidate = find_free_low();
   if (candidate == nullptr && reclaim_queued_pending_locked(false /* high_end */)) {
     candidate = find_free_low();
   }
@@ -444,11 +583,7 @@ TinyRegion* TinyHeap::allocate_low_region(TinyRegion::State new_state) {
     candidate = &_regions[idx];
   }
 
-  if (candidate->os_returned()) {
-    candidate->set_os_returned(false);
-    assert(_os_returned_regions.load_relaxed() > 0, "accounting");
-    _os_returned_regions.sub_then_fetch(1u);
-  }
+  recommit_returned_region(candidate);
 
   candidate->set_top(candidate->bottom());
   candidate->set_saved_top(candidate->bottom());
@@ -457,13 +592,13 @@ TinyRegion* TinyHeap::allocate_low_region(TinyRegion::State new_state) {
   candidate->reset_free_idle_gcs();
   candidate->set_state(new_state);
 
-  if (new_state == TinyRegion::Old) {
+  if (new_state == LinyRegion::Old) {
     // Ensure clean card bytes when a region transitions into Old.
     _card_table->clear_range(candidate->bottom(), candidate->end());
     _old_regions.append(candidate->index());
-  } else if (new_state == TinyRegion::Eden) {
+  } else if (new_state == LinyRegion::Eden) {
     _eden_regions.append(candidate->index());
-  } else if (new_state == TinyRegion::ToSurvivor) {
+  } else if (new_state == LinyRegion::ToSurvivor) {
     _to_survivor_regions.append(candidate->index());
     _fast_attr[candidate->index()] = AttrToSurvivor;
   }
@@ -471,12 +606,11 @@ TinyRegion* TinyHeap::allocate_low_region(TinyRegion::State new_state) {
   return candidate;
 }
 
-TinyRegion* TinyHeap::allocate_humongous_span(uint32_t num_regions, size_t word_size) {
+LinyRegion* LinyHeap::allocate_humongous_span(uint32_t num_regions, size_t word_size) {
   assert(num_regions >= 1, "precondition");
 
   // Best-fit search inside [_high_frontier, _num_regions):
-  // 1) Prefer the smallest all-warm (!os_returned) contiguous Free run >= num_regions
-  //    (stops immediately on an exact fit to preserve larger warm spans for bigger arrays).
+  // 1) Prefer the smallest all-warm (!os_returned) contiguous Free run >= num_regions.
   // 2) Fall back to the smallest contiguous Free run (any) >= num_regions.
   auto find_best_span = [&]() -> int64_t {
     int64_t  best_warm = -1;
@@ -498,11 +632,9 @@ TinyRegion* TinyHeap::allocate_humongous_span(uint32_t num_regions, size_t word_
       uint32_t run_len = (uint32_t)(run_end - run_start + 1);
       if (run_len >= num_regions && run_len < best_any_len) {
         best_any_len = run_len;
-        // Allocate from the high end of the run to keep lower indices contiguous.
         best_any = run_end - (int64_t)num_regions + 1;
       }
 
-      // Scan sub-runs of warm (!os_returned) regions inside [run_start, run_end].
       int64_t j = run_end;
       while (j >= run_start) {
         if (_regions[j].os_returned()) {
@@ -537,8 +669,6 @@ TinyRegion* TinyHeap::allocate_humongous_span(uint32_t num_regions, size_t word_
   }
 
   if (best_start < 0) {
-    // Check if trailing Free regions right at _high_frontier can be combined with
-    // newly committed regions below _high_frontier.
     uint32_t free_at_edge = 0;
     for (uint32_t i = _high_frontier; i < _num_regions && _regions[i].is_free(); i++) {
       free_at_edge++;
@@ -555,15 +685,11 @@ TinyRegion* TinyHeap::allocate_humongous_span(uint32_t num_regions, size_t word_
   }
 
   uint32_t start_idx = (uint32_t)best_start;
-  TinyRegion* start_r = &_regions[start_idx];
+  LinyRegion* start_r = &_regions[start_idx];
 
   for (uint32_t i = 0; i < num_regions; i++) {
-    TinyRegion* r = &_regions[start_idx + i];
-    if (r->os_returned()) {
-      r->set_os_returned(false);
-      assert(_os_returned_regions.load_relaxed() > 0, "accounting");
-      _os_returned_regions.sub_then_fetch(1u);
-    }
+    LinyRegion* r = &_regions[start_idx + i];
+    recommit_returned_region(r);
     r->reset_free_idle_gcs();
     r->set_humongous_start(start_idx);
     r->set_humongous_span(num_regions);
@@ -574,10 +700,10 @@ TinyRegion* TinyHeap::allocate_humongous_span(uint32_t num_regions, size_t word_
     r->set_fresh_humongous(i == 0);
     r->set_objarray_humongous(false);
     if (i == 0) {
-      r->set_state(TinyRegion::StartsHumongous);
+      r->set_state(LinyRegion::StartsHumongous);
       r->set_top(r->bottom() + word_size);
     } else {
-      r->set_state(TinyRegion::ContinuesHumongous);
+      r->set_state(LinyRegion::ContinuesHumongous);
       r->set_top(r->end());
     }
   }
@@ -590,8 +716,8 @@ TinyRegion* TinyHeap::allocate_humongous_span(uint32_t num_regions, size_t word_
   return start_r;
 }
 
-HeapWord* TinyHeap::allocate_small_fast(size_t word_size) {
-  TinyRegion* eden = _current_eden.load_acquire();
+HeapWord* LinyHeap::allocate_small_fast(size_t word_size) {
+  LinyRegion* eden = _current_eden.load_acquire();
   if (eden != nullptr) {
     HeapWord* res = eden->par_allocate(word_size);
     if (res != nullptr) {
@@ -601,9 +727,8 @@ HeapWord* TinyHeap::allocate_small_fast(size_t word_size) {
   return nullptr;
 }
 
-HeapWord* TinyHeap::allocate_small_locked(size_t word_size, bool is_tlab, bool allow_exceed_budget) {
-  // Retry current Eden first.
-  TinyRegion* eden = _current_eden.load_relaxed();
+HeapWord* LinyHeap::allocate_small_locked(size_t word_size, bool is_tlab, bool allow_exceed_budget) {
+  LinyRegion* eden = _current_eden.load_relaxed();
   if (eden != nullptr) {
     HeapWord* res = eden->par_allocate(word_size);
     if (res != nullptr) {
@@ -611,7 +736,6 @@ HeapWord* TinyHeap::allocate_small_locked(size_t word_size, bool is_tlab, bool a
     }
   }
 
-  // Enforce soft young pacing once VM initialization completes.
   if (!allow_exceed_budget && is_init_completed()) {
     size_t young_alloc = _young_allocated_bytes.load_relaxed();
     if (young_alloc + _region_bytes > _young_budget_bytes) {
@@ -619,7 +743,7 @@ HeapWord* TinyHeap::allocate_small_locked(size_t word_size, bool is_tlab, bool a
     }
   }
 
-  TinyRegion* new_eden = allocate_low_region(TinyRegion::Eden);
+  LinyRegion* new_eden = allocate_low_region(LinyRegion::Eden);
   if (new_eden == nullptr) {
     return nullptr;
   }
@@ -632,21 +756,19 @@ HeapWord* TinyHeap::allocate_small_locked(size_t word_size, bool is_tlab, bool a
   return res;
 }
 
-HeapWord* TinyHeap::allocate_humongous_locked(size_t word_size, bool allow_exceed_budget) {
+HeapWord* LinyHeap::allocate_humongous_locked(size_t word_size, bool allow_exceed_budget) {
   uint32_t span = (uint32_t)((word_size + _region_words - 1) / _region_words);
   size_t span_bytes = (size_t)span * _region_bytes;
 
   if (!allow_exceed_budget && is_init_completed()) {
     size_t young_alloc = _young_allocated_bytes.load_relaxed();
-    // Trigger young/old collection if allocating this humongous span crosses the young
-    // budget or pushes total used above the soft target (unless nothing is allocated yet).
     if ((young_alloc > 0 && young_alloc + span_bytes > _young_budget_bytes) ||
         (used() > 0 && used() + span_bytes > _soft_target_bytes)) {
       return nullptr;
     }
   }
 
-  TinyRegion* start_r = allocate_humongous_span(span, word_size);
+  LinyRegion* start_r = allocate_humongous_span(span, word_size);
   if (start_r == nullptr) {
     return nullptr;
   }
@@ -655,11 +777,10 @@ HeapWord* TinyHeap::allocate_humongous_locked(size_t word_size, bool allow_excee
   return start_r->bottom();
 }
 
-HeapWord* TinyHeap::mem_allocate_work(size_t word_size, bool is_tlab) {
+HeapWord* LinyHeap::mem_allocate_work(size_t word_size, bool is_tlab) {
   const bool is_humongous = (!is_tlab && word_size >= _humongous_threshold_words);
 
   for (uint try_count = 1; ; try_count++) {
-    // 1. Lock-free fast path for small allocations.
     if (!is_humongous) {
       HeapWord* res = allocate_small_fast(word_size);
       if (res != nullptr) {
@@ -667,7 +788,6 @@ HeapWord* TinyHeap::mem_allocate_work(size_t word_size, bool is_tlab) {
       }
     }
 
-    // 2. Locked allocation / region refill.
     uint gc_count_before = 0;
     {
       MutexLocker ml(Heap_lock);
@@ -679,14 +799,12 @@ HeapWord* TinyHeap::mem_allocate_work(size_t word_size, bool is_tlab) {
         return res;
       }
       if (!is_init_completed()) {
-        // Out of memory during bootstrap.
         return nullptr;
       }
       gc_count_before = total_collections();
     }
 
-    // 3. Submit safepoint GC op.
-    VM_TinyCollectForAllocation op(word_size, is_tlab, gc_count_before);
+    VM_LinyCollectForAllocation op(word_size, is_tlab, gc_count_before);
     VMThread::execute(&op);
     drain_pending_os_returns();
     if (op.gc_succeeded()) {
@@ -695,17 +813,17 @@ HeapWord* TinyHeap::mem_allocate_work(size_t word_size, bool is_tlab) {
 
     if ((QueuedAllocationWarningCount > 0) &&
         (try_count % QueuedAllocationWarningCount == 0)) {
-      log_warning(gc, ergo)("TinyHeap::mem_allocate_work retries %u times, size=%zu %s",
+      log_warning(gc, ergo)("LinyHeap::mem_allocate_work retries %u times, size=%zu %s",
                             try_count, word_size, is_tlab ? "(TLAB)" : "");
     }
   }
 }
 
-HeapWord* TinyHeap::mem_allocate(size_t size) {
+HeapWord* LinyHeap::mem_allocate(size_t size) {
   return mem_allocate_work(size, false /* is_tlab */);
 }
 
-HeapWord* TinyHeap::allocate_new_tlab(size_t min_size,
+HeapWord* LinyHeap::allocate_new_tlab(size_t min_size,
                                       size_t requested_size,
                                       size_t* actual_size) {
   size_t req = MIN2(requested_size, max_tlab_size());
@@ -713,8 +831,7 @@ HeapWord* TinyHeap::allocate_new_tlab(size_t min_size,
     return nullptr;
   }
 
-  // Fast path: try to take req (or remaining >= min_size) from current Eden.
-  TinyRegion* eden = _current_eden.load_acquire();
+  LinyRegion* eden = _current_eden.load_acquire();
   if (eden != nullptr) {
     HeapWord* obj = eden->top();
     while (true) {
@@ -739,21 +856,20 @@ HeapWord* TinyHeap::allocate_new_tlab(size_t min_size,
   return res;
 }
 
-size_t TinyHeap::max_tlab_size() const {
-  // Whole-region TLABs up to region capacity minus alignment reserve.
-  return _region_words - ThreadLocalAllocBuffer::alignment_reserve();
+size_t LinyHeap::max_tlab_size() const {
+  return align_down(_humongous_threshold_words, MinObjAlignment);
 }
 
-size_t TinyHeap::tlab_capacity() const {
+size_t LinyHeap::tlab_capacity() const {
   return MAX2(_young_budget_bytes, _region_bytes);
 }
 
-size_t TinyHeap::tlab_used() const {
+size_t LinyHeap::tlab_used() const {
   return _eden_bytes;
 }
 
-size_t TinyHeap::unsafe_max_tlab_alloc() const {
-  TinyRegion* eden = _current_eden.load_relaxed();
+size_t LinyHeap::unsafe_max_tlab_alloc() const {
+  LinyRegion* eden = _current_eden.load_relaxed();
   if (eden != nullptr) {
     size_t free_bytes = eden->free_words() * HeapWordSize;
     if (free_bytes >= MinTLABSize) {
@@ -763,11 +879,11 @@ size_t TinyHeap::unsafe_max_tlab_alloc() const {
   return max_tlab_size() * HeapWordSize;
 }
 
-HeapWord* TinyHeap::allocate_in_to_survivor_slow(size_t word_size) {
+HeapWord* LinyHeap::allocate_in_to_survivor_slow(size_t word_size) {
   if ((uint32_t)_to_survivor_regions.length() >= _to_survivor_region_limit) {
     return nullptr;
   }
-  TinyRegion* r = allocate_low_region(TinyRegion::ToSurvivor);
+  LinyRegion* r = allocate_low_region(LinyRegion::ToSurvivor);
   if (r == nullptr) {
     return nullptr;
   }
@@ -775,8 +891,8 @@ HeapWord* TinyHeap::allocate_in_to_survivor_slow(size_t word_size) {
   return r->allocate(word_size);
 }
 
-HeapWord* TinyHeap::allocate_in_old_slow(size_t word_size) {
-  TinyRegion* r = allocate_low_region(TinyRegion::Old);
+HeapWord* LinyHeap::allocate_in_old_slow(size_t word_size) {
+  LinyRegion* r = allocate_low_region(LinyRegion::Old);
   if (r == nullptr) {
     return nullptr;
   }
@@ -788,14 +904,14 @@ HeapWord* TinyHeap::allocate_in_old_slow(size_t word_size) {
   return res;
 }
 
-void TinyHeap::free_region(TinyRegion* r) {
+void LinyHeap::free_region(LinyRegion* r) {
   r->reset_to_free();
   if (r->index() < _low_frontier && r->index() < _low_free_hint) {
     _low_free_hint = r->index();
   }
 }
 
-void TinyHeap::free_humongous_span(TinyRegion* start_r) {
+void LinyHeap::free_humongous_span(LinyRegion* start_r) {
   assert(start_r->is_starts_humongous(), "precondition");
   uint32_t start_idx = start_r->index();
   uint32_t span = start_r->humongous_span();
@@ -805,18 +921,18 @@ void TinyHeap::free_humongous_span(TinyRegion* start_r) {
 }
 
 static size_t compute_tapered_headroom(size_t live_bytes) {
-  // Full TinyHeapHeadroomPercent (default 100% -> 2x) up to 32 MB live set so
+  // Full LinyHeapHeadroomPercent (default 100% -> 2x) up to 32 MB live set so
   // tiny heaps stay fast, tapering excess above 32 MB to 35% to curb RSS bloat
   // on 64-200 MB workloads.
   const size_t knee = 32 * M;
   size_t base_live = MIN2(live_bytes, knee);
   size_t excess_live = (live_bytes > knee) ? (live_bytes - knee) : 0;
-  size_t h1 = (base_live * TinyHeapHeadroomPercent) / 100;
-  size_t h2 = (excess_live * TinyHeapHeadroomPercent * 35) / 10000;
+  size_t h1 = (base_live * LinyHeapHeadroomPercent) / 100;
+  size_t h2 = (excess_live * LinyHeapHeadroomPercent * 35) / 10000;
   return h1 + h2;
 }
 
-bool TinyHeap::reclaim_queued_pending_locked(bool high_end) {
+bool LinyHeap::reclaim_queued_pending_locked(bool high_end) {
   MutexLocker ml(_pending_os_returns_lock, Mutex::_no_safepoint_check_flag);
   if (_pending_os_returns.is_empty()) {
     return false;
@@ -831,12 +947,14 @@ bool TinyHeap::reclaim_queued_pending_locked(bool high_end) {
         _low_free_hint = b.start_idx;
       }
       for (uint32_t k = 0; k < b.len; k++) {
-        TinyRegion* r = &_regions[b.start_idx + k];
+        LinyRegion* r = &_regions[b.start_idx + k];
         assert(r->is_pending_return(), "queued region must be PendingReturn");
         r->reset_free_idle_gcs();
-        r->release_set_state(TinyRegion::Free);
+        r->release_set_state(LinyRegion::Free);
         reclaimed = true;
       }
+      assert(_pending_os_return_regions.load_relaxed() >= b.len, "accounting");
+      _pending_os_return_regions.sub_then_fetch((size_t)b.len);
     } else {
       _pending_os_returns.at_put(write_pos++, b);
     }
@@ -845,79 +963,123 @@ bool TinyHeap::reclaim_queued_pending_locked(bool high_end) {
   return reclaimed;
 }
 
-void TinyHeap::reclaim_pending_os_returns_at_safepoint() {
-  // Because drain_pending_os_returns() runs entirely under NoSafepointVerifier,
-  // no thread can be mid-madvise at a safepoint: every PendingReturn region is
-  // guaranteed to still be in _pending_os_returns and unadvised.
+void LinyHeap::reclaim_pending_os_returns_at_safepoint() {
+  // JavaThreads run drain_pending_os_returns() under NoSafepointVerifier and
+  // LinyServiceThread runs each popped batch under SuspendibleThreadSetJoiner:
+  // at a safepoint, every PendingReturn region is guaranteed to be in _pending_os_returns.
   for (int i = 0; i < _pending_os_returns.length(); i++) {
     PendingReturnBatch b = _pending_os_returns.at(i);
     if (b.start_idx < _low_frontier && b.start_idx < _low_free_hint) {
       _low_free_hint = b.start_idx;
     }
     for (uint32_t k = 0; k < b.len; k++) {
-      TinyRegion* r = &_regions[b.start_idx + k];
+      LinyRegion* r = &_regions[b.start_idx + k];
       assert(r->is_pending_return(), "queued region must be PendingReturn");
-      r->set_state(TinyRegion::Free);
+      r->set_state(LinyRegion::Free);
     }
   }
   _pending_os_returns.clear();
+  _pending_os_return_regions.store_relaxed(0);
 }
 
-void TinyHeap::drain_pending_os_returns() {
+static bool release_region_range_to_os(char* addr, size_t len) {
+#ifdef LINUX
+  return ::madvise(addr, len, MADV_DONTNEED) == 0;
+#else
+  return os::uncommit_memory(addr, len);
+#endif
+}
+
+void LinyHeap::drain_pending_os_returns() {
   Thread* thr = Thread::current_or_null();
-  if (thr == nullptr || !thr->is_Java_thread()) {
+  if (thr == nullptr) {
     return;
   }
-  // Never hit a safepoint poll here: callers in mem_allocate_work() may hold an
-  // uninitialized raw HeapWord* op.result() returned from VM_TinyCollectForAllocation.
-  NoSafepointVerifier nsv;
-  bool release_bitmap = false;
-  GrowableArrayCHeap<PendingReturnBatch, mtGC> local(8);
-  {
-    MutexLocker ml(_pending_os_returns_lock, Mutex::_no_safepoint_check_flag);
-    release_bitmap = _pending_bitmap_release;
-    _pending_bitmap_release = false;
-#ifdef LINUX
-    if (TinyReturnMemoryToOS && !_pending_os_returns.is_empty()) {
-      for (int i = 0; i < _pending_os_returns.length(); i++) {
-        local.append(_pending_os_returns.at(i));
-      }
-      _pending_os_returns.clear();
-    }
-#endif
+  const bool is_java = thr->is_Java_thread();
+  const bool is_conc = thr->is_ConcurrentGC_thread();
+  if (!is_java && !is_conc) {
+    return;
   }
 
-  if (release_bitmap) {
-    _mark_bitmap->clear_and_release();
-  }
-
-#ifdef LINUX
-  // Issue batched madvise(MADV_DONTNEED) outside locks and outside the STW safepoint.
-  for (int i = 0; i < local.length(); i++) {
-    PendingReturnBatch b = local.at(i);
+  auto finish_batch = [&](const PendingReturnBatch& b) {
     char* addr = (char*)_regions[b.start_idx].bottom();
     size_t len = (size_t)b.len << _region_shift;
-    bool ok = (::madvise(addr, len, MADV_DONTNEED) == 0);
+    bool ok = release_region_range_to_os(addr, len);
     if (ok) {
-      _os_returned_regions.add_then_fetch(b.len);
+      _os_returned_regions.add_then_fetch((size_t)b.len);
     }
+    assert(_pending_os_return_regions.load_relaxed() >= b.len, "accounting");
+    _pending_os_return_regions.sub_then_fetch((size_t)b.len);
     for (uint32_t k = 0; k < b.len; k++) {
-      TinyRegion* r = &_regions[b.start_idx + k];
+      LinyRegion* r = &_regions[b.start_idx + k];
       assert(r->is_pending_return(), "popped region must stay PendingReturn");
       if (ok) {
         r->set_os_returned(true);
       }
-      r->release_set_state(TinyRegion::Free);
+      r->release_set_state(LinyRegion::Free);
     }
-  }
-#endif
-}
+  };
 
-void TinyHeap::return_free_regions_to_os(bool eager_all) {
-  if (!TinyReturnMemoryToOS) {
+  if (is_java) {
+    // Never hit a safepoint poll here: callers in mem_allocate_work() may hold an
+    // uninitialized raw HeapWord* op.result() returned from VM_LinyCollectForAllocation.
+    NoSafepointVerifier nsv;
+    bool release_bitmap = false;
+    GrowableArrayCHeap<PendingReturnBatch, mtGC> local(8);
+    {
+      MutexLocker ml(_pending_os_returns_lock, Mutex::_no_safepoint_check_flag);
+      release_bitmap = _pending_bitmap_release;
+      _pending_bitmap_release = false;
+      if (LinyReturnMemoryToOS && !_pending_os_returns.is_empty()) {
+        for (int i = 0; i < _pending_os_returns.length(); i++) {
+          local.append(_pending_os_returns.at(i));
+        }
+        _pending_os_returns.clear();
+      }
+    }
+
+    if (release_bitmap) {
+      _mark_bitmap->clear_and_release();
+    }
+
+    for (int i = 0; i < local.length(); i++) {
+      finish_batch(local.at(i));
+    }
     return;
   }
-#ifdef LINUX
+
+  // ConcurrentGCThread (LinyServiceThread): drain one batch at a time inside
+  // SuspendibleThreadSetJoiner so safepoints are never raced and never starved.
+  while (true) {
+    SuspendibleThreadSetJoiner sts;
+    bool release_bitmap = false;
+    bool has_batch = false;
+    PendingReturnBatch batch{0, 0};
+    {
+      MutexLocker ml(_pending_os_returns_lock, Mutex::_no_safepoint_check_flag);
+      if (_pending_bitmap_release) {
+        release_bitmap = true;
+        _pending_bitmap_release = false;
+      } else if (LinyReturnMemoryToOS && !_pending_os_returns.is_empty()) {
+        batch = _pending_os_returns.pop();
+        has_batch = true;
+      }
+    }
+    if (release_bitmap) {
+      _mark_bitmap->clear_and_release();
+      continue;
+    }
+    if (!has_batch) {
+      break;
+    }
+    finish_batch(batch);
+  }
+}
+
+void LinyHeap::return_free_regions_to_os(bool eager_all, bool drain_cushions) {
+  if (!LinyReturnMemoryToOS) {
+    return;
+  }
   uint32_t batch_start = UINT32_MAX;
   uint32_t batch_len = 0;
 
@@ -926,35 +1088,36 @@ void TinyHeap::return_free_regions_to_os(bool eager_all) {
       return;
     }
     for (uint32_t k = 0; k < batch_len; k++) {
-      TinyRegion* r = &_regions[batch_start + k];
-      r->set_state(TinyRegion::PendingReturn);
+      LinyRegion* r = &_regions[batch_start + k];
+      r->set_state(LinyRegion::PendingReturn);
     }
     _pending_os_returns.append(PendingReturnBatch{ batch_start, batch_len });
+    _pending_os_return_regions.add_then_fetch((size_t)batch_len);
     batch_start = UINT32_MAX;
     batch_len = 0;
   };
 
-  // Cap total warm-hysteresis free regions at the active young budget so hot
-  // cycles avoid MADV_DONTNEED -> zero-page-fault ping-pong when _young_budget_bytes
-  // grows above 64 MB, while post-spike excess above the budget (or idle for >=2 GCs)
-  // is still returned immediately.
-  uint32_t young_budget_regs = (uint32_t)MAX2((size_t)32, _young_budget_bytes >> _region_shift);
-  uint32_t low_budget_regs   = young_budget_regs;
-  uint32_t high_budget_regs  = young_budget_regs;
-  uint32_t low_hyst_cap  = (TinyEdenCushionRegions == 0)
-                           ? 0 : MAX2((uint32_t)TinyEdenCushionRegions, low_budget_regs);
-  uint32_t high_hyst_cap = (TinyHumongousCushionRegions == 0)
-                           ? 0 : MAX2((uint32_t)TinyHumongousCushionRegions, high_budget_regs);
+  // On true-idle shrink (drain_cushions == true), release all warm cushions down to
+  // 1 low region and 0 high regions so idle processes drop to minimum physical RSS.
+  const uint32_t low_cushion  = drain_cushions ? MIN2((uint32_t)LinyEdenCushionRegions, 1u)
+                                               : (uint32_t)LinyEdenCushionRegions;
+  const uint32_t high_cushion = drain_cushions ? 0u
+                                               : (uint32_t)LinyHumongousCushionRegions;
 
-  // 1. Low end [0, _low_frontier): keep up to TinyEdenCushionRegions permanently warm,
-  // plus capped 1-GC hysteresis up to low_hyst_cap on Young GC.
+  uint32_t young_budget_regs = (uint32_t)MAX2((size_t)32, _young_budget_bytes >> _region_shift);
+  uint32_t low_hyst_cap  = (low_cushion == 0)
+                           ? 0 : MAX2(low_cushion, young_budget_regs);
+  uint32_t high_hyst_cap = (high_cushion == 0)
+                           ? 0 : MAX2(high_cushion, young_budget_regs);
+
+  // 1. Low end [0, _low_frontier)
   uint32_t kept_low = 0;
   uint32_t kept_low_hyst = 0;
   for (uint32_t i = 0; i < _low_frontier; i++) {
-    TinyRegion* r = &_regions[i];
+    LinyRegion* r = &_regions[i];
     if (r->is_free() && !r->os_returned()) {
       r->incr_free_idle_gcs();
-      if (kept_low < TinyEdenCushionRegions) {
+      if (kept_low < low_cushion) {
         kept_low++;
         r->reset_free_idle_gcs();
         flush_batch();
@@ -974,33 +1137,31 @@ void TinyHeap::return_free_regions_to_os(bool eager_all) {
   }
   flush_batch();
 
-  // 2. High end [_high_frontier, _num_regions): scan top-down so the warm
-  // humongous cushion and capped hysteresis stay at the highest indices.
+  // 2. High end [_high_frontier, _num_regions)
   uint32_t kept_high = 0;
   uint32_t kept_high_hyst = 0;
   for (int64_t i = (int64_t)_num_regions - 1; i >= (int64_t)_high_frontier; i--) {
-    TinyRegion* r = &_regions[i];
+    LinyRegion* r = &_regions[i];
     if (r->is_free() && !r->os_returned()) {
       r->incr_free_idle_gcs();
-      if (kept_high < TinyHumongousCushionRegions) {
+      if (kept_high < high_cushion) {
         kept_high++;
         r->reset_free_idle_gcs();
       } else if (!eager_all && r->free_idle_gcs() < 2 &&
                  (kept_high + kept_high_hyst) < high_hyst_cap) {
         kept_high_hyst++;
       } else {
-        // Mark excess above hysteresis cap for immediate return below.
         r->incr_free_idle_gcs();
       }
     }
   }
 
   for (uint32_t i = _high_frontier; i < _num_regions; i++) {
-    TinyRegion* r = &_regions[i];
+    LinyRegion* r = &_regions[i];
     if (r->is_free() && !r->os_returned()) {
-      bool in_cushion = (TinyHumongousCushionRegions > 0 && r->free_idle_gcs() == 0);
+      bool in_cushion = (high_cushion > 0 && r->free_idle_gcs() == 0);
       bool should_return = !in_cushion &&
-                           (eager_all || TinyHumongousCushionRegions == 0 || r->free_idle_gcs() >= 2);
+                           (eager_all || high_cushion == 0 || r->free_idle_gcs() >= 2);
       if (should_return) {
         if (batch_len == 0) {
           batch_start = i;
@@ -1014,10 +1175,9 @@ void TinyHeap::return_free_regions_to_os(bool eager_all) {
     }
   }
   flush_batch();
-#endif
 }
 
-void TinyHeap::update_gc_cpu_pacing(jlong gc_start_ns, jlong gc_end_ns) {
+void LinyHeap::update_gc_cpu_pacing(jlong gc_start_ns, jlong gc_end_ns) {
   if (gc_end_ns <= gc_start_ns) {
     _last_gc_end_ns = gc_end_ns;
     return;
@@ -1033,9 +1193,6 @@ void TinyHeap::update_gc_cpu_pacing(jlong gc_start_ns, jlong gc_end_ns) {
     const double target_pct = 100.0 / (1.0 + (double)GCTimeRatio);
     const double decay_pct  = target_pct * 0.5;
 
-    // Scale adaptive Eden ceiling with GCTimeRatio:
-    // GCTimeRatio <= 1 -> 0 MB (strict min-memory); 4 -> ~6 MB; 9 -> ~15 MB;
-    // 19 (default) -> 32 MB; >= 39 -> up to 64 MB.
     size_t ratio_cap = 0;
     if (GCTimeRatio > 1) {
       size_t scaled = ((size_t)(32 * M) * (size_t)GCTimeRatio) / 19;
@@ -1059,41 +1216,35 @@ void TinyHeap::update_gc_cpu_pacing(jlong gc_start_ns, jlong gc_end_ns) {
   _last_gc_end_ns = gc_end_ns;
 }
 
-void TinyHeap::recompute_pacing() {
+void LinyHeap::recompute_pacing() {
   size_t live = _survivor_bytes + _old_bytes + _humongous_bytes;
   _last_live_bytes = live;
 
-  // Exclude ephemeral YoungHumongous buffers from the headroom multiplier so
-  // short-lived streaming arrays do not inflate the soft heap target.
   size_t old_humongous = (_humongous_bytes > _young_humongous_bytes)
                          ? (_humongous_bytes - _young_humongous_bytes) : 0;
   size_t stable_live = _survivor_bytes + _old_bytes + old_humongous;
 
   size_t headroom = compute_tapered_headroom(stable_live);
   size_t target = live + headroom;
-  target = MAX2(target, TinyMinSoftTargetBytes);
+  target = MAX2(target, LinyMinSoftTargetBytes);
   target = MIN2(target, max_capacity());
 
   size_t avail_headroom = (target > live) ? (target - live) : _region_bytes;
-  uint effective_young_pct = TinyYoungPercent;
-  if (FLAG_IS_DEFAULT(TinyYoungPercent)) {
-    // Hold 2x observed survival + 5% margin as copy reserve (at least 10%),
-    // letting low-survival workloads use up to 90% of the exact same soft target.
+  uint effective_young_pct = LinyYoungPercent;
+  if (FLAG_IS_DEFAULT(LinyYoungPercent)) {
     uint reserve_pct = (uint)(2.0 * _young_surv_pct_ewma + 5.999);
     reserve_pct = MAX2(reserve_pct, 10u);
-    uint learned_pct = (reserve_pct < 100u) ? (100u - reserve_pct) : TinyYoungPercent;
-    effective_young_pct = clamp(learned_pct, TinyYoungPercent, 90u);
+    uint learned_pct = (reserve_pct < 100u) ? (100u - reserve_pct) : LinyYoungPercent;
+    effective_young_pct = clamp(learned_pct, LinyYoungPercent, 90u);
   }
 
   size_t young_budget = (avail_headroom * effective_young_pct) / 100;
   size_t floor_young = (GCTimeRatio <= 4)
-                       ? MIN2(TinyMinSoftTargetBytes, (size_t)(2 * M))
-                       : MIN2(TinyMinSoftTargetBytes, (size_t)(4 * M));
-  size_t min_young = MAX2((size_t)TinyEdenCushionRegions * _region_bytes, floor_young);
+                       ? MIN2(LinyMinSoftTargetBytes, (size_t)(2 * M))
+                       : MIN2(LinyMinSoftTargetBytes, (size_t)(4 * M));
+  size_t min_young = MAX2((size_t)LinyEdenCushionRegions * _region_bytes, floor_young);
   young_budget = MAX2(young_budget, min_young) + _adaptive_eden_extra_bytes;
 
-  // Always preserve learned copy reserve of remaining capacity under tight -Xmx
-  // so Young GC does not exhaust free regions and hit promotion failure.
   if (max_capacity() > live) {
     size_t max_safe_young = MAX2(_region_bytes,
                                  ((max_capacity() - live) * effective_young_pct) / 100);
@@ -1106,28 +1257,24 @@ void TinyHeap::recompute_pacing() {
   _young_allocated_bytes.store_relaxed(0);
 }
 
-void TinyHeap::update_old_pacing() {
-  // Called ONLY after an Old/Full GC when _old_bytes + _humongous_bytes reflects
-  // the true marked live tenured set (all dead Old and OldHumongous freed).
+void LinyHeap::update_old_pacing() {
   size_t true_tenured_live = _old_bytes + _humongous_bytes;
   _last_old_live_bytes = true_tenured_live;
 
   size_t trigger = true_tenured_live + compute_tapered_headroom(true_tenured_live);
-  trigger = MAX2(trigger, TinyMinSoftTargetBytes * 2);
+  trigger = MAX2(trigger, LinyMinSoftTargetBytes * 2);
 
   size_t cap_limit = (max_capacity() * 85) / 100;
   if (true_tenured_live < cap_limit) {
     trigger = MIN2(trigger, cap_limit);
   } else {
-    // Near-full tight -Xmx: allow at least half the remaining headroom (or 4 MB)
-    // of tenured growth before triggering another Old GC.
     size_t rem = (max_capacity() > true_tenured_live) ? (max_capacity() - true_tenured_live) : 0;
     trigger = MIN2(max_capacity(), true_tenured_live + MAX2(rem / 2, (size_t)(4 * M)));
   }
   _old_gc_trigger_bytes = trigger;
 }
 
-bool TinyHeap::should_trigger_old_gc() const {
+bool LinyHeap::should_trigger_old_gc() const {
   size_t old_humongous = (_humongous_bytes > _young_humongous_bytes)
                          ? (_humongous_bytes - _young_humongous_bytes) : 0;
   size_t tenured = _old_bytes + old_humongous;
@@ -1139,16 +1286,101 @@ bool TinyHeap::should_trigger_old_gc() const {
       tenured > _last_old_live_bytes + (2 * M)) {
     return true;
   }
+  // Periodic dead-spike reclaim during light ephemeral traffic (adopted from LeanGC,
+  // gated strictly on actual tenured growth above _last_old_live_bytes to avoid
+  // steady-state thrashing when a live Old cache experiences zero promotions).
+  if (LinyPeriodicIdleGCIntervalMs > 0 &&
+      tenured > _last_old_live_bytes + MAX2((size_t)(4 * M), _last_old_live_bytes / 4) &&
+      (_young_promoted_words * HeapWordSize) <= (64 * K)) {
+    jlong now_ns = os::javaTimeNanos();
+    if (_last_old_gc_ns > 0 &&
+        (now_ns - _last_old_gc_ns) / NANOSECS_PER_MILLISEC >= (jlong)LinyPeriodicIdleGCIntervalMs) {
+      return true;
+    }
+  }
   return false;
 }
 
-void TinyHeap::gc_prologue() {
+void LinyHeap::do_idle_collection() {
+  do_old_collection(false /* clear_soft_refs */,
+                    false /* force_compact */,
+                    0     /* needed_humongous_span */,
+                    true  /* is_idle */);
+}
+
+void LinyHeap::service_tick() {
+  if ((_service_thread != nullptr && _service_thread->should_terminate()) ||
+      SafepointSynchronize::is_at_safepoint()) {
+    return;
+  }
+
+  // Drain any queued OS returns left over from VMThread-initiated GCs.
+  drain_pending_os_returns();
+
+  jlong now_ns = os::javaTimeNanos();
+  uint interval_ms = LinyPeriodicIdleGCIntervalMs;
+
+  // 1. True-idle shrink: if no GC has happened for LinyPeriodicIdleGCIntervalMs,
+  //    run at most ONE idle Old/Mixed collection to reclaim dropped spikes, unload
+  //    dead classes, and drain warm cushions back to the OS.
+  if (interval_ms > 0 && !_idle_gc_done.load_relaxed()) {
+    jlong last_ns = _last_gc_activity_ns.load_relaxed();
+    jlong elapsed_ms = (now_ns - last_ns) / NANOSECS_PER_MILLISEC;
+    if (elapsed_ms >= (jlong)interval_ms) {
+      uint gc_count_before;
+      size_t cur_used;
+      size_t cur_cap;
+      {
+        MutexLocker ml(Heap_lock);
+        if (CollectedHeap::is_shutting_down()) {
+          return;
+        }
+        gc_count_before = total_collections();
+        cur_used = used();
+        cur_cap = capacity();
+      }
+      if (cur_used > 2 * M || cur_cap > cur_used + 2 * M) {
+        VM_LinyIdleCollect op(gc_count_before);
+        VMThread::execute(&op);
+        if (op.executed()) {
+          drain_pending_os_returns();
+          now_ns = os::javaTimeNanos();
+        }
+      } else {
+        _idle_gc_done.store_relaxed(true);
+        _trim_native_requested.store_relaxed(true);
+      }
+    }
+  }
+
+  // 2. Post-shrink native C-heap trim (glibc malloc_trim(0)) safely outside safepoints.
+  if (_trim_native_requested.load_relaxed() &&
+      os::can_trim_native_heap() &&
+      (_service_thread == nullptr || !_service_thread->should_terminate()) &&
+      !SafepointSynchronize::is_at_safepoint()) {
+    jlong since_trim_ms = (now_ns - _last_native_trim_ns) / NANOSECS_PER_MILLISEC;
+    if (_idle_gc_done.load_relaxed() || since_trim_ms >= 2000) {
+      {
+        MutexLocker ml(Heap_lock);
+        if (CollectedHeap::is_shutting_down()) {
+          return;
+        }
+      }
+      _trim_native_requested.store_relaxed(false);
+      _last_native_trim_ns = now_ns;
+      os::trim_native_heap();
+      log_debug(gc, heap)("LinyGC: trimmed native C-heap");
+    }
+  }
+}
+
+void LinyHeap::gc_prologue() {
   ensure_parsability(true /* retire_tlabs */);
   reclaim_pending_os_returns_at_safepoint();
   _current_eden.store_relaxed(nullptr);
 }
 
-void TinyHeap::gc_epilogue() {
+void LinyHeap::gc_epilogue() {
 #ifdef COMPILER2
   assert(DerivedPointerTable::is_empty(), "derived pointer present");
 #endif
@@ -1157,23 +1389,21 @@ void TinyHeap::gc_epilogue() {
   MemoryService::track_memory_usage();
 }
 
-HeapWord* TinyHeap::satisfy_failed_allocation(size_t word_size, bool is_tlab) {
+HeapWord* LinyHeap::satisfy_failed_allocation(size_t word_size, bool is_tlab) {
   assert(word_size != 0, "precondition");
   const bool is_humongous = (!is_tlab && word_size >= _humongous_threshold_words);
   const uint32_t needed_span = is_humongous
       ? (uint32_t)((word_size + _region_words - 1) / _region_words) : 0;
 
   bool clear_soft_refs = GCCause::should_clear_all_soft_refs(_gc_cause);
-
   const jlong pre_gc_soft_clock = java_lang_ref_SoftReference::clock();
 
-  // 1. Try Young GC first (reclaims Eden, Survivor, and dead YoungHumongous spans
-  //    without prematurely tenuring surviving YoungHumongous buffers into OldHumongous).
+  // 1. Try Young GC first.
   bool young_ok = do_young_collection(clear_soft_refs);
 
   struct SafepointSoftClockScope {
-    TinyHeap* _h;
-    SafepointSoftClockScope(TinyHeap* h, jlong clk) : _h(h) {
+    LinyHeap* _h;
+    SafepointSoftClockScope(LinyHeap* h, jlong clk) : _h(h) {
       _h->_safepoint_soft_ref_clock = clk;
       _h->_use_safepoint_soft_ref_clock = true;
     }
@@ -1215,7 +1445,7 @@ HeapWord* TinyHeap::satisfy_failed_allocation(size_t word_size, bool is_tlab) {
       : allocate_small_locked(word_size, is_tlab, true);
 }
 
-void TinyHeap::collect_at_safepoint(bool full) {
+void LinyHeap::collect_at_safepoint(bool full) {
   assert(!GCLocker::is_active(), "precondition");
   bool clear_soft_refs = GCCause::should_clear_all_soft_refs(_gc_cause);
   if (!full) {
@@ -1229,10 +1459,13 @@ void TinyHeap::collect_at_safepoint(bool full) {
     _use_safepoint_soft_ref_clock = false;
     return;
   }
-  do_old_collection(clear_soft_refs, true /* force_compact */, 0);
+  // Metadata threshold triggers Tier-1 Mixed GC (which marks the whole heap and
+  // unloads dead classes + purges Metaspace) without forcing Tier-2 slide compaction.
+  bool force_compact = (_gc_cause != GCCause::_metadata_GC_threshold);
+  do_old_collection(clear_soft_refs, force_compact, 0);
 }
 
-void TinyHeap::collect(GCCause::Cause cause) {
+void LinyHeap::collect(GCCause::Cause cause) {
   assert(!Heap_lock->owned_by_self(), "caller must not hold Heap_lock");
   uint gc_count_before = 0;
   uint full_gc_count_before = 0;
@@ -1242,17 +1475,17 @@ void TinyHeap::collect(GCCause::Cause cause) {
     full_gc_count_before = total_full_collections();
   }
   bool young_only = (cause == GCCause::_wb_young_gc);
-  VM_TinyGCCollect op(!young_only, gc_count_before, full_gc_count_before, cause);
+  VM_LinyGCCollect op(!young_only, gc_count_before, full_gc_count_before, cause);
   VMThread::execute(&op);
   drain_pending_os_returns();
 }
 
-void TinyHeap::do_full_collection(bool clear_all_soft_refs) {
+void LinyHeap::do_full_collection(bool clear_all_soft_refs) {
   do_old_collection(clear_all_soft_refs, true /* force_compact */, 0);
 }
 
-void TinyHeap::object_iterate(ObjectClosure* cl) {
-  auto iterate_region = [&](TinyRegion* r) {
+void LinyHeap::object_iterate(ObjectClosure* cl) {
+  auto iterate_region = [&](LinyRegion* r) {
     HeapWord* p = r->parse_start();
     HeapWord* t = r->top();
     while (p < t) {
@@ -1273,12 +1506,12 @@ void TinyHeap::object_iterate(ObjectClosure* cl) {
     iterate_region(&_regions[_old_regions.at(i)]);
   }
   for (int i = 0; i < _humongous_regions.length(); i++) {
-    TinyRegion* r = &_regions[_humongous_regions.at(i)];
+    LinyRegion* r = &_regions[_humongous_regions.at(i)];
     cl->do_object(cast_to_oop(r->bottom()));
   }
 }
 
-HeapWord* TinyHeap::allocate_loaded_archive_space(size_t word_size) {
+HeapWord* LinyHeap::allocate_loaded_archive_space(size_t word_size) {
   MutexLocker ml(Heap_lock);
   uint32_t num_regs = (uint32_t)((word_size + _region_words - 1) / _region_words);
   if (num_regs == 0 || _low_frontier + num_regs > _high_frontier) {
@@ -1293,8 +1526,8 @@ HeapWord* TinyHeap::allocate_loaded_archive_space(size_t word_size) {
   HeapWord* base = _regions[start_idx].bottom();
   HeapWord* archive_end = base + word_size;
   for (uint32_t i = 0; i < num_regs; i++) {
-    TinyRegion* r = &_regions[start_idx + i];
-    r->set_state(TinyRegion::Old);
+    LinyRegion* r = &_regions[start_idx + i];
+    r->set_state(LinyRegion::Old);
     r->set_archive(true);
     r->set_first_obj_offset(0);
     r->reset_free_idle_gcs();
@@ -1312,7 +1545,7 @@ HeapWord* TinyHeap::allocate_loaded_archive_space(size_t word_size) {
   return base;
 }
 
-void TinyHeap::complete_loaded_archive_space(MemRegion archive_space) {
+void LinyHeap::complete_loaded_archive_space(MemRegion archive_space) {
   assert(_archive_region_count > 0, "precondition");
   for (uint32_t i = 0; i < _archive_region_count; i++) {
     _regions[_archive_start_idx + i].set_first_obj_offset(0);
@@ -1331,7 +1564,7 @@ void TinyHeap::complete_loaded_archive_space(MemRegion archive_space) {
       for (uint32_t r = r_start + 1; r < r_last; r++) {
         _regions[r].set_first_obj_offset((uint32_t)_region_words);
       }
-      TinyRegion* last_r = &_regions[r_last];
+      LinyRegion* last_r = &_regions[r_last];
       uint32_t off = (p_end < last_r->top())
                      ? (uint32_t)pointer_delta(p_end, last_r->bottom())
                      : (uint32_t)pointer_delta(last_r->top(), last_r->bottom());
@@ -1341,13 +1574,13 @@ void TinyHeap::complete_loaded_archive_space(MemRegion archive_space) {
   }
 
   update_old_pacing();
-  log_info(gc, init)("TinyGC loaded CDS archived heap: %zuK (%u regions at idx %u)",
+  log_info(gc, init)("LinyGC loaded CDS archived heap: %zuK (%u regions at idx %u)",
                      archive_space.byte_size() / K, _archive_region_count, _archive_start_idx);
 }
 
-HeapWord* TinyHeap::block_start(const void* addr) const {
+HeapWord* LinyHeap::block_start(const void* addr) const {
   assert(is_in_reserved(addr), "outside reserved heap");
-  const TinyRegion* r = region_for(addr);
+  const LinyRegion* r = region_for(addr);
   if (r->is_humongous()) {
     return _regions[r->humongous_start()].bottom();
   }
@@ -1380,22 +1613,22 @@ HeapWord* TinyHeap::block_start(const void* addr) const {
   return last;
 }
 
-bool TinyHeap::block_is_obj(const HeapWord* addr) const {
+bool LinyHeap::block_is_obj(const HeapWord* addr) const {
   if (!is_in(addr)) {
     return false;
   }
   return block_start(addr) == addr && cast_to_oop(addr)->klass_or_null_acquire() != nullptr;
 }
 
-void TinyHeap::pin_object(JavaThread* thread, oop obj) {
+void LinyHeap::pin_object(JavaThread* thread, oop obj) {
   GCLocker::enter(thread);
 }
 
-void TinyHeap::unpin_object(JavaThread* thread, oop obj) {
+void LinyHeap::unpin_object(JavaThread* thread, oop obj) {
   GCLocker::exit(thread);
 }
 
-void TinyHeap::register_nmethod(nmethod* nm) {
+void LinyHeap::register_nmethod(nmethod* nm) {
   ScavengableNMethods::register_nmethod(nm);
   BarrierSetNMethod* bs_nm = BarrierSet::barrier_set()->barrier_set_nmethod();
   if (bs_nm != nullptr) {
@@ -1403,22 +1636,22 @@ void TinyHeap::register_nmethod(nmethod* nm) {
   }
 }
 
-void TinyHeap::unregister_nmethod(nmethod* nm) {
+void LinyHeap::unregister_nmethod(nmethod* nm) {
   ScavengableNMethods::unregister_nmethod(nm);
 }
 
-void TinyHeap::verify_nmethod(nmethod* nm) {
+void LinyHeap::verify_nmethod(nmethod* nm) {
   ScavengableNMethods::verify_nmethod(nm);
 }
 
-void TinyHeap::prepare_for_verify() {
+void LinyHeap::prepare_for_verify() {
   ensure_parsability(false);
 }
 
-class TinyVerifyOopClosure : public BasicOopIterateClosure {
-  const TinyHeap* _heap;
-  const TinyRegion* _containing_reg;
-  oop _containing_obj;
+class LinyVerifyOopClosure : public BasicOopIterateClosure {
+  const LinyHeap*   _heap;
+  const LinyRegion* _containing_reg;
+  oop  _containing_obj;
   bool _check_card;
   bool _imprecise_humongous_card;
 
@@ -1437,20 +1670,19 @@ class TinyVerifyOopClosure : public BasicOopIterateClosure {
               p2i(p), p2i(_containing_obj), p2i(target));
 
     if (_check_card && _heap->is_in_young(target)) {
-      TinyCardTable* ct = _heap->card_table();
+      LinyCardTable* ct = _heap->card_table();
       if (_imprecise_humongous_card) {
         CardTable::CardValue* start_c = ct->byte_for(_containing_reg->bottom());
         CardTable::CardValue* end_c   = ct->byte_for(_containing_reg->top() - 1) + 1;
-        guarantee(TinyCardTable::find_first_dirty_card(start_c, end_c) != end_c,
+        guarantee(LinyCardTable::find_first_dirty_card(start_c, end_c) != end_c,
                   "Verify failed: missing dirty card on humongous non-objArray " PTR_FORMAT " -> young " PTR_FORMAT,
                   p2i(_containing_obj), p2i(target));
       } else {
         CardTable::CardValue* field_card = ct->byte_for(p);
-        bool dirty = TinyCardTable::is_dirty(field_card);
+        bool dirty = LinyCardTable::is_dirty(field_card);
         if (!dirty && !_containing_obj->is_objArray()) {
-          // Mutator card-table barriers on non-objArray objects are imprecise and dirty the object header card.
           CardTable::CardValue* head_card = ct->byte_for(cast_from_oop<void*>(_containing_obj));
-          dirty = TinyCardTable::is_dirty(head_card);
+          dirty = LinyCardTable::is_dirty(head_card);
         }
         guarantee(dirty,
                   "Verify failed: clean card at field " PTR_FORMAT " in old obj " PTR_FORMAT " -> young " PTR_FORMAT,
@@ -1460,8 +1692,8 @@ class TinyVerifyOopClosure : public BasicOopIterateClosure {
   }
 
 public:
-  TinyVerifyOopClosure(const TinyHeap* heap,
-                       const TinyRegion* containing_reg,
+  LinyVerifyOopClosure(const LinyHeap* heap,
+                       const LinyRegion* containing_reg,
                        oop containing_obj,
                        bool check_card,
                        bool imprecise_humongous_card)
@@ -1477,12 +1709,12 @@ public:
   void do_oop(narrowOop* p) override { do_oop_work(p); }
 };
 
-void TinyHeap::verify(VerifyOption option) {
+void LinyHeap::verify(VerifyOption option) {
   guarantee(_low_frontier <= _high_frontier && _high_frontier <= _num_regions,
             "Invalid frontiers: low=%u high=%u num=%u", _low_frontier, _high_frontier, _num_regions);
 
   for (uint32_t i = 0; i < _low_frontier; i++) {
-    const TinyRegion& r = _regions[i];
+    const LinyRegion& r = _regions[i];
     guarantee(!r.is_humongous() && !r.is_uncommitted() && !r.is_to_survivor(),
               "Invalid region state %u in low half at idx %u", (uint)r.state(), i);
   }
@@ -1491,7 +1723,7 @@ void TinyHeap::verify(VerifyOption option) {
               "Non-uncommitted region in middle gap at idx %u", i);
   }
   for (uint32_t i = _high_frontier; i < _num_regions; i++) {
-    const TinyRegion& r = _regions[i];
+    const LinyRegion& r = _regions[i];
     guarantee(r.is_free() || r.is_pending_return() || r.is_humongous(),
               "Non-humongous state %u in high half at idx %u", (uint)r.state(), i);
   }
@@ -1503,11 +1735,11 @@ void TinyHeap::verify(VerifyOption option) {
   const bool check_old_to_young_cards = !_promotion_failed;
 
   auto verify_small_list = [&](const GrowableArrayCHeap<uint32_t, mtGC>& list,
-                               TinyRegion::State expected_state,
+                               LinyRegion::State expected_state,
                                bool is_old_gen) {
     for (int i = 0; i < list.length(); i++) {
       uint32_t idx = list.at(i);
-      const TinyRegion* r = &_regions[idx];
+      const LinyRegion* r = &_regions[idx];
       guarantee(r->state() == expected_state,
                 "Region %u state %u != expected %u", idx, (uint)r->state(), (uint)expected_state);
       HeapWord* p = r->parse_start();
@@ -1519,7 +1751,7 @@ void TinyHeap::verify(VerifyOption option) {
         HeapWord* limit = r->is_archive() ? _archive_end : t;
         guarantee(p + sz <= limit, "Object " PTR_FORMAT " (sz=%zu) overflows region %u top " PTR_FORMAT,
                   p2i(obj), sz, idx, p2i(limit));
-        TinyVerifyOopClosure vcl(this, r, obj,
+        LinyVerifyOopClosure vcl(this, r, obj,
                                  is_old_gen && check_old_to_young_cards,
                                  false /* imprecise_humongous_card */);
         obj->oop_iterate(&vcl);
@@ -1528,15 +1760,15 @@ void TinyHeap::verify(VerifyOption option) {
     }
   };
 
-  verify_small_list(_eden_regions, TinyRegion::Eden, false);
-  verify_small_list(_survivor_regions, TinyRegion::Survivor, false);
-  verify_small_list(_old_regions, TinyRegion::Old, true);
+  verify_small_list(_eden_regions, LinyRegion::Eden, false);
+  verify_small_list(_survivor_regions, LinyRegion::Survivor, false);
+  verify_small_list(_old_regions, LinyRegion::Old, true);
 
   size_t sum_hum_bytes = 0;
   size_t sum_yhum_bytes = 0;
   for (int i = 0; i < _humongous_regions.length(); i++) {
     uint32_t idx = _humongous_regions.at(i);
-    const TinyRegion* sr = &_regions[idx];
+    const LinyRegion* sr = &_regions[idx];
     guarantee(sr->is_starts_humongous(), "Expected StartsHumongous at idx %u", idx);
     uint32_t span = sr->humongous_span();
     guarantee(span > 0 && idx + span <= _num_regions, "Invalid humongous span %u at idx %u", span, idx);
@@ -1556,7 +1788,7 @@ void TinyHeap::verify(VerifyOption option) {
     guarantee(sr->bottom() + obj->size() == sr->top(), "Humongous top mismatch at idx %u", idx);
     if (!obj->is_typeArray()) {
       bool check_card = (!young_hum && !sr->fresh_humongous() && check_old_to_young_cards);
-      TinyVerifyOopClosure vcl(this, sr, obj, check_card, !obj->is_objArray());
+      LinyVerifyOopClosure vcl(this, sr, obj, check_card, !obj->is_objArray());
       obj->oop_iterate(&vcl);
     }
   }
@@ -1564,8 +1796,8 @@ void TinyHeap::verify(VerifyOption option) {
   guarantee(sum_yhum_bytes == _young_humongous_bytes, "YoungHumongous byte accounting mismatch");
 }
 
-void TinyHeap::print_heap_on(outputStream* st) const {
-  st->print_cr("TinyHeap: used=%zuK, capacity=%zuK, max=%zuK, regions=%zuK (low=%u, high=%u/%u)",
+void LinyHeap::print_heap_on(outputStream* st) const {
+  st->print_cr("LinyHeap: used=%zuK, capacity=%zuK, max=%zuK, regions=%zuK (low=%u, high=%u/%u)",
                used() / K, capacity() / K, max_capacity() / K, _region_bytes / K,
                _low_frontier, _high_frontier, _num_regions);
   st->print_cr("  eden=%zuK (%d), survivor=%zuK (%d), old=%zuK (%d), humongous=%zuK (%d, young=%zuK)",
@@ -1574,18 +1806,29 @@ void TinyHeap::print_heap_on(outputStream* st) const {
                _old_bytes / K, _old_regions.length(),
                _humongous_bytes / K, _humongous_regions.length(),
                _young_humongous_bytes / K);
-  st->print_cr("  soft_target=%zuK, young_budget=%zuK, os_returned=%zu/%zu regions",
+  st->print_cr("  soft_target=%zuK, young_budget=%zuK, os_returned=%zu(+%zu pending)/%zu regions",
                _soft_target_bytes / K, _young_budget_bytes / K,
-               _os_returned_regions.load_relaxed(), _committed_regions);
+               _os_returned_regions.load_relaxed(),
+               _pending_os_return_regions.load_relaxed(),
+               _committed_regions);
 }
 
-void TinyHeap::print_gc_on(outputStream* st) const {
+void LinyHeap::print_gc_on(outputStream* st) const {
   BarrierSet* bs = BarrierSet::barrier_set();
   if (bs != nullptr) {
     bs->print_on(st);
   }
 }
 
-bool TinyHeap::print_location(outputStream* st, void* addr) const {
-  return BlockLocationPrinter<TinyHeap>::print_location(st, addr);
+bool LinyHeap::print_location(outputStream* st, void* addr) const {
+  return BlockLocationPrinter<LinyHeap>::print_location(st, addr);
+}
+
+void LinyHeap::gc_threads_do(ThreadClosure* tc) const {
+  if (_workers != nullptr) {
+    _workers->threads_do(tc);
+  }
+  if (_service_thread != nullptr) {
+    tc->do_thread(_service_thread);
+  }
 }

@@ -22,22 +22,21 @@
  *
  */
 
-#ifndef SHARE_GC_TINY_TINYARGUMENTS_HPP
-#define SHARE_GC_TINY_TINYARGUMENTS_HPP
+#ifndef SHARE_GC_LINY_LINYARGUMENTS_HPP
+#define SHARE_GC_LINY_LINYARGUMENTS_HPP
 
 #include "gc/shared/gcArguments.hpp"
 
 class CollectedHeap;
 
-class TinyArguments : public GCArguments {
+class LinyArguments : public GCArguments {
 private:
   void initialize_alignments() override;
+  void set_heap_size() override;
   void initialize() override;
 
-public:
-  void set_heap_size() override;
   size_t conservative_max_heap_alignment() override;
   CollectedHeap* create_heap() override;
 };
 
-#endif // SHARE_GC_TINY_TINYARGUMENTS_HPP
+#endif // SHARE_GC_LINY_LINYARGUMENTS_HPP

@@ -22,7 +22,7 @@
  *
  */
 
-#include "gc/tiny/tinyMarkBitMap.hpp"
+#include "gc/liny/linyMarkBitMap.hpp"
 #include "memory/memoryReserver.hpp"
 #include "nmt/memTracker.hpp"
 #include "runtime/java.hpp"
@@ -32,7 +32,7 @@
 #include <sys/mman.h>
 #endif
 
-TinyMarkBitMap::TinyMarkBitMap(MemRegion covered)
+LinyMarkBitMap::LinyMarkBitMap(MemRegion covered)
   : _covered(covered),
     _page_size(os::vm_page_size()),
     _byte_size(0),
@@ -41,7 +41,7 @@ TinyMarkBitMap::TinyMarkBitMap(MemRegion covered)
     _high_committed_start(nullptr),
     _bm() {}
 
-void TinyMarkBitMap::initialize() {
+void LinyMarkBitMap::initialize() {
   size_t num_bits = _covered.word_size();
   size_t num_bytes = BitMap::calc_size_in_words(num_bits) * sizeof(BitMap::bm_word_t);
   size_t gran = MAX2(_page_size, os::vm_allocation_granularity());
@@ -49,7 +49,7 @@ void TinyMarkBitMap::initialize() {
 
   ReservedSpace rs = MemoryReserver::reserve(_byte_size, gran, _page_size, mtGC);
   if (!rs.is_reserved()) {
-    vm_exit_during_initialization("Could not reserve enough space for TinyGC mark bitmap");
+    vm_exit_during_initialization("Could not reserve enough space for LinyGC mark bitmap");
   }
   MemTracker::record_virtual_memory_tag(rs, mtGC);
 
@@ -59,7 +59,7 @@ void TinyMarkBitMap::initialize() {
   _bm = BitMapView((BitMap::bm_word_t*)_base, num_bits);
 }
 
-void TinyMarkBitMap::ensure_committed(HeapWord* low_end, HeapWord* high_start) {
+void LinyMarkBitMap::ensure_committed(HeapWord* low_end, HeapWord* high_start) {
   // Low range: [_covered.start(), low_end)
   if (low_end > _covered.start()) {
     size_t bits = addr_to_bit(low_end);
@@ -68,7 +68,7 @@ void TinyMarkBitMap::ensure_committed(HeapWord* low_end, HeapWord* high_start) {
     if (needed > _low_committed_end) {
       size_t delta = (size_t)(needed - _low_committed_end);
       os::commit_memory_or_exit(_low_committed_end, delta, _page_size, !ExecMem,
-                                "TinyGC mark bitmap low commit");
+                                "LinyGC mark bitmap low commit");
       _low_committed_end = needed;
     }
   }
@@ -81,7 +81,7 @@ void TinyMarkBitMap::ensure_committed(HeapWord* low_end, HeapWord* high_start) {
     if (needed < _high_committed_start) {
       size_t delta = (size_t)(_high_committed_start - needed);
       os::commit_memory_or_exit(needed, delta, _page_size, !ExecMem,
-                                "TinyGC mark bitmap high commit");
+                                "LinyGC mark bitmap high commit");
       _high_committed_start = needed;
     }
   }
@@ -99,7 +99,7 @@ static void zero_and_release_pages(char* start, size_t len) {
   memset(start, 0, len);
 }
 
-void TinyMarkBitMap::clear_and_release() {
+void LinyMarkBitMap::clear_and_release() {
   if (_low_committed_end > _base) {
     zero_and_release_pages(_base, (size_t)(_low_committed_end - _base));
   }

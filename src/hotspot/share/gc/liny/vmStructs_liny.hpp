@@ -22,32 +22,21 @@
  *
  */
 
-#include "gc/tiny/tinyHeap.hpp"
-#include "gc/tiny/tinyMemoryPool.hpp"
+#ifndef SHARE_GC_LINY_VMSTRUCTS_LINY_HPP
+#define SHARE_GC_LINY_VMSTRUCTS_LINY_HPP
 
-TinyMemoryPool::TinyMemoryPool(TinyHeap* heap)
-  : CollectedMemoryPool("Tiny Heap",
-                        heap->capacity(),
-                        heap->max_capacity(),
-                        false /* support_usage_threshold */),
-    _heap(heap) {}
+#include "gc/liny/linyHeap.hpp"
 
-size_t TinyMemoryPool::committed_in_bytes() {
-  return _heap->capacity();
-}
+#define VM_STRUCTS_LINYGC(nonstatic_field,                         \
+                          volatile_nonstatic_field,                \
+                          static_field)
 
-size_t TinyMemoryPool::used_in_bytes() {
-  return _heap->used();
-}
+#define VM_TYPES_LINYGC(declare_type,                              \
+                        declare_toplevel_type,                     \
+                        declare_integer_type)                      \
+  declare_type(LinyHeap, CollectedHeap)
 
-size_t TinyMemoryPool::max_size() const {
-  return _heap->max_capacity();
-}
+#define VM_INT_CONSTANTS_LINYGC(declare_constant,                  \
+                                declare_constant_with_value)
 
-MemoryUsage TinyMemoryPool::get_memory_usage() {
-  size_t init_sz = initial_size();
-  size_t max_sz  = max_size();
-  size_t used    = used_in_bytes();
-  size_t comm    = committed_in_bytes();
-  return MemoryUsage(init_sz, used, comm, max_sz);
-}
+#endif // SHARE_GC_LINY_VMSTRUCTS_LINY_HPP

@@ -88,8 +88,8 @@ bool VM_GC_Operation::skip_operation() const {
 }
 
 static bool should_use_gclocker() {
-  // Serial, Parallel, and Tiny use GCLocker to synchronize with threads in JNI critical-sections, in order to handle pinned objects.
-  return UseSerialGC || UseParallelGC || UseTinyGC;
+  // Serial, Parallel, and Liny use GCLocker to synchronize with threads in JNI critical-sections, in order to handle pinned objects.
+  return UseSerialGC || UseParallelGC || UseLinyGC;
 }
 
 static void block_if_java_thread() {

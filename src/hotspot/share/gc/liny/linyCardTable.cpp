@@ -22,8 +22,8 @@
  *
  */
 
-#include "gc/tiny/tinyCardTable.hpp"
-#include "gc/tiny/tinyHeap.inline.hpp"
+#include "gc/liny/linyCardTable.hpp"
+#include "gc/liny/linyHeap.inline.hpp"
 #include "logging/log.hpp"
 #include "memory/memoryReserver.hpp"
 #include "nmt/memTracker.hpp"
@@ -31,12 +31,12 @@
 #include "runtime/os.hpp"
 #include "utilities/align.hpp"
 
-TinyCardTable::TinyCardTable(MemRegion whole_heap)
+LinyCardTable::LinyCardTable(MemRegion whole_heap)
   : CardTable(whole_heap),
     _low_committed_end(nullptr),
     _high_committed_start(nullptr) {}
 
-void TinyCardTable::initialize_tiny() {
+void LinyCardTable::initialize_liny() {
   size_t num_cards = cards_required(_whole_heap.word_size());
   size_t num_bytes = num_cards * sizeof(CardValue);
   const size_t rs_align = MAX2(_page_size, os::vm_allocation_granularity());
@@ -44,7 +44,7 @@ void TinyCardTable::initialize_tiny() {
 
   ReservedSpace rs = MemoryReserver::reserve(_byte_map_size, rs_align, _page_size, mtGC);
   if (!rs.is_reserved()) {
-    vm_exit_during_initialization("Could not reserve enough space for TinyGC card table");
+    vm_exit_during_initialization("Could not reserve enough space for LinyGC card table");
   }
 
   MemTracker::record_virtual_memory_tag(rs, mtGC);
@@ -60,10 +60,10 @@ void TinyCardTable::initialize_tiny() {
   _covered[0] = _whole_heap;
   _covered[1] = MemRegion(_whole_heap.end(), (size_t)0);
 
-  log_debug(gc, init)("TinyCardTable reserved %zuK (0K committed)", _byte_map_size / K);
+  log_debug(gc, init)("LinyCardTable reserved %zuK (0K committed)", _byte_map_size / K);
 }
 
-void TinyCardTable::ensure_committed_low(HeapWord* end_addr) {
+void LinyCardTable::ensure_committed_low(HeapWord* end_addr) {
   if (end_addr <= _whole_heap.start()) {
     return;
   }
@@ -74,12 +74,12 @@ void TinyCardTable::ensure_committed_low(HeapWord* end_addr) {
   }
   size_t bytes = pointer_delta(needed, _low_committed_end, sizeof(CardValue));
   os::commit_memory_or_exit((char*)_low_committed_end, bytes, _page_size, !ExecMem,
-                            "TinyGC card table low expansion");
+                            "LinyGC card table low expansion");
   memset(_low_committed_end, clean_card_val(), bytes);
   _low_committed_end = needed;
 }
 
-void TinyCardTable::ensure_committed_high(HeapWord* start_addr) {
+void LinyCardTable::ensure_committed_high(HeapWord* start_addr) {
   if (start_addr >= _whole_heap.end()) {
     return;
   }
@@ -92,11 +92,11 @@ void TinyCardTable::ensure_committed_high(HeapWord* start_addr) {
   // Commit without touching pages: typeArray humongous spans never touch their
   // card bytes, so those pages stay 0 bytes physical RSS on Linux.
   os::commit_memory_or_exit((char*)needed, bytes, _page_size, !ExecMem,
-                            "TinyGC card table high expansion");
+                            "LinyGC card table high expansion");
   _high_committed_start = needed;
 }
 
-void TinyCardTable::clear_range(HeapWord* start, HeapWord* end) {
+void LinyCardTable::clear_range(HeapWord* start, HeapWord* end) {
   if (start >= end) {
     return;
   }
@@ -105,7 +105,7 @@ void TinyCardTable::clear_range(HeapWord* start, HeapWord* end) {
   memset(c_start, clean_card_val(), pointer_delta(c_end, c_start, sizeof(CardValue)));
 }
 
-void TinyCardTable::dirty_range(HeapWord* start, HeapWord* end) {
+void LinyCardTable::dirty_range(HeapWord* start, HeapWord* end) {
   if (start >= end) {
     return;
   }
@@ -114,6 +114,6 @@ void TinyCardTable::dirty_range(HeapWord* start, HeapWord* end) {
   memset(c_start, dirty_card_val(), pointer_delta(c_end, c_start, sizeof(CardValue)));
 }
 
-bool TinyCardTable::is_in_young(const void* p) const {
-  return TinyHeap::heap()->is_in_young(p);
+bool LinyCardTable::is_in_young(const void* p) const {
+  return LinyHeap::heap()->is_in_young(p);
 }

@@ -22,20 +22,19 @@
  *
  */
 
-#ifndef SHARE_GC_TINY_TINYMARKBITMAP_HPP
-#define SHARE_GC_TINY_TINYMARKBITMAP_HPP
+#ifndef SHARE_GC_LINY_LINYMARKBITMAP_HPP
+#define SHARE_GC_LINY_LINYMARKBITMAP_HPP
 
 #include "memory/allocation.hpp"
 #include "memory/memRegion.hpp"
 #include "oops/oop.hpp"
-#include "utilities/bitMap.hpp"
+#include "utilities/bitMap.inline.hpp"
 #include "utilities/globalDefinitions.hpp"
 
 // Lazy-committed mark bitmap (1 bit per HeapWord = 1/64 of heap).
-// Short-lived applications that never trigger an Old/Full GC pay 0 bytes RSS.
-// After an Old/Full GC completes, clear_and_release() returns its pages to
-// the OS via madvise(MADV_DONTNEED) so steady-state RSS drops back to 0.
-class TinyMarkBitMap : public CHeapObj<mtGC> {
+// Supports both serial mark() and lock-free atomic par_mark() for parallel
+// Major GC marking. Released back to OS post-safepoint (0 bytes steady-state RSS).
+class LinyMarkBitMap : public CHeapObj<mtGC> {
 private:
   MemRegion  _covered;
   size_t     _page_size;
@@ -54,7 +53,7 @@ private:
   }
 
 public:
-  explicit TinyMarkBitMap(MemRegion covered);
+  explicit LinyMarkBitMap(MemRegion covered);
 
   void initialize();
 
@@ -72,6 +71,7 @@ public:
     return is_marked(cast_from_oop<HeapWord*>(obj));
   }
 
+  // Serial marking (single-threaded Major GC).
   bool mark(oop obj) {
     size_t bit = addr_to_bit(cast_from_oop<HeapWord*>(obj));
     if (_bm.at(bit)) {
@@ -79,6 +79,15 @@ public:
     }
     _bm.set_bit(bit);
     return true;
+  }
+
+  // Lock-free atomic marking (parallel Major GC).
+  bool par_mark(oop obj) {
+    size_t bit = addr_to_bit(cast_from_oop<HeapWord*>(obj));
+    if (_bm.par_at(bit, memory_order_relaxed)) {
+      return false;
+    }
+    return _bm.par_set_bit(bit, memory_order_relaxed);
   }
 
   HeapWord* get_next_marked_addr(const HeapWord* start, const HeapWord* limit) const {
@@ -89,4 +98,4 @@ public:
   }
 };
 
-#endif // SHARE_GC_TINY_TINYMARKBITMAP_HPP
+#endif // SHARE_GC_LINY_LINYMARKBITMAP_HPP

@@ -5483,7 +5483,7 @@ address AOTRuntimeConstants::_field_addresses_list[] = {
 };
 
 address AOTRuntimeConstants::card_table_base_address() {
-  assert(UseSerialGC || UseParallelGC || UseTinyGC, "Only these GCs have constant card table base");
+  assert(UseSerialGC || UseParallelGC || UseLinyGC, "Only these GCs have constant card table base");
   return (address)&_aot_runtime_constants._card_table_base;
 }
 

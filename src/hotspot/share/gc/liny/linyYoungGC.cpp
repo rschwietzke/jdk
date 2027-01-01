@@ -25,6 +25,7 @@
 #include "classfile/classLoaderData.inline.hpp"
 #include "classfile/classLoaderDataGraph.hpp"
 #include "compiler/oopMap.hpp"
+#include "gc/liny/linyHeap.inline.hpp"
 #include "gc/shared/ageTable.inline.hpp"
 #include "gc/shared/collectedHeap.inline.hpp"
 #include "gc/shared/continuationGCSupport.inline.hpp"
@@ -37,7 +38,6 @@
 #include "gc/shared/referenceProcessorPhaseTimes.hpp"
 #include "gc/shared/scavengableNMethods.hpp"
 #include "gc/shared/weakProcessor.hpp"
-#include "gc/tiny/tinyHeap.inline.hpp"
 #include "logging/log.hpp"
 #include "memory/iterator.inline.hpp"
 #include "memory/universe.hpp"
@@ -51,18 +51,18 @@
 #include "utilities/copy.hpp"
 #include "utilities/stack.inline.hpp"
 
-class TinyYoungGC {
+class LinyYoungGC {
 public:
-  static inline void scan_evacuated_objs(TinyHeap* heap) {
+  static inline void scan_evacuated_objs(LinyHeap* heap) {
     heap->scan_evacuated_objs();
   }
 
-  static inline oop copy_obj(TinyHeap* heap, oop obj, bool& dst_is_young) {
+  static inline oop copy_obj(LinyHeap* heap, oop obj, bool& dst_is_young) {
     return heap->copy_to_survivor_or_old(obj, dst_is_young);
   }
 
   template <typename T, typename Func>
-  static inline void try_scavenge(TinyHeap* heap, T* p, Func&& on_young_target) {
+  static inline void try_scavenge(LinyHeap* heap, T* p, Func&& on_young_target) {
     T heap_oop = RawAccess<>::oop_load(p);
     if (CompressedOops::is_null(heap_oop)) {
       return;
@@ -70,17 +70,17 @@ public:
     oop obj = CompressedOops::decode_not_null(heap_oop);
     uint8_t attr = heap->fast_attr_for(obj);
 
-    if (attr == TinyHeap::AttrNotInCSet) {
+    if (attr == LinyHeap::AttrNotInCSet) {
       return;
     }
 
-    if (attr == TinyHeap::AttrInCSet) {
+    if (attr == LinyHeap::AttrInCSet) {
       bool dst_is_young;
       oop new_obj;
       if (obj->is_forwarded()) {
         new_obj = obj->forwardee();
         uint8_t dst_attr = heap->fast_attr_for(new_obj);
-        dst_is_young = (dst_attr == TinyHeap::AttrToSurvivor || dst_attr == TinyHeap::AttrInCSet);
+        dst_is_young = (dst_attr == LinyHeap::AttrToSurvivor || dst_attr == LinyHeap::AttrInCSet);
       } else {
         new_obj = heap->copy_to_survivor_or_old(obj, dst_is_young);
       }
@@ -91,14 +91,14 @@ public:
       return;
     }
 
-    if (attr == TinyHeap::AttrToSurvivor) {
+    if (attr == LinyHeap::AttrToSurvivor) {
       on_young_target(obj);
       return;
     }
 
     // AttrYoungHumongous
-    TinyRegion* r = heap->region_for(obj);
-    TinyRegion* sr = heap->region_at(r->humongous_start());
+    LinyRegion* r = heap->region_for(obj);
+    LinyRegion* sr = heap->region_at(r->humongous_start());
     if (!sr->young_humongous_alive()) {
       sr->set_young_humongous_alive(true);
       if (sr->is_objarray_humongous()) {
@@ -109,40 +109,40 @@ public:
   }
 };
 
-class TinyRootScanClosure : public OopClosure {
-  TinyHeap* _heap;
+class LinyRootScanClosure : public OopClosure {
+  LinyHeap* _heap;
 
   template <typename T>
   void do_oop_work(T* p) {
-    TinyYoungGC::try_scavenge(_heap, p, [](oop) {});
+    LinyYoungGC::try_scavenge(_heap, p, [](oop) {});
   }
 
 public:
-  explicit TinyRootScanClosure(TinyHeap* heap) : _heap(heap) {}
+  explicit LinyRootScanClosure(LinyHeap* heap) : _heap(heap) {}
   void do_oop(oop* p) override       { do_oop_work(p); }
   void do_oop(narrowOop* p) override { do_oop_work(p); }
 };
 
-class TinyCLDScanClosure : public CLDClosure {
+class LinyCLDScanClosure : public CLDClosure {
   class CLDOopClosure : public OopClosure {
-    TinyHeap* _heap;
+    LinyHeap* _heap;
   public:
     bool _has_oops_into_young;
 
-    explicit CLDOopClosure(TinyHeap* heap)
+    explicit CLDOopClosure(LinyHeap* heap)
       : _heap(heap), _has_oops_into_young(false) {}
 
     void do_oop(oop* p) override {
-      TinyYoungGC::try_scavenge(_heap, p, [&](oop) {
+      LinyYoungGC::try_scavenge(_heap, p, [&](oop) {
         _has_oops_into_young = true;
       });
     }
     void do_oop(narrowOop* p) override { ShouldNotReachHere(); }
   };
 
-  TinyHeap* _heap;
+  LinyHeap* _heap;
 public:
-  explicit TinyCLDScanClosure(TinyHeap* heap) : _heap(heap) {}
+  explicit LinyCLDScanClosure(LinyHeap* heap) : _heap(heap) {}
 
   void do_cld(ClassLoaderData* cld) override {
     if (!cld->has_modified_oops()) {
@@ -156,19 +156,19 @@ public:
   }
 };
 
-class TinyOldGenScanClosure : public BasicOopIterateClosure {
-  TinyHeap*      _heap;
-  TinyCardTable* _ct;
+class LinyOldGenScanClosure : public BasicOopIterateClosure {
+  LinyHeap*      _heap;
+  LinyCardTable* _ct;
 
   template <typename T>
   void do_oop_work(T* p) {
-    TinyYoungGC::try_scavenge(_heap, p, [&](oop) {
+    LinyYoungGC::try_scavenge(_heap, p, [&](oop) {
       _ct->inline_write_ref_field_gc(p);
     });
   }
 
 public:
-  TinyOldGenScanClosure(TinyHeap* heap, ReferenceProcessor* rp)
+  LinyOldGenScanClosure(LinyHeap* heap, ReferenceProcessor* rp)
     : BasicOopIterateClosure(rp), _heap(heap), _ct(heap->card_table()) {}
 
   void do_oop(oop* p) override       { do_oop_work(p); }
@@ -176,9 +176,9 @@ public:
 };
 
 template <bool TrackCards>
-class TinyEvacScanClosure : public BasicOopIterateClosure {
-  TinyHeap*      _heap;
-  TinyCardTable* _ct;
+class LinyEvacScanClosure : public BasicOopIterateClosure {
+  LinyHeap*      _heap;
+  LinyCardTable* _ct;
 
   static constexpr uint RING_SIZE = 8;
   static constexpr uint RING_MASK = RING_SIZE - 1;
@@ -197,12 +197,12 @@ class TinyEvacScanClosure : public BasicOopIterateClosure {
       new_obj = obj->forwardee();
       if (TrackCards) {
         uint8_t dst_attr = _heap->fast_attr_for(new_obj);
-        dst_is_young = (dst_attr == TinyHeap::AttrToSurvivor || dst_attr == TinyHeap::AttrInCSet);
+        dst_is_young = (dst_attr == LinyHeap::AttrToSurvivor || dst_attr == LinyHeap::AttrInCSet);
       } else {
         dst_is_young = false;
       }
     } else {
-      new_obj = TinyYoungGC::copy_obj(_heap, obj, dst_is_young);
+      new_obj = LinyYoungGC::copy_obj(_heap, obj, dst_is_young);
     }
     RawAccess<IS_NOT_NULL>::oop_store(p, new_obj);
     if (TrackCards && dst_is_young) {
@@ -217,10 +217,10 @@ class TinyEvacScanClosure : public BasicOopIterateClosure {
     }
     oop obj = CompressedOops::decode_not_null(heap_oop);
     uint8_t attr = _heap->fast_attr_for(obj);
-    if (attr == TinyHeap::AttrNotInCSet) {
+    if (attr == LinyHeap::AttrNotInCSet) {
       return;
     }
-    if (attr == TinyHeap::AttrInCSet) {
+    if (attr == LinyHeap::AttrInCSet) {
       Prefetch::write(cast_from_oop<void*>(obj), 0);
       if (_count == RING_SIZE) {
         Slot& s = _ring[_head];
@@ -236,15 +236,15 @@ class TinyEvacScanClosure : public BasicOopIterateClosure {
       }
       return;
     }
-    if (attr == TinyHeap::AttrToSurvivor) {
+    if (attr == LinyHeap::AttrToSurvivor) {
       if (TrackCards) {
         _ct->inline_write_ref_field_gc(p);
       }
       return;
     }
     // AttrYoungHumongous
-    TinyRegion* r = _heap->region_for(obj);
-    TinyRegion* sr = _heap->region_at(r->humongous_start());
+    LinyRegion* r = _heap->region_for(obj);
+    LinyRegion* sr = _heap->region_at(r->humongous_start());
     if (!sr->young_humongous_alive()) {
       sr->set_young_humongous_alive(true);
       if (sr->is_objarray_humongous()) {
@@ -257,11 +257,11 @@ class TinyEvacScanClosure : public BasicOopIterateClosure {
   }
 
 public:
-  TinyEvacScanClosure(TinyHeap* heap, ReferenceProcessor* rp)
+  LinyEvacScanClosure(LinyHeap* heap, ReferenceProcessor* rp)
     : BasicOopIterateClosure(rp), _heap(heap), _ct(heap->card_table()), _head(0), _count(0) {}
 
-  ~TinyEvacScanClosure() {
-    assert(_count == 0, "TinyEvacScanClosure ring must be flushed before destruction");
+  ~LinyEvacScanClosure() {
+    assert(_count == 0, "LinyEvacScanClosure ring must be flushed before destruction");
   }
 
   inline void flush() {
@@ -275,7 +275,7 @@ public:
 
   void do_oop(narrowOop* p) override { do_narrow_oop_ring(p); }
   void do_oop(oop* p) override {
-    TinyYoungGC::try_scavenge(_heap, p, [&](oop) {
+    LinyYoungGC::try_scavenge(_heap, p, [&](oop) {
       if (TrackCards) {
         _ct->inline_write_ref_field_gc(p);
       }
@@ -283,34 +283,34 @@ public:
   }
 };
 
-class TinyPromoFailureClosure : public BasicOopIterateClosure {
-  TinyHeap* _heap;
+class LinyPromoFailureClosure : public BasicOopIterateClosure {
+  LinyHeap* _heap;
 
   template <typename T>
   void do_oop_work(T* p) {
-    TinyYoungGC::try_scavenge(_heap, p, [](oop) {});
+    LinyYoungGC::try_scavenge(_heap, p, [](oop) {});
   }
 
 public:
-  TinyPromoFailureClosure(TinyHeap* heap, ReferenceProcessor* rp)
+  LinyPromoFailureClosure(LinyHeap* heap, ReferenceProcessor* rp)
     : BasicOopIterateClosure(rp), _heap(heap) {}
 
   void do_oop(oop* p) override       { do_oop_work(p); }
   void do_oop(narrowOop* p) override { do_oop_work(p); }
 };
 
-class TinyYoungIsAliveClosure : public BoolObjectClosure {
-  TinyHeap* _heap;
+class LinyYoungIsAliveClosure : public BoolObjectClosure {
+  LinyHeap* _heap;
 public:
-  explicit TinyYoungIsAliveClosure(TinyHeap* heap) : _heap(heap) {}
+  explicit LinyYoungIsAliveClosure(LinyHeap* heap) : _heap(heap) {}
 
   bool do_object_b(oop p) override {
-    TinyRegion* r = _heap->region_for(p);
+    LinyRegion* r = _heap->region_for(p);
     if (r->in_cset()) {
       return p->is_forwarded();
     }
     if (r->is_humongous()) {
-      TinyRegion* sr = _heap->region_at(r->humongous_start());
+      LinyRegion* sr = _heap->region_at(r->humongous_start());
       if (_heap->is_young_humongous(sr)) {
         return sr->young_humongous_alive();
       }
@@ -319,13 +319,13 @@ public:
   }
 };
 
-class TinyYoungKeepAliveClosure : public OopClosure {
-  TinyHeap*      _heap;
-  TinyCardTable* _ct;
+class LinyYoungKeepAliveClosure : public OopClosure {
+  LinyHeap*      _heap;
+  LinyCardTable* _ct;
 
   template <typename T>
   void do_oop_work(T* p) {
-    TinyYoungGC::try_scavenge(_heap, p, [&](oop) {
+    LinyYoungGC::try_scavenge(_heap, p, [&](oop) {
       if (_heap->is_in_reserved(p) && !_heap->region_for(p)->is_young_small()) {
         _ct->inline_write_ref_field_gc(p);
       }
@@ -333,20 +333,20 @@ class TinyYoungKeepAliveClosure : public OopClosure {
   }
 
 public:
-  explicit TinyYoungKeepAliveClosure(TinyHeap* heap)
+  explicit LinyYoungKeepAliveClosure(LinyHeap* heap)
     : _heap(heap), _ct(heap->card_table()) {}
 
   void do_oop(oop* p) override       { do_oop_work(p); }
   void do_oop(narrowOop* p) override { do_oop_work(p); }
 };
 
-class TinyAdjustWeakRootClosure : public OopClosure {
-  TinyHeap* _heap;
+class LinyAdjustWeakRootClosure : public OopClosure {
+  LinyHeap* _heap;
 
   template <typename T>
   void do_oop_work(T* p) {
     oop obj = RawAccess<IS_NOT_NULL>::oop_load(p);
-    TinyRegion* r = _heap->region_for(obj);
+    LinyRegion* r = _heap->region_for(obj);
     if (r->in_cset()) {
       assert(obj->is_forwarded(), "weak root must be forwarded");
       RawAccess<IS_NOT_NULL>::oop_store(p, obj->forwardee());
@@ -354,30 +354,30 @@ class TinyAdjustWeakRootClosure : public OopClosure {
   }
 
 public:
-  explicit TinyAdjustWeakRootClosure(TinyHeap* heap) : _heap(heap) {}
+  explicit LinyAdjustWeakRootClosure(LinyHeap* heap) : _heap(heap) {}
   void do_oop(oop* p) override       { do_oop_work(p); }
   void do_oop(narrowOop* p) override { ShouldNotReachHere(); }
 };
 
-class TinyYoungEvacFollowersClosure : public VoidClosure {
-  TinyHeap* _heap;
+class LinyYoungEvacFollowersClosure : public VoidClosure {
+  LinyHeap* _heap;
 public:
-  explicit TinyYoungEvacFollowersClosure(TinyHeap* heap) : _heap(heap) {}
+  explicit LinyYoungEvacFollowersClosure(LinyHeap* heap) : _heap(heap) {}
   void do_void() override {
-    TinyYoungGC::scan_evacuated_objs(_heap);
+    LinyYoungGC::scan_evacuated_objs(_heap);
   }
 };
 
-class TinyRefProcProxyTask : public RefProcProxyTask {
+class LinyRefProcProxyTask : public RefProcProxyTask {
   BoolObjectClosure& _is_alive;
   OopClosure&        _keep_alive;
   VoidClosure&       _complete_gc;
 
 public:
-  TinyRefProcProxyTask(BoolObjectClosure& is_alive,
+  LinyRefProcProxyTask(BoolObjectClosure& is_alive,
                        OopClosure& keep_alive,
                        VoidClosure& complete_gc)
-    : RefProcProxyTask("TinyRefProcProxyTask", 1),
+    : RefProcProxyTask("LinyRefProcProxyTask", 1),
       _is_alive(is_alive),
       _keep_alive(keep_alive),
       _complete_gc(complete_gc) {}
@@ -389,12 +389,12 @@ public:
   }
 };
 
-void TinyHeap::scan_dirty_cards_in_old_region(TinyRegion* r, HeapWord* scan_end) {
+void LinyHeap::scan_dirty_cards_in_old_region(LinyRegion* r, HeapWord* scan_end) {
   if (scan_end <= r->bottom()) {
     return;
   }
 
-  TinyOldGenScanClosure cl(this, _young_ref_processor);
+  LinyOldGenScanClosure cl(this, _young_ref_processor);
   MemRegion mr(r->bottom(), scan_end);
 
   struct {
@@ -421,13 +421,12 @@ void TinyHeap::scan_dirty_cards_in_old_region(TinyRegion* r, HeapWord* scan_end)
   CardValue* const start_card = _card_table->byte_for(mr.start());
   CardValue* const end_card   = _card_table->byte_for(mr.last()) + 1;
 
-  // Do not clear a trailing partial card where newly promoted objects may land.
   CardValue* const clear_limit = CardTable::is_card_aligned(mr.end())
                                  ? end_card
                                  : (end_card - 1);
 
   for (CardValue* cur_card = start_card; cur_card < end_card; ) {
-    CardValue* dirty_l = TinyCardTable::find_first_dirty_card(cur_card, end_card);
+    CardValue* dirty_l = LinyCardTable::find_first_dirty_card(cur_card, end_card);
     if (dirty_l == end_card) {
       break;
     }
@@ -435,10 +434,9 @@ void TinyHeap::scan_dirty_cards_in_old_region(TinyRegion* r, HeapWord* scan_end)
     HeapWord* addr_l = _card_table->addr_for(dirty_l);
     HeapWord* obj_addr = object_start(addr_l);
 
-    // Find end of contiguous dirty chunk (respecting imprecise non-objArray objects).
     CardValue* dirty_r = dirty_l + 1;
     while (dirty_r < end_card) {
-      if (TinyCardTable::is_dirty(dirty_r)) {
+      if (LinyCardTable::is_dirty(dirty_r)) {
         dirty_r++;
         continue;
       }
@@ -452,7 +450,7 @@ void TinyHeap::scan_dirty_cards_in_old_region(TinyRegion* r, HeapWord* scan_end)
         break;
       }
       CardValue* obj_final = _card_table->byte_for(os + obj->size() - 1);
-      if (TinyCardTable::is_clean(obj_final)) {
+      if (LinyCardTable::is_clean(obj_final)) {
         dirty_r = obj_final;
         break;
       }
@@ -487,19 +485,17 @@ void TinyHeap::scan_dirty_cards_in_old_region(TinyRegion* r, HeapWord* scan_end)
   }
 }
 
-void TinyHeap::scan_dirty_cards_in_objarray_humongous(TinyRegion* r) {
+void LinyHeap::scan_dirty_cards_in_objarray_humongous(LinyRegion* r) {
   oop obj = cast_to_oop(r->bottom());
   Klass* klass = obj->klass();
   if (klass->is_typeArray_klass()) {
-    // Primitive humongous arrays contain zero oops: never touch their card table!
     return;
   }
 
-  TinyOldGenScanClosure cl(this, _young_ref_processor);
+  LinyOldGenScanClosure cl(this, _young_ref_processor);
   MemRegion mr(r->bottom(), r->top());
 
   if (r->fresh_humongous()) {
-    // Newly allocated pointer-bearing humongous: clean its card slice, transform if StackChunk, and scan once.
     _card_table->clear_range(mr.start(), mr.end());
     r->set_fresh_humongous(false);
     ContinuationGCSupport::transform_stack_chunk(obj, klass);
@@ -512,10 +508,7 @@ void TinyHeap::scan_dirty_cards_in_objarray_humongous(TinyRegion* r) {
   CardValue* end_card   = _card_table->byte_for(mr.last()) + 1;
 
   if (!klass->is_objArray_klass()) {
-    // Non-objArray humongous (e.g. humongous StackChunk or large instanceOop):
-    // mutator card-table write barriers are imprecise (dirtying card 0 at the object header),
-    // so if any card in the span is dirty, clear the span and scan the entire object.
-    if (TinyCardTable::find_first_dirty_card(start_card, end_card) != end_card) {
+    if (LinyCardTable::find_first_dirty_card(start_card, end_card) != end_card) {
       memset(start_card, CardTable::clean_card_val(), pointer_delta(end_card, start_card, sizeof(CardValue)));
       ContinuationGCSupport::transform_stack_chunk(obj, klass);
       obj->oop_iterate(&cl);
@@ -524,12 +517,12 @@ void TinyHeap::scan_dirty_cards_in_objarray_humongous(TinyRegion* r) {
   }
 
   for (CardValue* cur_card = start_card; cur_card < end_card; ) {
-    CardValue* dirty_l = TinyCardTable::find_first_dirty_card(cur_card, end_card);
+    CardValue* dirty_l = LinyCardTable::find_first_dirty_card(cur_card, end_card);
     if (dirty_l == end_card) {
       break;
     }
     CardValue* dirty_r = dirty_l + 1;
-    while (dirty_r < end_card && TinyCardTable::is_dirty(dirty_r)) {
+    while (dirty_r < end_card && LinyCardTable::is_dirty(dirty_r)) {
       dirty_r++;
     }
 
@@ -544,30 +537,27 @@ void TinyHeap::scan_dirty_cards_in_objarray_humongous(TinyRegion* r) {
   }
 }
 
-void TinyHeap::scan_dirty_old_and_humongous_cards() {
-  // Capture pre-existing old region count; promotions may append new Old regions.
+void LinyHeap::scan_dirty_old_and_humongous_cards() {
   int pre_old_count = _old_regions.length();
   for (int i = 0; i < pre_old_count; i++) {
-    TinyRegion* r = &_regions[_old_regions.at(i)];
+    LinyRegion* r = &_regions[_old_regions.at(i)];
     scan_dirty_cards_in_old_region(r, r->saved_top());
   }
 
   for (int i = 0; i < _humongous_regions.length(); i++) {
-    TinyRegion* r = &_regions[_humongous_regions.at(i)];
-    // Skip primitive humongous (never touch payload pages!) and young pointer-bearing humongous
-    // (scanned only if discovered reachable during evacuation).
+    LinyRegion* r = &_regions[_humongous_regions.at(i)];
     if (r->is_objarray_humongous() && !is_young_humongous(r)) {
       scan_dirty_cards_in_objarray_humongous(r);
     }
   }
 }
 
-void TinyHeap::scan_evacuated_objs() {
-  TinyEvacScanClosure<false> young_cl(this, _young_ref_processor);
-  TinyEvacScanClosure<true>  old_cl(this, _young_ref_processor);
+void LinyHeap::scan_evacuated_objs() {
+  LinyEvacScanClosure<false> young_cl(this, _young_ref_processor);
+  LinyEvacScanClosure<true>  old_cl(this, _young_ref_processor);
   const intx interval = PrefetchScanIntervalInBytes;
 
-  auto scan_region = [&](TinyRegion* r, auto& cl) -> bool {
+  auto scan_region = [&](LinyRegion* r, auto& cl) -> bool {
     HeapWord* p = r->saved_top();
     HeapWord* t = r->top();
     if (p >= t) {
@@ -590,7 +580,7 @@ void TinyHeap::scan_evacuated_objs() {
     progress = false;
 
     while (_young_surv_scan_idx < _to_survivor_regions.length()) {
-      TinyRegion* r = &_regions[_to_survivor_regions.at(_young_surv_scan_idx)];
+      LinyRegion* r = &_regions[_to_survivor_regions.at(_young_surv_scan_idx)];
       if (scan_region(r, young_cl)) {
         progress = true;
       }
@@ -610,7 +600,7 @@ void TinyHeap::scan_evacuated_objs() {
     }
 
     while (_young_old_scan_idx < _old_regions.length()) {
-      TinyRegion* r = &_regions[_old_regions.at(_young_old_scan_idx)];
+      LinyRegion* r = &_regions[_old_regions.at(_young_old_scan_idx)];
       if (scan_region(r, old_cl)) {
         progress = true;
       }
@@ -622,11 +612,8 @@ void TinyHeap::scan_evacuated_objs() {
 
     while (_young_hum_objarr_scan_idx < _young_hum_objarr_queue.length()) {
       progress = true;
-      TinyRegion* sr = &_regions[_young_hum_objarr_queue.at(_young_hum_objarr_scan_idx++)];
+      LinyRegion* sr = &_regions[_young_hum_objarr_queue.at(_young_hum_objarr_scan_idx++)];
       assert(sr->is_starts_humongous() && sr->is_objarray_humongous(), "sanity");
-      // Surviving young pointer-bearing humongous promotes to Old at end of this Young GC:
-      // clean its card slice, transform if StackChunk, and scan with TinyEvacScanClosure<true>
-      // so pointers into ToSurvivor or surviving YoungHumongous re-dirty exact cards.
       _card_table->clear_range(sr->bottom(), sr->top());
       oop hum_obj = cast_to_oop(sr->bottom());
       ContinuationGCSupport::transform_stack_chunk(hum_obj);
@@ -638,7 +625,7 @@ void TinyHeap::scan_evacuated_objs() {
   assert(_promo_failure_scan_stack.is_empty(), "promo failure stack must be drained");
 }
 
-void TinyHeap::handle_promotion_failure(oop old_obj) {
+void LinyHeap::handle_promotion_failure(oop old_obj) {
   _promotion_failed = true;
   ContinuationGCSupport::transform_stack_chunk(old_obj);
   old_obj->forward_to_self();
@@ -651,15 +638,15 @@ void TinyHeap::handle_promotion_failure(oop old_obj) {
   }
 }
 
-void TinyHeap::drain_promo_failure_scan_stack() {
-  TinyPromoFailureClosure cl(this, _young_ref_processor);
+void LinyHeap::drain_promo_failure_scan_stack() {
+  LinyPromoFailureClosure cl(this, _young_ref_processor);
   while (!_promo_failure_scan_stack.is_empty()) {
     oop obj = _promo_failure_scan_stack.pop();
     obj->oop_iterate(&cl);
   }
 }
 
-oop TinyHeap::copy_to_survivor_or_old(oop old_obj, bool& dst_is_young) {
+oop LinyHeap::copy_to_survivor_or_old(oop old_obj, bool& dst_is_young) {
   Klass* klass = old_obj->klass();
   size_t s = old_obj->size_given_klass(klass);
   HeapWord* dst = nullptr;
@@ -698,8 +685,8 @@ oop TinyHeap::copy_to_survivor_or_old(oop old_obj, bool& dst_is_young) {
   return new_obj;
 }
 
-void TinyHeap::remove_young_forwarding_pointers() {
-  auto reset_region = [](TinyRegion* r) {
+void LinyHeap::remove_young_forwarding_pointers() {
+  auto reset_region = [](LinyRegion* r) {
     HeapWord* p = r->bottom();
     HeapWord* t = r->top();
     while (p < t) {
@@ -722,11 +709,11 @@ void TinyHeap::remove_young_forwarding_pointers() {
   }
 }
 
-bool TinyHeap::do_young_collection(bool clear_soft_refs) {
+bool LinyHeap::do_young_collection(bool clear_soft_refs) {
   IsSTWGCActiveMark gc_active_mark;
   SvcGCMarker sgcm(SvcGCMarker::MINOR);
   GCIdMark gc_id_mark;
-  GCTraceTime(Info, gc) tm("Pause Young (Tiny)", nullptr, gc_cause(), true);
+  GCTraceTime(Info, gc) tm("Pause Young (Liny)", nullptr, gc_cause(), true);
   TraceMemoryManagerStats tmms(_young_manager, gc_cause(), "end of minor GC");
 
   print_before_gc();
@@ -753,39 +740,33 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
   _to_survivor_regions.clear();
   _young_promoted_words = 0;
 
-  // Initialize O(newly evacuated) scan cursors for scan_evacuated_objs().
   _young_surv_scan_idx = 0;
   _young_old_scan_idx  = _old_regions.length();
   _young_pre_old_alloc = _current_old_alloc;
   _young_hum_objarr_scan_idx = 0;
   _young_hum_objarr_queue.clear();
 
-  // Hard cap ToSurvivor at ~25% of collected Eden regions (min 2) so high-survival
-  // graph builds overflow directly to Old in a single copy instead of ping-ponging.
   _to_survivor_region_limit = MAX2((uint32_t)2, (uint32_t)(_eden_regions.length() / 4));
 
-  // 1. Mark Eden + From-Survivor regions as CSet in both TinyRegion and L1 fast_attr table.
   size_t collected_young_words = 0;
   for (int i = 0; i < _eden_regions.length(); i++) {
     uint32_t idx = _eden_regions.at(i);
-    TinyRegion* r = &_regions[idx];
+    LinyRegion* r = &_regions[idx];
     r->set_in_cset(true);
     _fast_attr[idx] = AttrInCSet;
     collected_young_words += r->used_words();
   }
   for (int i = 0; i < _survivor_regions.length(); i++) {
     uint32_t idx = _survivor_regions.at(i);
-    TinyRegion* r = &_regions[idx];
+    LinyRegion* r = &_regions[idx];
     r->set_in_cset(true);
     _fast_attr[idx] = AttrInCSet;
     collected_young_words += r->used_words();
   }
 
-  // 2. Classify freshly allocated humongous spans once, reset YoungHumongous liveness
-  //    flags, and tag their spans in _fast_attr without touching older primitive payloads.
   for (int i = 0; i < _humongous_regions.length(); i++) {
     uint32_t idx = _humongous_regions.at(i);
-    TinyRegion* sr = &_regions[idx];
+    LinyRegion* sr = &_regions[idx];
     sr->set_young_humongous_alive(false);
     if (sr->fresh_humongous()) {
       oop obj = cast_to_oop(sr->bottom());
@@ -797,25 +778,22 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
     }
   }
 
-  // 3. Snapshot saved_top on pre-existing Old regions so we separate dirty-card
-  // scanning of pre-existing old objects from scanning newly promoted objects.
   for (int i = 0; i < _old_regions.length(); i++) {
-    TinyRegion* r = &_regions[_old_regions.at(i)];
+    LinyRegion* r = &_regions[_old_regions.at(i)];
     r->set_saved_top(r->top());
   }
 
-  TinyYoungIsAliveClosure is_alive(this);
+  LinyYoungIsAliveClosure is_alive(this);
   ReferenceProcessorIsAliveMutator is_alive_mutator(_young_ref_processor, &is_alive);
 
-  // 4. Scan roots: dirty old/humongous cards, modified CLDs, threads, scavengable nmethods, strong OopStorage.
   jlong t_cards_start = os::javaTimeNanos();
   {
     scan_dirty_old_and_humongous_cards();
   }
   jlong t_roots_start = os::javaTimeNanos();
   {
-    TinyRootScanClosure root_cl(this);
-    TinyCLDScanClosure cld_cl(this);
+    LinyRootScanClosure root_cl(this);
+    LinyCLDScanClosure cld_cl(this);
     NMethodToOopClosure nm_cl(&root_cl, NMethodToOopClosure::FixRelocations);
 
     ClassLoaderDataGraph::cld_do(&cld_cl);
@@ -824,29 +802,26 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
     OopStorageSet::strong_oops_do(&root_cl);
   }
 
-  // 5. Evacuate transitive followers.
   jlong t_evac_start = os::javaTimeNanos();
   scan_evacuated_objs();
 
-  // 6. Process discovered Reference objects (Soft/Weak/Final/Phantom).
   jlong t_ref_start = os::javaTimeNanos();
   {
-    TinyYoungKeepAliveClosure keep_alive(this);
-    TinyYoungEvacFollowersClosure complete_gc(this);
+    LinyYoungKeepAliveClosure keep_alive(this);
+    LinyYoungEvacFollowersClosure complete_gc(this);
     ReferenceProcessorPhaseTimes pt(_young_timer, _young_ref_processor->max_num_queues());
-    TinyRefProcProxyTask task(is_alive, keep_alive, complete_gc);
+    LinyRefProcProxyTask task(is_alive, keep_alive, complete_gc);
     _young_ref_processor->process_discovered_references(task, nullptr, pt);
   }
 
-  // 7. Weak roots (StringTable, ResolvedMethodTable, JNIWeak, etc.).
   jlong t_weak_start = os::javaTimeNanos();
   {
-    TinyAdjustWeakRootClosure weak_cl(this);
+    LinyAdjustWeakRootClosure weak_cl(this);
     WeakProcessor::weak_oops_do(&is_alive, &weak_cl);
   }
   jlong t_weak_end = os::javaTimeNanos();
 
-  log_debug(gc, phases)("Tiny Young phases: prep=%.2fms cards=%.2fms roots=%.2fms evac=%.2fms ref=%.2fms weak=%.2fms (eden=%d surv=%d old=%d promo=%zuK)",
+  log_debug(gc, phases)("Liny Young phases: prep=%.2fms cards=%.2fms roots=%.2fms evac=%.2fms ref=%.2fms weak=%.2fms (eden=%d surv=%d old=%d promo=%zuK)",
                         (t_cards_start - gc_start_ns) / 1e6,
                         (t_roots_start - t_cards_start) / 1e6,
                         (t_evac_start - t_roots_start) / 1e6,
@@ -857,7 +832,6 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
                         _old_regions.length(),
                         (_young_promoted_words * HeapWordSize) / K);
 
-  // Clear all touched entries in _fast_attr back to AttrNotInCSet.
   for (int i = 0; i < _eden_regions.length(); i++) {
     _fast_attr[_eden_regions.at(i)] = AttrNotInCSet;
   }
@@ -877,7 +851,6 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
   uint32_t eager_reclaimed_humongous = 0;
 
   if (!_promotion_failed) {
-    // Reclaim all Eden and From-Survivor regions.
     for (int i = 0; i < _eden_regions.length(); i++) {
       free_region(&_regions[_eden_regions.at(i)]);
     }
@@ -889,7 +862,6 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
     }
     _survivor_regions.clear();
 
-    // Flip ToSurvivor -> Survivor.
     size_t surv_used = 0;
     size_t to_surv_used_words = 0;
     const bool survivor_overflowed =
@@ -897,8 +869,8 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
          _young_promoted_words > 0);
     for (int i = 0; i < _to_survivor_regions.length(); i++) {
       uint32_t idx = _to_survivor_regions.at(i);
-      TinyRegion* r = &_regions[idx];
-      r->set_state(TinyRegion::Survivor);
+      LinyRegion* r = &_regions[idx];
+      r->set_state(LinyRegion::Survivor);
       _survivor_regions.append(idx);
       surv_used += r->capacity_bytes();
       to_surv_used_words += r->used_words();
@@ -906,13 +878,12 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
     _to_survivor_regions.clear();
     _survivor_bytes = surv_used;
 
-    // Eagerly reclaim unreferenced YoungHumongous spans & age/promote survivors (zero-copy!).
     int write_pos = 0;
     size_t new_hum_bytes = 0;
     size_t new_yhum_bytes = 0;
     for (int i = 0; i < _humongous_regions.length(); i++) {
       uint32_t idx = _humongous_regions.at(i);
-      TinyRegion* sr = &_regions[idx];
+      LinyRegion* sr = &_regions[idx];
       size_t span_bytes = (size_t)sr->humongous_span() * _region_bytes;
       if (is_young_humongous(sr)) {
         if (!sr->young_humongous_alive()) {
@@ -922,12 +893,10 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
         }
         sr->set_fresh_humongous(false);
         if (sr->is_objarray_humongous()) {
-          // Survived its first Young GC (already card-cleaned & scanned in scan_evacuated_objs):
-          // promote directly to Old so subsequent Young GCs only scan dirty cards.
-          sr->set_age(TinyHumongousTenuringThreshold);
+          sr->set_age(LinyHumongousTenuringThreshold);
         } else {
           sr->incr_age();
-          if (sr->age() < TinyHumongousTenuringThreshold) {
+          if (sr->age() < LinyHumongousTenuringThreshold) {
             new_yhum_bytes += span_bytes;
           }
         }
@@ -940,12 +909,6 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
     _young_humongous_bytes = new_yhum_bytes;
     _young_hum_objarr_queue.clear();
 
-    // Dynamic tenuring threshold (0 .. TinyMaxTenuringThreshold):
-    // - High-survival burst (>= 60% of >= 4 regions survived): drop to 0 so
-    //   long-lived graph builds promote directly to Old in 1 copy with 0 Survivor churn.
-    // - Hysteresis recovery: leave 0 once survival drops < 50%.
-    // - Normal mode: AgeTable targeting 50% of _to_survivor_region_limit, capped
-    //   to 1 if ToSurvivor overflowed this cycle.
     const size_t total_survived_words = to_surv_used_words + _young_promoted_words;
     const bool high_survival = (collected_young_words >= 4 * _region_words) &&
                                (total_survived_words * 100 >= collected_young_words * 60);
@@ -956,20 +919,19 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
       _tenuring_threshold = 0;
     } else if (_tenuring_threshold == 0) {
       if (low_survival) {
-        _tenuring_threshold = MIN2((uint)2, (uint)TinyMaxTenuringThreshold);
+        _tenuring_threshold = MIN2((uint)2, (uint)LinyMaxTenuringThreshold);
       }
     } else {
       size_t desired_surv_words = MAX2(_region_words,
                                        ((size_t)_to_survivor_region_limit * _region_words) / 2);
       uint next_thresh = MIN2(_age_table.compute_tenuring_threshold(desired_surv_words),
-                              TinyMaxTenuringThreshold);
+                              LinyMaxTenuringThreshold);
       if (survivor_overflowed && next_thresh > 1) {
         next_thresh = 1;
       }
       _tenuring_threshold = next_thresh;
     }
 
-    // Fast-attack / slow-decay Young survival % tracker for learned copy-reserve sizing.
     if (collected_young_words >= 4 * _region_words) {
       double surv_pct = (100.0 * (double)total_survived_words) / (double)collected_young_words;
       if (surv_pct > _young_surv_pct_ewma) {
@@ -981,36 +943,37 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
 
     ScavengableNMethods::prune_nmethods_not_into_young();
 
-    // Update GC-CPU adaptive Eden budget before OS return so hysteresis matches new Eden size.
-    update_gc_cpu_pacing(gc_start_ns, os::javaTimeNanos());
+    jlong gc_end_ns = os::javaTimeNanos();
+    update_gc_cpu_pacing(gc_start_ns, gc_end_ns);
     recompute_pacing();
 
-    // Return idle freed regions outside warm cushions to the OS.
-    return_free_regions_to_os(false /* eager_all */);
+    return_free_regions_to_os(false /* eager_all */, false /* drain_cushions */);
     update_capacity_and_used_at_gc();
+
+    _last_gc_activity_ns.store_relaxed(gc_end_ns);
+    _idle_gc_done.store_relaxed(false);
   } else {
     _young_surv_pct_ewma = 35.0;
     _promo_failure_scan_stack.clear(true);
     _young_hum_objarr_queue.clear();
     remove_young_forwarding_pointers();
-    // Fold any partially filled ToSurvivor regions into Survivor so Full GC visits them.
     for (int i = 0; i < _to_survivor_regions.length(); i++) {
       uint32_t idx = _to_survivor_regions.at(i);
-      _regions[idx].set_state(TinyRegion::Survivor);
+      _regions[idx].set_state(LinyRegion::Survivor);
       _survivor_regions.append(idx);
       _survivor_bytes += _region_bytes;
     }
     _to_survivor_regions.clear();
-    log_info(gc, promotion)("TinyGC promotion failed; escalating to Old/Full GC");
+    log_info(gc, promotion)("LinyGC promotion failed; escalating to Old/Full GC");
   }
 
   _young_timer->register_gc_end();
   COMPILER2_PRESENT(DerivedPointerTable::update_pointers());
 
-  log_info(gc, heap)("Tiny Young: %zuK->%zuK(%zuK->%zuK) old=%zuK hum=%zuK(reclaimed=%u) os_ret=%zu",
+  log_info(gc, heap)("Liny Young: %zuK->%zuK(%zuK->%zuK) old=%zuK hum=%zuK(reclaimed=%u) os_ret=%zu",
                      used_before / K, used() / K, cap_before / K, capacity() / K,
                      _old_bytes / K, _humongous_bytes / K, eager_reclaimed_humongous,
-                     _os_returned_regions.load_relaxed());
+                     _os_returned_regions.load_relaxed() + _pending_os_return_regions.load_relaxed());
 
   gc_epilogue();
   print_after_gc();

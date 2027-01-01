@@ -39,7 +39,7 @@ public enum GC {
     Epsilon(4),
     Z(5),
     Shenandoah(6),
-    Tiny(7);
+    Liny(7);
 
     private static final WhiteBox WB = WhiteBox.getWhiteBox();
 

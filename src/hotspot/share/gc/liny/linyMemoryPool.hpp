@@ -22,21 +22,24 @@
  *
  */
 
-#ifndef SHARE_GC_TINY_VMSTRUCTS_TINY_HPP
-#define SHARE_GC_TINY_VMSTRUCTS_TINY_HPP
+#ifndef SHARE_GC_LINY_LINYMEMORYPOOL_HPP
+#define SHARE_GC_LINY_LINYMEMORYPOOL_HPP
 
-#include "gc/tiny/tinyHeap.hpp"
+#include "services/memoryPool.hpp"
+#include "services/memoryUsage.hpp"
 
-#define VM_STRUCTS_TINYGC(nonstatic_field,                         \
-                          volatile_nonstatic_field,                \
-                          static_field)
+class LinyHeap;
 
-#define VM_TYPES_TINYGC(declare_type,                              \
-                        declare_toplevel_type,                     \
-                        declare_integer_type)                      \
-  declare_type(TinyHeap, CollectedHeap)
+class LinyMemoryPool : public CollectedMemoryPool {
+private:
+  LinyHeap* _heap;
 
-#define VM_INT_CONSTANTS_TINYGC(declare_constant,                  \
-                                declare_constant_with_value)
+public:
+  explicit LinyMemoryPool(LinyHeap* heap);
+  size_t committed_in_bytes();
+  size_t used_in_bytes() override;
+  size_t max_size() const override;
+  MemoryUsage get_memory_usage() override;
+};
 
-#endif // SHARE_GC_TINY_VMSTRUCTS_TINY_HPP
+#endif // SHARE_GC_LINY_LINYMEMORYPOOL_HPP

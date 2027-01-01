@@ -22,15 +22,15 @@
  *
  */
 
-#ifndef SHARE_GC_TINY_TINYCARDTABLE_HPP
-#define SHARE_GC_TINY_TINYCARDTABLE_HPP
+#ifndef SHARE_GC_LINY_LINYCARDTABLE_HPP
+#define SHARE_GC_LINY_LINYCARDTABLE_HPP
 
 #include "gc/shared/cardTable.hpp"
 #include "memory/memRegion.hpp"
 #include "oops/oop.hpp"
 #include "utilities/align.hpp"
 
-class TinyCardTable : public CardTable {
+class LinyCardTable : public CardTable {
   friend class VMStructs;
 
 private:
@@ -41,9 +41,9 @@ private:
   CardValue* _high_committed_start;
 
 public:
-  explicit TinyCardTable(MemRegion whole_heap);
+  explicit LinyCardTable(MemRegion whole_heap);
 
-  void initialize_tiny();
+  void initialize_liny();
 
   // Lazily commit card table OS pages for the low (small) or high (humongous) frontier.
   void ensure_committed_low(HeapWord* end_addr);
@@ -102,4 +102,4 @@ public:
   bool is_in_young(const void* p) const override;
 };
 
-#endif // SHARE_GC_TINY_TINYCARDTABLE_HPP
+#endif // SHARE_GC_LINY_LINYCARDTABLE_HPP

@@ -22,8 +22,8 @@
  *
  */
 
-#ifndef SHARE_GC_TINY_TINYREGION_HPP
-#define SHARE_GC_TINY_TINYREGION_HPP
+#ifndef SHARE_GC_LINY_LINYREGION_HPP
+#define SHARE_GC_LINY_LINYREGION_HPP
 
 #include "gc/shared/blockOffsetTable.hpp"
 #include "gc/shared/cardTable.hpp"
@@ -34,10 +34,10 @@
 #include "utilities/align.hpp"
 #include "utilities/globalDefinitions.hpp"
 
-// Lazy-committed Block Offset Table for TinyGC low-end Old regions.
+// Lazy-committed Block Offset Table for LinyGC low-end Old regions.
 // Humongous regions (at the high end) never need BOT entries because
 // block_start jumps directly to the StartsHumongous region bottom.
-class TinyBlockOffsetTable : public CHeapObj<mtGC> {
+class LinyBlockOffsetTable : public CHeapObj<mtGC> {
 private:
   MemRegion _reserved;
   size_t    _page_size;
@@ -62,7 +62,7 @@ private:
   void update_for_block_work(HeapWord* blk_start, HeapWord* blk_end);
 
 public:
-  explicit TinyBlockOffsetTable(MemRegion reserved);
+  explicit LinyBlockOffsetTable(MemRegion reserved);
 
   void initialize();
   void ensure_committed_low(HeapWord* end_addr);
@@ -89,12 +89,12 @@ public:
 // Fixed-size heap region descriptor (default 128 KB).
 // Small regions (Eden/Survivor/Old) allocate bottom-up from index 0;
 // Humongous spans allocate top-down from num_regions - 1.
-class TinyRegion {
+class LinyRegion {
 public:
   enum State : uint8_t {
     Uncommitted = 0,
     Free,
-    PendingReturn,     // Queued for post-safepoint madvise(MADV_DONTNEED)
+    PendingReturn,     // Queued for post-safepoint OS return (madvise/uncommit)
     Eden,
     Survivor,          // Active from-space survivor
     ToSurvivor,        // Destination survivor during evacuation
@@ -104,24 +104,24 @@ public:
   };
 
 private:
-  HeapWord*        _bottom;
-  HeapWord*        _end;
+  HeapWord*         _bottom;
+  HeapWord*         _end;
   Atomic<HeapWord*> _top;
-  HeapWord*        _saved_top;          // Scan watermark during evacuation
-  uint32_t         _index;
-  uint32_t         _humongous_start;    // StartsHumongous region index
-  uint32_t         _humongous_span;     // Number of regions in humongous span
-  uint32_t         _live_words;         // Populated during STW mark
-  uint32_t         _first_obj_offset;   // Word offset of first object starting in this region (CDS straddle support)
-  Atomic<State>    _state;
-  uint8_t          _age;                // For YoungHumongous tenuring
-  uint8_t          _free_idle_gcs;      // Consecutive GCs spent Free without reuse
-  bool             _in_cset;            // Selected for evacuation in current GC
-  bool             _young_humongous_alive; // Referenced during Young GC
-  bool             _fresh_humongous;    // True until first GC classifies this humongous span
-  bool             _is_objarray_humongous; // Cached !obj->is_typeArray() for StartsHumongous
-  bool             _os_returned;        // True if MADV_DONTNEED already issued
-  bool             _is_archive;         // Part of loaded CDS archived heap prefix
+  HeapWord*         _saved_top;          // Scan watermark during evacuation
+  uint32_t          _index;
+  uint32_t          _humongous_start;    // StartsHumongous region index
+  uint32_t          _humongous_span;     // Number of regions in humongous span
+  Atomic<uint32_t>  _live_words;         // Populated during STW (serial or parallel) mark
+  uint32_t          _first_obj_offset;   // Word offset of first object starting in this region (CDS straddle support)
+  Atomic<State>     _state;
+  uint8_t           _age;                // For YoungHumongous tenuring
+  uint8_t           _free_idle_gcs;      // Consecutive GCs spent Free without reuse
+  bool              _in_cset;            // Selected for evacuation in current GC
+  bool              _young_humongous_alive; // Referenced during Young GC
+  bool              _fresh_humongous;    // True until first GC classifies this humongous span
+  bool              _is_objarray_humongous; // Cached !obj->is_typeArray() for StartsHumongous
+  bool              _os_returned;        // True if OS return (madvise/uncommit) already issued
+  bool              _is_archive;         // Part of loaded CDS archived heap prefix
 
 public:
   void init(uint32_t index, HeapWord* bottom, HeapWord* end) {
@@ -132,7 +132,7 @@ public:
     _index = index;
     _humongous_start = index;
     _humongous_span = 0;
-    _live_words = 0;
+    _live_words.store_relaxed(0);
     _first_obj_offset = 0;
     _state.store_relaxed(Uncommitted);
     _age = 0;
@@ -183,9 +183,10 @@ public:
   uint32_t humongous_span() const        { return _humongous_span; }
   void set_humongous_span(uint32_t n)    { _humongous_span = n; }
 
-  uint32_t live_words() const            { return _live_words; }
-  void set_live_words(uint32_t w)        { _live_words = w; }
-  void add_live_words(uint32_t w)        { _live_words += w; }
+  uint32_t live_words() const            { return _live_words.load_relaxed(); }
+  void set_live_words(uint32_t w)        { _live_words.store_relaxed(w); }
+  void add_live_words(uint32_t w)        { _live_words.store_relaxed(_live_words.load_relaxed() + w); }
+  void par_add_live_words(uint32_t w)    { _live_words.add_then_fetch(w); }
 
   uint8_t age() const                    { return _age; }
   void set_age(uint8_t a)                { _age = a; }
@@ -248,7 +249,7 @@ public:
     _saved_top = _bottom;
     _humongous_start = _index;
     _humongous_span = 0;
-    _live_words = 0;
+    _live_words.store_relaxed(0);
     _first_obj_offset = 0;
     _state.store_relaxed(Free);
     _age = 0;
@@ -261,4 +262,4 @@ public:
   }
 };
 
-#endif // SHARE_GC_TINY_TINYREGION_HPP
+#endif // SHARE_GC_LINY_LINYREGION_HPP

@@ -22,12 +22,15 @@
  *
  */
 
+#include "gc/liny/linyHeap.inline.hpp"
+#include "gc/liny/linyVMOperations.hpp"
 #include "gc/shared/gcLocker.hpp"
-#include "gc/tiny/tinyVMOperations.hpp"
+#include "memory/universe.hpp"
 #include "runtime/java.hpp"
+#include "runtime/mutexLocker.hpp"
 
-void VM_TinyCollectForAllocation::doit() {
-  TinyHeap* heap = TinyHeap::heap();
+void VM_LinyCollectForAllocation::doit() {
+  LinyHeap* heap = LinyHeap::heap();
   GCCauseSetter gccs(heap, _gc_cause);
   _result = heap->satisfy_failed_allocation(_word_size, _tlab);
   assert(_result == nullptr || heap->is_in_reserved(_result), "result not in heap");
@@ -37,8 +40,35 @@ void VM_TinyCollectForAllocation::doit() {
   }
 }
 
-void VM_TinyGCCollect::doit() {
-  TinyHeap* heap = TinyHeap::heap();
+void VM_LinyGCCollect::doit() {
+  LinyHeap* heap = LinyHeap::heap();
   GCCauseSetter gccs(heap, _gc_cause);
   heap->collect_at_safepoint(_full);
+}
+
+bool VM_LinyIdleCollect::doit_prologue() {
+  VM_Heap_Sync_Operation::doit_prologue();
+  if (CollectedHeap::is_shutting_down() ||
+      Universe::heap()->total_collections() != _gc_count_before) {
+    Heap_lock->unlock();
+    return false;
+  }
+  return true;
+}
+
+void VM_LinyIdleCollect::doit() {
+  if (GCLocker::is_active()) {
+    return;
+  }
+  LinyHeap* heap = LinyHeap::heap();
+  GCCauseSetter gccs(heap, GCCause::_liny_periodic_collection);
+  heap->do_idle_collection();
+  _executed = true;
+}
+
+void VM_LinyIdleCollect::doit_epilogue() {
+  if (Universe::has_reference_pending_list()) {
+    Heap_lock->notify_all();
+  }
+  VM_Heap_Sync_Operation::doit_epilogue();
 }

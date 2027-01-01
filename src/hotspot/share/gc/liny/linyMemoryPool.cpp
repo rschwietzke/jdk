@@ -22,24 +22,32 @@
  *
  */
 
-#ifndef SHARE_GC_TINY_TINYMEMORYPOOL_HPP
-#define SHARE_GC_TINY_TINYMEMORYPOOL_HPP
+#include "gc/liny/linyHeap.hpp"
+#include "gc/liny/linyMemoryPool.hpp"
 
-#include "services/memoryPool.hpp"
-#include "services/memoryUsage.hpp"
+LinyMemoryPool::LinyMemoryPool(LinyHeap* heap)
+  : CollectedMemoryPool("Liny Heap",
+                        heap->capacity(),
+                        heap->max_capacity(),
+                        true /* support_usage_threshold */),
+    _heap(heap) {}
 
-class TinyHeap;
+size_t LinyMemoryPool::committed_in_bytes() {
+  return _heap->capacity();
+}
 
-class TinyMemoryPool : public CollectedMemoryPool {
-private:
-  TinyHeap* _heap;
+size_t LinyMemoryPool::used_in_bytes() {
+  return _heap->used();
+}
 
-public:
-  explicit TinyMemoryPool(TinyHeap* heap);
-  size_t committed_in_bytes();
-  size_t used_in_bytes() override;
-  size_t max_size() const override;
-  MemoryUsage get_memory_usage() override;
-};
+size_t LinyMemoryPool::max_size() const {
+  return _heap->max_capacity();
+}
 
-#endif // SHARE_GC_TINY_TINYMEMORYPOOL_HPP
+MemoryUsage LinyMemoryPool::get_memory_usage() {
+  size_t init_sz = initial_size();
+  size_t max_sz  = max_size();
+  size_t used    = used_in_bytes();
+  size_t comm    = committed_in_bytes();
+  return MemoryUsage(init_sz, used, comm, max_sz);
+}

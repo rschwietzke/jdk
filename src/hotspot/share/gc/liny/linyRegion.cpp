@@ -22,7 +22,7 @@
  *
  */
 
-#include "gc/tiny/tinyRegion.hpp"
+#include "gc/liny/linyRegion.hpp"
 #include "logging/log.hpp"
 #include "memory/memoryReserver.hpp"
 #include "nmt/memTracker.hpp"
@@ -31,7 +31,7 @@
 #include "utilities/align.hpp"
 #include "utilities/checkedCast.hpp"
 
-TinyBlockOffsetTable::TinyBlockOffsetTable(MemRegion reserved)
+LinyBlockOffsetTable::LinyBlockOffsetTable(MemRegion reserved)
   : _reserved(reserved),
     _page_size(os::vm_page_size()),
     _byte_size(0),
@@ -39,14 +39,14 @@ TinyBlockOffsetTable::TinyBlockOffsetTable(MemRegion reserved)
     _offset_base(nullptr),
     _committed_end(nullptr) {}
 
-void TinyBlockOffsetTable::initialize() {
+void LinyBlockOffsetTable::initialize() {
   size_t num_cards = _reserved.word_size() / CardTable::card_size_in_words();
   size_t gran = MAX2(_page_size, os::vm_allocation_granularity());
   _byte_size = align_up(num_cards, gran);
 
   ReservedSpace rs = MemoryReserver::reserve(_byte_size, gran, _page_size, mtGC);
   if (!rs.is_reserved()) {
-    vm_exit_during_initialization("Could not reserve enough space for TinyGC BOT");
+    vm_exit_during_initialization("Could not reserve enough space for LinyGC BOT");
   }
   MemTracker::record_virtual_memory_tag(rs, mtGC);
 
@@ -55,7 +55,7 @@ void TinyBlockOffsetTable::initialize() {
   _committed_end = _array;
 }
 
-void TinyBlockOffsetTable::ensure_committed_low(HeapWord* end_addr) {
+void LinyBlockOffsetTable::ensure_committed_low(HeapWord* end_addr) {
   if (end_addr <= _reserved.start()) {
     return;
   }
@@ -67,7 +67,7 @@ void TinyBlockOffsetTable::ensure_committed_low(HeapWord* end_addr) {
   }
   size_t bytes = pointer_delta(needed, _committed_end, sizeof(uint8_t));
   os::commit_memory_or_exit((char*)_committed_end, bytes, _page_size, !ExecMem,
-                            "TinyGC BOT expansion");
+                            "LinyGC BOT expansion");
   _committed_end = needed;
 }
 
@@ -75,7 +75,7 @@ static void fill_bot_range(uint8_t* start, uint8_t* end, uint8_t value) {
   memset(start, value, pointer_delta(end, start, sizeof(uint8_t)) + 1);
 }
 
-void TinyBlockOffsetTable::update_for_block_work(HeapWord* blk_start, HeapWord* blk_end) {
+void LinyBlockOffsetTable::update_for_block_work(HeapWord* blk_start, HeapWord* blk_end) {
   HeapWord* const cur_card_boundary = align_up_by_card_size(blk_start);
   uint8_t* const offset_card = entry_for_addr(cur_card_boundary);
 
@@ -98,7 +98,7 @@ void TinyBlockOffsetTable::update_for_block_work(HeapWord* blk_start, HeapWord* 
   }
 }
 
-HeapWord* TinyBlockOffsetTable::block_start_reaching_into_card(const void* addr) const {
+HeapWord* LinyBlockOffsetTable::block_start_reaching_into_card(const void* addr) const {
   uint8_t* entry = entry_for_addr(addr);
   uint8_t offset = *entry;
   while (offset >= CardTable::card_size_in_words()) {

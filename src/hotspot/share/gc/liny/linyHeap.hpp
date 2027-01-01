@@ -22,30 +22,39 @@
  *
  */
 
-#ifndef SHARE_GC_TINY_TINYHEAP_HPP
-#define SHARE_GC_TINY_TINYHEAP_HPP
+#ifndef SHARE_GC_LINY_LINYHEAP_HPP
+#define SHARE_GC_LINY_LINYHEAP_HPP
 
+#include "gc/liny/linyCardTable.hpp"
+#include "gc/liny/linyMarkBitMap.hpp"
+#include "gc/liny/linyRegion.hpp"
 #include "gc/shared/ageTable.hpp"
 #include "gc/shared/collectedHeap.hpp"
 #include "gc/shared/gcTimer.hpp"
 #include "gc/shared/gcTrace.hpp"
+#include "gc/shared/partialArraySplitter.hpp"
 #include "gc/shared/referenceProcessor.hpp"
-#include "gc/tiny/tinyCardTable.hpp"
-#include "gc/tiny/tinyMarkBitMap.hpp"
-#include "gc/tiny/tinyRegion.hpp"
+#include "gc/shared/taskqueue.hpp"
 #include "memory/reservedSpace.hpp"
 #include "runtime/atomic.hpp"
 #include "services/memoryManager.hpp"
 #include "utilities/growableArray.hpp"
 #include "utilities/stack.hpp"
 
-class TinyMemoryPool;
+class LinyMemoryPool;
+class LinyServiceThread;
+class WorkerThreads;
 
-// TinyHeap: A zero-background-thread, single-card-table, region-based
-// generational garbage collector optimized for fast startup, tiny RSS,
-// and predictable compact workloads.
+typedef OverflowTaskQueue<ScannerTask, mtGC, 16384>  LinyMarkTaskQueue;
+typedef GenericTaskQueueSet<LinyMarkTaskQueue, mtGC> LinyMarkTaskQueueSet;
+
+// LinyHeap: Combines TinyGC's two-ended regional generational architecture,
+// zero-copy eager humongous reclamation, 3-tier collection lifecycle, L1
+// fast-attribute hot paths, and post-safepoint OS return hysteresis with
+// LeanGC's parallel Major GC marking & pointer adjustment, full class
+// unloading, true-idle shrink + native C-heap trimming, and manageable flags.
 //
-// Virtual address layout (<= 3 VMAs, zero VMA splitting):
+// Virtual address layout (<= 3 VMAs, zero VMA splitting on Linux):
 //
 //   low_base                                                           high_end
 //   +-------------------------+--------------------+--------------------------+
@@ -53,13 +62,10 @@ class TinyMemoryPool;
 //   | Eden / Survivor / Old   |    (PROT_NONE)     | Starts/ContinuesHumongous|
 //   +-------------------------+--------------------+--------------------------+
 //   0                     _low_frontier        _high_frontier      _num_regions
-//
-// Freed regions outside the warm Eden cushion are eagerly returned to the OS
-// via batched madvise(MADV_DONTNEED), dropping physical RSS immediately.
-class TinyHeap : public CollectedHeap {
+class LinyHeap : public CollectedHeap {
   friend class VMStructs;
-  friend class TinyYoungGC;
-  friend class TinyOldGC;
+  friend class LinyYoungGC;
+  friend class LinyOldGC;
 
 private:
   // Region geometry
@@ -78,24 +84,24 @@ private:
   uint32_t   _archive_region_count;
   HeapWord*  _archive_end;
 
-  // Region descriptor array (length _num_regions)
-  TinyRegion* _regions;
+  // Region descriptor array (length _num_regions, lazily faulted zero pages)
+  LinyRegion* _regions;
 
-  // Compact 1-byte-per-region biased fast-test array for Young GC hot loop (L1-resident).
+  // Compact 1-byte-per-region biased fast-test array for Young/Old hot loops (lazily faulted).
   uint8_t*    _fast_attr;
   uint8_t*    _fast_attr_biased;
 
   // Active allocation region for Eden (accessed lock-free by mutators via CAS)
-  Atomic<TinyRegion*> _current_eden;
+  Atomic<LinyRegion*> _current_eden;
 
   // Current Old destination region during evacuation / promotion
-  TinyRegion* _current_old_alloc;
+  LinyRegion* _current_old_alloc;
 
   // Current ToSurvivor destination region during young evacuation
-  TinyRegion* _current_survivor_alloc;
+  LinyRegion* _current_survivor_alloc;
 
   // Monotonic scan cursors during Young GC (O(newly evacuated) instead of O(depth * all Old))
-  TinyRegion* _young_pre_old_alloc;
+  LinyRegion* _young_pre_old_alloc;
   int         _young_surv_scan_idx;
   int         _young_old_scan_idx;
   int         _young_hum_objarr_scan_idx;
@@ -116,7 +122,7 @@ private:
   Mutex* _pending_os_returns_lock;
   bool   _pending_bitmap_release;
 
-  // Accounting (bytes)
+  // Accounting (bytes & region counts)
   size_t _eden_bytes;
   size_t _survivor_bytes;
   size_t _old_bytes;
@@ -124,21 +130,29 @@ private:
   size_t _young_humongous_bytes;
   size_t _committed_regions;
   Atomic<size_t> _os_returned_regions;
+  Atomic<size_t> _pending_os_return_regions;
 
   // Live-set-driven soft pacing (no -Xmx / -Xms required)
-  size_t _last_live_bytes;
-  size_t _last_old_live_bytes;
-  size_t _old_gc_trigger_bytes;
+  size_t   _last_live_bytes;
+  size_t   _last_old_live_bytes;
+  size_t   _old_gc_trigger_bytes;
   uint32_t _low_free_hint;       // Lower bound for first Free/PendingReturn region in [0, _low_frontier)
-  size_t _soft_target_bytes;
-  size_t _young_budget_bytes;
+  size_t   _soft_target_bytes;
+  size_t   _young_budget_bytes;
   Atomic<size_t> _young_allocated_bytes; // Eden + newly allocated humongous since last GC
 
   // GC-CPU-adaptive Eden expansion (0..32 MB) for tiny-live / high-alloc workloads
   jlong  _last_gc_end_ns;
+  jlong  _last_old_gc_ns;
   double _gc_cpu_ewma_pct;
   size_t _adaptive_eden_extra_bytes;
   double _young_surv_pct_ewma; // Fast-attack / slow-decay Young survival % for copy-reserve sizing
+
+  // Idle shrink & native C-heap trim state (adopted from LeanGC)
+  jlong         _last_native_trim_ns;
+  Atomic<jlong> _last_gc_activity_ns;
+  Atomic<bool>  _idle_gc_done;
+  Atomic<bool>  _trim_native_requested;
 
   // Survivor aging & dynamic tenuring
   AgeTable _age_table;
@@ -147,9 +161,17 @@ private:
   size_t   _young_promoted_words;
 
   // Card table, BOT, and lazy mark bitmap
-  TinyCardTable*        _card_table;
-  TinyBlockOffsetTable* _bot;
-  TinyMarkBitMap*       _mark_bitmap;
+  LinyCardTable*        _card_table;
+  LinyBlockOffsetTable* _bot;
+  LinyMarkBitMap*       _mark_bitmap;
+
+  // Parallel Major GC worker pool & sleeping service thread (adopted from LeanGC)
+  WorkerThreads*        _workers;
+  uint                  _max_workers;
+  LinyMarkTaskQueueSet* _mark_task_queues;
+  LinyMarkTaskQueue**   _worker_mark_queues;
+  PartialArraySplitter* _worker_splitters;
+  LinyServiceThread*    _service_thread;
 
   // Reference processors (young-only discovery vs full-heap discovery)
   ReferenceProcessor* _young_ref_processor;
@@ -158,7 +180,7 @@ private:
   // Serviceability
   GCMemoryManager* _young_manager;
   GCMemoryManager* _old_manager;
-  TinyMemoryPool*  _pool;
+  LinyMemoryPool*  _pool;
 
   // GC timers
   STWGCTimer* _young_timer;
@@ -172,8 +194,9 @@ private:
   bool  _use_safepoint_soft_ref_clock;
 
   // Internal allocation helpers (caller holds Heap_lock or is at safepoint)
-  TinyRegion* allocate_low_region(TinyRegion::State new_state);
-  TinyRegion* allocate_humongous_span(uint32_t num_regions, size_t word_size);
+  void recommit_returned_region(LinyRegion* r);
+  LinyRegion* allocate_low_region(LinyRegion::State new_state);
+  LinyRegion* allocate_humongous_span(uint32_t num_regions, size_t word_size);
   bool commit_low_regions(uint32_t target_frontier);
   bool commit_high_regions(uint32_t target_frontier);
 
@@ -189,9 +212,9 @@ private:
   HeapWord* allocate_in_old_slow(size_t word_size);
 
   // Region lifecycle & OS memory return
-  void free_region(TinyRegion* r);
-  void free_humongous_span(TinyRegion* start_region);
-  void return_free_regions_to_os(bool eager_all);
+  void free_region(LinyRegion* r);
+  void free_humongous_span(LinyRegion* start_region);
+  void return_free_regions_to_os(bool eager_all, bool drain_cushions = false);
   void drain_pending_os_returns();
   void reclaim_pending_os_returns_at_safepoint();
   bool reclaim_queued_pending_locked(bool high_end);
@@ -202,13 +225,16 @@ private:
 
   // Collection entry points (at safepoint)
   bool do_young_collection(bool clear_soft_refs);
-  bool do_old_collection(bool clear_soft_refs, bool force_compact, uint32_t needed_humongous_span = 0);
+  bool do_old_collection(bool clear_soft_refs,
+                         bool force_compact,
+                         uint32_t needed_humongous_span = 0,
+                         bool is_idle = false);
   void do_emergency_compact(bool mark_already_done, bool clear_soft_refs);
 
   // Young GC helpers
   void scan_dirty_old_and_humongous_cards();
-  void scan_dirty_cards_in_old_region(TinyRegion* r, HeapWord* scan_end);
-  void scan_dirty_cards_in_objarray_humongous(TinyRegion* r);
+  void scan_dirty_cards_in_old_region(LinyRegion* r, HeapWord* scan_end);
+  void scan_dirty_cards_in_objarray_humongous(LinyRegion* r);
   void scan_evacuated_objs();
   oop  copy_to_survivor_or_old(oop old_obj, bool& dst_is_young);
   void handle_promotion_failure(oop old_obj);
@@ -217,28 +243,36 @@ private:
 
   // Old/Full GC helpers
   void mark_live_objects(bool clear_soft_refs);
+  void mark_live_objects_serial(bool clear_soft_refs);
+  void mark_live_objects_parallel(bool clear_soft_refs);
   void free_completely_dead_regions();
-  void adjust_all_roots_and_kept_objects(bool full_compact);
 
   void gc_prologue();
   void gc_epilogue();
 
   void print_tracing_info() const override {}
-  void stop() override {}
+  void stop() override;
 
 public:
-  TinyHeap();
+  LinyHeap();
 
-  static TinyHeap* heap() {
-    return named_heap<TinyHeap>(CollectedHeap::Tiny);
+  static LinyHeap* heap() {
+    return named_heap<LinyHeap>(CollectedHeap::Liny);
   }
 
-  Name kind() const override { return CollectedHeap::Tiny; }
-  const char* name() const override { return "Tiny"; }
+  Name kind() const override { return CollectedHeap::Liny; }
+  const char* name() const override { return "Liny"; }
 
   jint initialize() override;
   void post_initialize() override;
   void initialize_serviceability() override;
+
+  // Safepoint coordination for LinyServiceThread post-safepoint OS return drain
+  void safepoint_synchronize_begin() override;
+  void safepoint_synchronize_end() override;
+
+  void service_tick();
+  void do_idle_collection();
 
   GrowableArray<GCMemoryManager*> memory_managers() override;
   GrowableArray<MemoryPool*> memory_pools() override;
@@ -248,10 +282,19 @@ public:
   size_t   region_words() const  { return _region_words; }
   uint     region_shift() const  { return _region_shift; }
   uint32_t num_regions() const   { return _num_regions; }
+  uint32_t low_frontier() const  { return _low_frontier; }
   uint32_t high_frontier() const { return _high_frontier; }
   size_t   humongous_threshold_words() const { return _humongous_threshold_words; }
 
-  // Fast 1-byte-per-region attribute values during Young GC
+  // Parallel Major GC accessors
+  WorkerThreads*        workers() const                  { return _workers; }
+  uint                  max_workers() const              { return _max_workers; }
+  LinyMarkTaskQueueSet* mark_task_queues() const         { return _mark_task_queues; }
+  LinyMarkTaskQueue*    worker_mark_queue(uint id) const { return _worker_mark_queues[id]; }
+  PartialArraySplitter* worker_splitter(uint id) const   { return &_worker_splitters[id]; }
+  ReferenceProcessor*   full_ref_processor() const       { return _full_ref_processor; }
+
+  // Fast 1-byte-per-region attribute values during Young/Old GC
   enum FastAttr : uint8_t {
     AttrNotInCSet      = 0,
     AttrInCSet         = 1,
@@ -261,19 +304,19 @@ public:
 
   inline bool is_in_reserved(const void* addr) const;
   inline uint32_t region_index_for(const void* addr) const;
-  inline TinyRegion* region_for(const void* addr) const;
-  inline TinyRegion* region_at(uint32_t idx) const;
+  inline LinyRegion* region_for(const void* addr) const;
+  inline LinyRegion* region_at(uint32_t idx) const;
   inline uint8_t fast_attr_for(const void* addr) const;
 
-  inline bool is_young_humongous(const TinyRegion* start_r) const;
+  inline bool is_young_humongous(const LinyRegion* start_r) const;
   inline bool is_in_young(const void* p) const;
   void enqueue_young_humongous_objarray(uint32_t start_idx) {
     _young_hum_objarr_queue.append(start_idx);
   }
 
-  TinyCardTable* card_table() const { return _card_table; }
-  TinyBlockOffsetTable* bot() const { return _bot; }
-  TinyMarkBitMap* mark_bitmap() const { return _mark_bitmap; }
+  LinyCardTable* card_table() const { return _card_table; }
+  LinyBlockOffsetTable* bot() const { return _bot; }
+  LinyMarkBitMap* mark_bitmap() const { return _mark_bitmap; }
 
   // Capacity & usage
   size_t max_capacity() const override { return _reserved.byte_size(); }
@@ -328,7 +371,7 @@ public:
   void print_heap_on(outputStream* st) const override;
   void print_gc_on(outputStream* st) const override;
   bool print_location(outputStream* st, void* addr) const override;
-  void gc_threads_do(ThreadClosure* tc) const override {}
+  void gc_threads_do(ThreadClosure* tc) const override;
 };
 
-#endif // SHARE_GC_TINY_TINYHEAP_HPP
+#endif // SHARE_GC_LINY_LINYHEAP_HPP

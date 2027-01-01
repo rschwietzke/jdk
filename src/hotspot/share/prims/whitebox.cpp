@@ -137,9 +137,9 @@
 #include "gc/z/zAddress.inline.hpp"
 #include "gc/z/zHeap.inline.hpp"
 #endif // INCLUDE_ZGC
-#if INCLUDE_TINYGC
-#include "gc/tiny/tinyHeap.inline.hpp"
-#endif // INCLUDE_TINYGC
+#if INCLUDE_LINYGC
+#include "gc/liny/linyHeap.inline.hpp"
+#endif // INCLUDE_LINYGC
 #ifdef LINUX
 #include "cgroupSubsystem_linux.hpp"
 #include "os_linux.hpp"
@@ -479,9 +479,9 @@ WB_ENTRY(jboolean, WB_isObjectInOldGen(JNIEnv* env, jobject o, jobject obj))
     return !SerialHeap::heap()->is_in_young(p);
   }
 #endif
-#if INCLUDE_TINYGC
-  if (UseTinyGC) {
-    return !TinyHeap::heap()->is_in_young(p);
+#if INCLUDE_LINYGC
+  if (UseLinyGC) {
+    return !LinyHeap::heap()->is_in_young(p);
   }
 #endif
   ShouldNotReachHere();

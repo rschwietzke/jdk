@@ -22,18 +22,18 @@
  *
  */
 
-#ifndef SHARE_GC_TINY_TINYVMOPERATIONS_HPP
-#define SHARE_GC_TINY_TINYVMOPERATIONS_HPP
+#ifndef SHARE_GC_LINY_LINYVMOPERATIONS_HPP
+#define SHARE_GC_LINY_LINYVMOPERATIONS_HPP
 
+#include "gc/liny/linyHeap.hpp"
 #include "gc/shared/gcVMOperations.hpp"
-#include "gc/tiny/tinyHeap.hpp"
 
-class VM_TinyCollectForAllocation : public VM_CollectForAllocation {
+class VM_LinyCollectForAllocation : public VM_CollectForAllocation {
 private:
   bool _tlab;
 
 public:
-  VM_TinyCollectForAllocation(size_t word_size,
+  VM_LinyCollectForAllocation(size_t word_size,
                               bool tlab,
                               uint gc_count_before)
     : VM_CollectForAllocation(word_size, gc_count_before, GCCause::_allocation_failure),
@@ -41,20 +41,38 @@ public:
     assert(word_size != 0, "An allocation should always be requested");
   }
 
-  VMOp_Type type() const override { return VMOp_TinyCollectForAllocation; }
+  VMOp_Type type() const override { return VMOp_LinyCollectForAllocation; }
   void doit() override;
 };
 
-class VM_TinyGCCollect : public VM_GC_Collect_Operation {
+class VM_LinyGCCollect : public VM_GC_Collect_Operation {
 public:
-  VM_TinyGCCollect(bool full,
+  VM_LinyGCCollect(bool full,
                    uint gc_count_before,
                    uint full_gc_count_before,
                    GCCause::Cause gc_cause)
     : VM_GC_Collect_Operation(gc_count_before, gc_cause, full_gc_count_before, full) {}
 
-  VMOp_Type type() const override { return VMOp_TinyGCCollect; }
+  VMOp_Type type() const override { return VMOp_LinyGCCollect; }
   void doit() override;
 };
 
-#endif // SHARE_GC_TINY_TINYVMOPERATIONS_HPP
+// Idle collection VM operation safe to submit from LinyServiceThread
+// (skips cleanly at safepoint if GCLocker is active or another GC already ran).
+class VM_LinyIdleCollect : public VM_Heap_Sync_Operation {
+private:
+  uint _gc_count_before;
+  bool _executed;
+
+public:
+  explicit VM_LinyIdleCollect(uint gc_count_before)
+    : _gc_count_before(gc_count_before), _executed(false) {}
+
+  VMOp_Type type() const override { return VMOp_LinyGCCollect; }
+  bool doit_prologue() override;
+  void doit() override;
+  void doit_epilogue() override;
+  bool executed() const { return _executed; }
+};
+
+#endif // SHARE_GC_LINY_LINYVMOPERATIONS_HPP

@@ -48,8 +48,8 @@
 #if INCLUDE_ZGC
 #include "gc/z/vmStructs_z.hpp"
 #endif
-#if INCLUDE_TINYGC
-#include "gc/tiny/vmStructs_tiny.hpp"
+#if INCLUDE_LINYGC
+#include "gc/liny/vmStructs_liny.hpp"
 #endif
 #include "runtime/atomic.hpp"
 
@@ -76,7 +76,7 @@
   ZGC_ONLY(VM_STRUCTS_Z(nonstatic_field,                                                                                             \
                                volatile_nonstatic_field,                                                                             \
                                static_field))                                                                                        \
-  TINYGC_ONLY(VM_STRUCTS_TINYGC(nonstatic_field,                                                                                     \
+  LINYGC_ONLY(VM_STRUCTS_LINYGC(nonstatic_field,                                                                                     \
                                 volatile_nonstatic_field,                                                                            \
                                 static_field))                                                                                       \
                                                                                                                                      \
@@ -130,7 +130,7 @@
   ZGC_ONLY(VM_TYPES_Z(declare_type,                                       \
                              declare_toplevel_type,                       \
                              declare_integer_type))                       \
-  TINYGC_ONLY(VM_TYPES_TINYGC(declare_type,                               \
+  LINYGC_ONLY(VM_TYPES_LINYGC(declare_type,                               \
                               declare_toplevel_type,                      \
                               declare_integer_type))                      \
                                                                           \
@@ -186,7 +186,7 @@
                                      declare_constant_with_value))          \
   ZGC_ONLY(VM_INT_CONSTANTS_Z(declare_constant,                             \
                                      declare_constant_with_value))          \
-  TINYGC_ONLY(VM_INT_CONSTANTS_TINYGC(declare_constant,                     \
+  LINYGC_ONLY(VM_INT_CONSTANTS_LINYGC(declare_constant,                     \
                                       declare_constant_with_value))         \
                                                                             \
   /********************************************/                            \
@@ -207,7 +207,7 @@
   declare_constant(CollectedHeap::Serial)                                   \
   declare_constant(CollectedHeap::Parallel)                                 \
   declare_constant(CollectedHeap::G1)                                       \
-  declare_constant(CollectedHeap::Tiny)                                       \
+  declare_constant(CollectedHeap::Liny)                                     \
 
 #define VM_LONG_CONSTANTS_GC(declare_constant)                              \
   ZGC_ONLY(VM_LONG_CONSTANTS_Z(declare_constant))

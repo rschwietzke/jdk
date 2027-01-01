@@ -193,7 +193,7 @@ protected:
     Epsilon,
     Z,
     Shenandoah,
-    Tiny
+    Liny
   };
 
  protected:

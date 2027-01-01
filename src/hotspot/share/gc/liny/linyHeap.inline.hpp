@@ -22,39 +22,39 @@
  *
  */
 
-#ifndef SHARE_GC_TINY_TINYHEAP_INLINE_HPP
-#define SHARE_GC_TINY_TINYHEAP_INLINE_HPP
+#ifndef SHARE_GC_LINY_LINYHEAP_INLINE_HPP
+#define SHARE_GC_LINY_LINYHEAP_INLINE_HPP
 
-#include "gc/tiny/tinyHeap.hpp"
-#include "gc/tiny/tiny_globals.hpp"
+#include "gc/liny/linyHeap.hpp"
+#include "gc/liny/liny_globals.hpp"
 #include "oops/oop.inline.hpp"
 
-inline bool TinyHeap::is_in_reserved(const void* addr) const {
+inline bool LinyHeap::is_in_reserved(const void* addr) const {
   return _reserved.contains(addr);
 }
 
-inline uint32_t TinyHeap::region_index_for(const void* addr) const {
+inline uint32_t LinyHeap::region_index_for(const void* addr) const {
   assert(is_in_reserved(addr), "addr " PTR_FORMAT " not in reserved heap", p2i(addr));
   return (uint32_t)(pointer_delta((const char*)addr, (const char*)_reserved.start(), 1) >> _region_shift);
 }
 
-inline TinyRegion* TinyHeap::region_for(const void* addr) const {
+inline LinyRegion* LinyHeap::region_for(const void* addr) const {
   return &_regions[region_index_for(addr)];
 }
 
-inline TinyRegion* TinyHeap::region_at(uint32_t idx) const {
+inline LinyRegion* LinyHeap::region_at(uint32_t idx) const {
   assert(idx < _num_regions, "region index out of bounds: %u >= %u", idx, _num_regions);
   return &_regions[idx];
 }
 
-inline uint8_t TinyHeap::fast_attr_for(const void* addr) const {
+inline uint8_t LinyHeap::fast_attr_for(const void* addr) const {
   assert(is_in_reserved(addr), "addr " PTR_FORMAT " not in reserved heap", p2i(addr));
   return _fast_attr_biased[uintptr_t(addr) >> _region_shift];
 }
 
-inline bool TinyHeap::is_young_humongous(const TinyRegion* start_r) const {
+inline bool LinyHeap::is_young_humongous(const LinyRegion* start_r) const {
   assert(start_r->is_starts_humongous(), "precondition");
-  if (start_r->age() >= TinyHumongousTenuringThreshold) {
+  if (start_r->age() >= LinyHumongousTenuringThreshold) {
     return false;
   }
   if (start_r->fresh_humongous()) {
@@ -65,22 +65,22 @@ inline bool TinyHeap::is_young_humongous(const TinyRegion* start_r) const {
   return !start_r->is_objarray_humongous();
 }
 
-inline bool TinyHeap::is_in_young(const void* p) const {
+inline bool LinyHeap::is_in_young(const void* p) const {
   if (!is_in_reserved(p)) {
     return false;
   }
-  const TinyRegion* r = region_for(p);
+  const LinyRegion* r = region_for(p);
   if (r->is_young_small()) {
     return true;
   }
   if (r->is_humongous()) {
-    const TinyRegion* start_r = region_at(r->humongous_start());
+    const LinyRegion* start_r = region_at(r->humongous_start());
     return is_young_humongous(start_r);
   }
   return false;
 }
 
-inline HeapWord* TinyHeap::allocate_in_to_survivor(size_t word_size) {
+inline HeapWord* LinyHeap::allocate_in_to_survivor(size_t word_size) {
   if (_current_survivor_alloc != nullptr) {
     HeapWord* res = _current_survivor_alloc->allocate(word_size);
     if (res != nullptr) {
@@ -90,7 +90,7 @@ inline HeapWord* TinyHeap::allocate_in_to_survivor(size_t word_size) {
   return allocate_in_to_survivor_slow(word_size);
 }
 
-inline HeapWord* TinyHeap::allocate_in_old(size_t word_size) {
+inline HeapWord* LinyHeap::allocate_in_old(size_t word_size) {
   if (_current_old_alloc != nullptr) {
     HeapWord* res = _current_old_alloc->allocate(word_size);
     if (res != nullptr) {
@@ -101,4 +101,4 @@ inline HeapWord* TinyHeap::allocate_in_old(size_t word_size) {
   return allocate_in_old_slow(word_size);
 }
 
-#endif // SHARE_GC_TINY_TINYHEAP_INLINE_HPP
+#endif // SHARE_GC_LINY_LINYHEAP_INLINE_HPP
