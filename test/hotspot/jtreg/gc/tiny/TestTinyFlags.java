@@ -31,6 +31,7 @@ package gc.tiny;
  * @run driver gc.tiny.TestTinyFlags
  */
 
+import jdk.test.lib.Platform;
 import jdk.test.lib.process.OutputAnalyzer;
 import jdk.test.lib.process.ProcessTools;
 
@@ -65,6 +66,7 @@ public class TestTinyFlags {
         OutputAnalyzer out = runJvm(args);
         out.shouldNotHaveExitValue(0);
         out.shouldNotContain("Unrecognized VM option");
+        out.shouldNotContain("hs_err");
     }
 
     public static void main(String[] args) throws Exception {
@@ -78,6 +80,10 @@ public class TestTinyFlags {
         expectPass("-XX:+UnlockExperimentalVMOptions", "-XX:+UseTinyGC", "-XX:TinyIdleReclaimIntervalMs=200");
         expectPass("-XX:+UnlockExperimentalVMOptions", "-XX:+UseTinyGC", "-XX:TinyIdleReclaimIntervalMs=5000");
         expectPass("-XX:+UnlockExperimentalVMOptions", "-XX:+UseTinyGC", "-XX:TinyIdleReclaimIntervalMs=3600000");
+        if (Platform.is64bit()) {
+            // Exact upper bound: max_jlong / 1000000 = 9223372036854
+            expectPass("-XX:+UnlockExperimentalVMOptions", "-XX:+UseTinyGC", "-XX:TinyIdleReclaimIntervalMs=9223372036854");
+        }
 
         // Negative: experimental flags without UnlockExperimentalVMOptions
         expectFailExperimental("-XX:+UseTinyGC");
@@ -90,5 +96,15 @@ public class TestTinyFlags {
         expectFailRange("-XX:+UnlockExperimentalVMOptions", "-XX:+UseTinyGC", "-XX:TinyGCCpuCircuitBreakerPercent=150");
         expectFailRange("-XX:+UnlockExperimentalVMOptions", "-XX:+UseTinyGC", "-XX:TinyIdleReclaimIntervalMs=-1");
         expectFailRange("-XX:+UnlockExperimentalVMOptions", "-XX:+UseTinyGC", "-XX:TinyIdleReclaimIntervalMs=abc");
+        if (Platform.is64bit()) {
+            // Overflow above max_jlong / 1000000 must be rejected cleanly with a range error
+            OutputAnalyzer overflow = runJvm(
+                    "-XX:+UnlockExperimentalVMOptions", "-XX:+UseTinyGC",
+                    "-XX:TinyIdleReclaimIntervalMs=9223372036855", "-version");
+            overflow.shouldNotHaveExitValue(0);
+            overflow.shouldContain("outside the allowed range");
+            overflow.shouldNotContain("Unrecognized VM option");
+            overflow.shouldNotContain("hs_err");
+        }
     }
 }

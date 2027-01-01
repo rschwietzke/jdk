@@ -31,6 +31,7 @@ package gc.tiny;
  * @run main/othervm -XX:+UnlockExperimentalVMOptions -XX:+UseTinyGC -Xmx256m -XX:TinyIdleReclaimIntervalMs=500 gc.tiny.TestTinyIdleReclaim reclaim
  * @run main/othervm -XX:+UnlockExperimentalVMOptions -XX:+UseTinyGC -Xmx256m -XX:TinyIdleReclaimIntervalMs=0 gc.tiny.TestTinyIdleReclaim disabled
  * @run main/othervm -XX:+UnlockExperimentalVMOptions -XX:+UseTinyGC -Xmx256m -XX:TinyIdleReclaimIntervalMs=500 gc.tiny.TestTinyIdleReclaim live_set_antiloop
+ * @run main/othervm -XX:+UnlockExperimentalVMOptions -XX:+UseTinyGC -Xmx256m -XX:+DisableExplicitGC -XX:TinyIdleReclaimIntervalMs=400 gc.tiny.TestTinyIdleReclaim disable_explicit_gc
  */
 
 import java.lang.management.GarbageCollectorMXBean;
@@ -141,6 +142,9 @@ public class TestTinyIdleReclaim {
             return;
         }
 
+        // Warm up GC MXBeans before allocating spike so first-time JMX init does not allocate during idle
+        totalGcCount();
+
         // Allocate a ~48 MiB spike of Old + Humongous objects (without calling System.gc())
         List<byte[]> spike = new ArrayList<>();
         for (int i = 0; i < 32 * 32; i++) {
@@ -165,8 +169,23 @@ public class TestTinyIdleReclaim {
 
         long gcsBeforeIdle = totalGcCount();
 
-        if ("reclaim".equals(mode)) {
-            // Wait up to 4s for idle reclamation (interval is 500ms)
+        if ("reclaim".equals(mode) || "disable_explicit_gc".equals(mode)) {
+            if ("disable_explicit_gc".equals(mode)) {
+                // Explicit System.gc() must be a no-op under -XX:+DisableExplicitGC
+                System.gc();
+                long gcsAfterExplicit = totalGcCount();
+                if (gcsAfterExplicit != gcsBeforeIdle) {
+                    throw new AssertionError("Expected System.gc() to be disabled under -XX:+DisableExplicitGC: "
+                            + gcsBeforeIdle + " -> " + gcsAfterExplicit);
+                }
+                long committedAfterExplicit = mem.getHeapMemoryUsage().getCommitted();
+                if (committedAfterExplicit < peakCommitted / 2) {
+                    throw new AssertionError("Committed heap shrank immediately after disabled System.gc(): peak="
+                            + peakCommitted + " after=" + committedAfterExplicit);
+                }
+            }
+
+            // Wait up to 4s for ServiceThread proactive idle reclamation (GCCause::_z_proactive)
             long committedAfter = peakCommitted;
             for (int i = 0; i < 40; i++) {
                 Thread.sleep(100);
@@ -176,16 +195,21 @@ public class TestTinyIdleReclaim {
                 }
             }
             if (committedAfter >= peakCommitted / 2) {
-                throw new AssertionError("Expected committed heap to shrink significantly on idle: peak="
+                throw new AssertionError("Expected committed heap to shrink significantly on idle (" + mode + "): peak="
                         + peakCommitted + " after=" + committedAfter);
             }
 
-            // Stay idle for another 1.5s and verify zero idle GC loops occur
             long gcsAfterReclaim = totalGcCount();
+            if ("disable_explicit_gc".equals(mode) && gcsAfterReclaim <= gcsBeforeIdle) {
+                throw new AssertionError("Expected proactive idle GC to fire under -XX:+DisableExplicitGC: "
+                        + gcsBeforeIdle + " -> " + gcsAfterReclaim);
+            }
+
+            // Stay idle for another 1.5s and verify zero idle GC loops occur
             Thread.sleep(1500);
             long gcsAfterSecondSleep = totalGcCount();
             if (gcsAfterSecondSleep != gcsAfterReclaim) {
-                throw new AssertionError("Idle GC looped after one-shot reclaim: "
+                throw new AssertionError("Idle GC looped after one-shot reclaim (" + mode + "): "
                         + gcsAfterReclaim + " -> " + gcsAfterSecondSleep);
             }
         } else if ("disabled".equals(mode)) {
