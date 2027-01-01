@@ -40,6 +40,7 @@
 #include "gc/tiny/tinyHeap.inline.hpp"
 #include "logging/log.hpp"
 #include "memory/iterator.inline.hpp"
+#include "memory/universe.hpp"
 #include "oops/access.inline.hpp"
 #include "oops/compressedOops.inline.hpp"
 #include "oops/oop.inline.hpp"
@@ -325,7 +326,7 @@ class TinyYoungKeepAliveClosure : public OopClosure {
   template <typename T>
   void do_oop_work(T* p) {
     TinyYoungGC::try_scavenge(_heap, p, [&](oop) {
-      if (_heap->is_in_reserved(p) && !_heap->is_in_young(p)) {
+      if (_heap->is_in_reserved(p) && !_heap->region_for(p)->is_young_small()) {
         _ct->inline_write_ref_field_gc(p);
       }
     });
@@ -488,7 +489,8 @@ void TinyHeap::scan_dirty_cards_in_old_region(TinyRegion* r, HeapWord* scan_end)
 
 void TinyHeap::scan_dirty_cards_in_objarray_humongous(TinyRegion* r) {
   oop obj = cast_to_oop(r->bottom());
-  if (obj->is_typeArray()) {
+  Klass* klass = obj->klass();
+  if (klass->is_typeArray_klass()) {
     // Primitive humongous arrays contain zero oops: never touch their card table!
     return;
   }
@@ -497,9 +499,10 @@ void TinyHeap::scan_dirty_cards_in_objarray_humongous(TinyRegion* r) {
   MemRegion mr(r->bottom(), r->top());
 
   if (r->fresh_humongous()) {
-    // Newly allocated objArray humongous: clean its card slice and scan once.
+    // Newly allocated pointer-bearing humongous: clean its card slice, transform if StackChunk, and scan once.
     _card_table->clear_range(mr.start(), mr.end());
     r->set_fresh_humongous(false);
+    ContinuationGCSupport::transform_stack_chunk(obj, klass);
     obj->oop_iterate(&cl);
     return;
   }
@@ -507,6 +510,18 @@ void TinyHeap::scan_dirty_cards_in_objarray_humongous(TinyRegion* r) {
   using CardValue = CardTable::CardValue;
   CardValue* start_card = _card_table->byte_for(mr.start());
   CardValue* end_card   = _card_table->byte_for(mr.last()) + 1;
+
+  if (!klass->is_objArray_klass()) {
+    // Non-objArray humongous (e.g. humongous StackChunk or large instanceOop):
+    // mutator card-table write barriers are imprecise (dirtying card 0 at the object header),
+    // so if any card in the span is dirty, clear the span and scan the entire object.
+    if (TinyCardTable::find_first_dirty_card(start_card, end_card) != end_card) {
+      memset(start_card, CardTable::clean_card_val(), pointer_delta(end_card, start_card, sizeof(CardValue)));
+      ContinuationGCSupport::transform_stack_chunk(obj, klass);
+      obj->oop_iterate(&cl);
+    }
+    return;
+  }
 
   for (CardValue* cur_card = start_card; cur_card < end_card; ) {
     CardValue* dirty_l = TinyCardTable::find_first_dirty_card(cur_card, end_card);
@@ -539,7 +554,7 @@ void TinyHeap::scan_dirty_old_and_humongous_cards() {
 
   for (int i = 0; i < _humongous_regions.length(); i++) {
     TinyRegion* r = &_regions[_humongous_regions.at(i)];
-    // Skip primitive humongous (never touch payload pages!) and young objArray humongous
+    // Skip primitive humongous (never touch payload pages!) and young pointer-bearing humongous
     // (scanned only if discovered reachable during evacuation).
     if (r->is_objarray_humongous() && !is_young_humongous(r)) {
       scan_dirty_cards_in_objarray_humongous(r);
@@ -609,11 +624,13 @@ void TinyHeap::scan_evacuated_objs() {
       progress = true;
       TinyRegion* sr = &_regions[_young_hum_objarr_queue.at(_young_hum_objarr_scan_idx++)];
       assert(sr->is_starts_humongous() && sr->is_objarray_humongous(), "sanity");
-      // Surviving young objArray humongous promotes to Old at end of this Young GC:
-      // clean its card slice and scan with TinyOldGenScanClosure so pointers into
-      // ToSurvivor or surviving YoungHumongous re-dirty exact cards.
+      // Surviving young pointer-bearing humongous promotes to Old at end of this Young GC:
+      // clean its card slice, transform if StackChunk, and scan with TinyEvacScanClosure<true>
+      // so pointers into ToSurvivor or surviving YoungHumongous re-dirty exact cards.
       _card_table->clear_range(sr->bottom(), sr->top());
-      cast_to_oop(sr->bottom())->oop_iterate(&old_cl);
+      oop hum_obj = cast_to_oop(sr->bottom());
+      ContinuationGCSupport::transform_stack_chunk(hum_obj);
+      hum_obj->oop_iterate(&old_cl);
       old_cl.flush();
     }
   } while (progress);
@@ -712,10 +729,16 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
   GCTraceTime(Info, gc) tm("Pause Young (Tiny)", nullptr, gc_cause(), true);
   TraceMemoryManagerStats tmms(_young_manager, gc_cause(), "end of minor GC");
 
+  print_before_gc();
   size_t used_before = used();
   size_t cap_before = capacity();
   jlong gc_start_ns = os::javaTimeNanos();
   increment_total_collections(false);
+  const bool should_verify = total_collections() >= VerifyGCStartAt;
+  if (should_verify && VerifyBeforeGC) {
+    prepare_for_verify();
+    Universe::verify("Before GC");
+  }
 
   gc_prologue();
   COMPILER2_PRESENT(DerivedPointerTable::clear());
@@ -781,6 +804,9 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
     r->set_saved_top(r->top());
   }
 
+  TinyYoungIsAliveClosure is_alive(this);
+  ReferenceProcessorIsAliveMutator is_alive_mutator(_young_ref_processor, &is_alive);
+
   // 4. Scan roots: dirty old/humongous cards, modified CLDs, threads, scavengable nmethods, strong OopStorage.
   jlong t_cards_start = os::javaTimeNanos();
   {
@@ -804,7 +830,6 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
 
   // 6. Process discovered Reference objects (Soft/Weak/Final/Phantom).
   jlong t_ref_start = os::javaTimeNanos();
-  TinyYoungIsAliveClosure is_alive(this);
   {
     TinyYoungKeepAliveClosure keep_alive(this);
     TinyYoungEvacFollowersClosure complete_gc(this);
@@ -962,9 +987,11 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
 
     // Return idle freed regions outside warm cushions to the OS.
     return_free_regions_to_os(false /* eager_all */);
+    update_capacity_and_used_at_gc();
   } else {
     _young_surv_pct_ewma = 35.0;
     _promo_failure_scan_stack.clear(true);
+    _young_hum_objarr_queue.clear();
     remove_young_forwarding_pointers();
     // Fold any partially filled ToSurvivor regions into Survivor so Full GC visits them.
     for (int i = 0; i < _to_survivor_regions.length(); i++) {
@@ -986,5 +1013,9 @@ bool TinyHeap::do_young_collection(bool clear_soft_refs) {
                      _os_returned_regions.load_relaxed());
 
   gc_epilogue();
+  print_after_gc();
+  if (!_promotion_failed && should_verify && VerifyAfterGC) {
+    Universe::verify("After GC");
+  }
   return !_promotion_failed;
 }

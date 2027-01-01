@@ -25,7 +25,11 @@
 #include "classfile/classLoaderData.inline.hpp"
 #include "classfile/classLoaderDataGraph.hpp"
 #include "code/codeCache.hpp"
+#include "code/nmethod.hpp"
 #include "compiler/oopMap.hpp"
+#include "gc/shared/barrierSet.hpp"
+#include "gc/shared/barrierSetNMethod.hpp"
+#include "gc/shared/classUnloadingContext.hpp"
 #include "gc/shared/collectedHeap.inline.hpp"
 #include "gc/shared/continuationGCSupport.inline.hpp"
 #include "gc/shared/fullGCForwarding.inline.hpp"
@@ -43,8 +47,10 @@
 #include "logging/log.hpp"
 #include "memory/iterator.inline.hpp"
 #include "memory/metaspaceUtils.hpp"
+#include "memory/universe.hpp"
 #include "oops/access.inline.hpp"
 #include "oops/compressedOops.inline.hpp"
+#include "oops/method.hpp"
 #include "oops/objArrayKlass.inline.hpp"
 #include "oops/oop.inline.hpp"
 #include "runtime/prefetch.inline.hpp"
@@ -104,6 +110,34 @@ public:
   void do_oop(narrowOop* p) override { do_oop_work(p); }
 };
 
+// Specialized closure used ONLY for stackChunkOop instances so suspended
+// compiled frames on parked VirtualThreads mark their nmethods as on-stack
+// without paying do_metadata() overhead on normal heap objects.
+class TinyStackChunkMarkClosure : public OopIterateClosure {
+  TinyMarkContext*       _ctx;
+  MarkingNMethodClosure* _mark_code_cl;
+
+  template <typename T>
+  void do_oop_work(T* p) {
+    _ctx->mark_and_push(p);
+  }
+
+public:
+  TinyStackChunkMarkClosure(TinyMarkContext* ctx,
+                            ReferenceProcessor* rp,
+                            MarkingNMethodClosure* mark_code_cl)
+    : OopIterateClosure(rp), _ctx(ctx), _mark_code_cl(mark_code_cl) {}
+
+  bool do_metadata() override { return true; }
+  void do_klass(Klass*) override {}
+  void do_cld(ClassLoaderData*) override {}
+  void do_method(Method* m) override { m->record_gc_epoch(); }
+  void do_nmethod(nmethod* nm) override { _mark_code_cl->do_nmethod(nm); }
+
+  void do_oop(oop* p) override       { do_oop_work(p); }
+  void do_oop(narrowOop* p) override { do_oop_work(p); }
+};
+
 class TinyMarkIsAliveClosure : public BoolObjectClosure {
   TinyMarkBitMap* _bitmap;
 public:
@@ -114,12 +148,28 @@ public:
 };
 
 class TinyMarkDrainClosure : public VoidClosure {
-  TinyMarkContext*    _ctx;
-  TinyMarkOopClosure* _mark_cl;
+  TinyMarkContext*           _ctx;
+  TinyMarkOopClosure*        _mark_cl;
+  TinyStackChunkMarkClosure* _chunk_mark_cl;
+
+  NOINLINE void process_stack_chunk(oop obj, Klass* klass, TinyHeap* heap, uint32_t high_frontier) {
+    ContinuationGCSupport::transform_stack_chunk(obj, klass);
+    uint32_t idx = heap->region_index_for(obj);
+    if (idx >= high_frontier) {
+      TinyRegion* r = heap->region_at(idx);
+      heap->region_at(r->humongous_start())->set_live_words(1);
+    } else {
+      heap->region_at(idx)->add_live_words((uint32_t)obj->size_given_klass(klass));
+    }
+    obj->oop_iterate(_chunk_mark_cl);
+  }
 
   inline void process_marked_object(oop obj, TinyHeap* heap, uint32_t high_frontier) {
     Klass* klass = obj->klass();
-    ContinuationGCSupport::transform_stack_chunk(obj, klass);
+    if (klass->is_stack_chunk_instance_klass()) [[unlikely]] {
+      process_stack_chunk(obj, klass, heap, high_frontier);
+      return;
+    }
 
     uint32_t idx = heap->region_index_for(obj);
     if (idx >= high_frontier) {
@@ -143,8 +193,10 @@ class TinyMarkDrainClosure : public VoidClosure {
   }
 
 public:
-  TinyMarkDrainClosure(TinyMarkContext* ctx, TinyMarkOopClosure* mark_cl)
-    : _ctx(ctx), _mark_cl(mark_cl) {}
+  TinyMarkDrainClosure(TinyMarkContext* ctx,
+                       TinyMarkOopClosure* mark_cl,
+                       TinyStackChunkMarkClosure* chunk_mark_cl)
+    : _ctx(ctx), _mark_cl(mark_cl), _chunk_mark_cl(chunk_mark_cl) {}
 
   void do_void() override {
     TinyHeap* const heap = _ctx->_heap;
@@ -233,6 +285,8 @@ public:
   TinyAdjustPointerClosure(TinyHeap* heap, bool check_cset_only)
     : _heap(heap), _check_cset_only(check_cset_only) {}
 
+  ReferenceIterationMode reference_iteration_mode() override { return DO_FIELDS; }
+
   void do_oop(oop* p) override       { do_oop_work(p); }
   void do_oop(narrowOop* p) override { do_oop_work(p); }
 };
@@ -259,39 +313,55 @@ void TinyHeap::mark_live_objects(bool clear_soft_refs) {
   reset_list(_old_regions);
   reset_list(_humongous_regions);
 
+  ClassUnloadingContext unloading_ctx(1 /* num_nmethod_unlink_workers */,
+                                      false /* unregister_nmethods_during_purge */,
+                                      false /* lock_nmethod_free_separately */);
+  CodeCache::on_gc_marking_cycle_start();
+
+  TinyMarkIsAliveClosure is_alive(_mark_bitmap);
+  ReferenceProcessorIsAliveMutator is_alive_mutator(_full_ref_processor, &is_alive);
   _full_ref_processor->start_discovery(clear_soft_refs);
 
   TinyMarkContext ctx(this);
   TinyMarkOopClosure mark_cl(&ctx, _full_ref_processor);
-  TinyMarkDrainClosure drain_cl(&ctx, &mark_cl);
 
-  // 1. Strong roots (all CLDs and all nmethods are strong because v1 skips class unloading).
   {
+    NMethodMarkingScope nmethod_marking_scope;
+    MarkingNMethodClosure mark_code_cl(&mark_cl);
+    TinyStackChunkMarkClosure chunk_mark_cl(&ctx, _full_ref_processor, &mark_code_cl);
+    TinyMarkDrainClosure drain_cl(&ctx, &mark_cl, &chunk_mark_cl);
+
+    // 1. Strong roots: all CLDs (ClassUnloading is false), thread stacks + on-stack
+    //    nmethods (and StackChunk nmethods during drain), and VM OopStorage.
     CLDToOopClosure cld_cl(&mark_cl, ClassLoaderData::_claim_none);
     ClassLoaderDataGraph::cld_do(&cld_cl);
-
-    Threads::oops_do(&mark_cl, nullptr);
-
-    NMethodToOopClosure nm_cl(&mark_cl, !NMethodToOopClosure::FixRelocations);
-    CodeCache::nmethods_do(&nm_cl);
-
+    Threads::oops_do(&mark_cl, &mark_code_cl);
     OopStorageSet::strong_oops_do(&mark_cl);
-  }
 
-  drain_cl.do_void();
+    drain_cl.do_void();
 
-  // 2. Reference processing.
-  TinyMarkIsAliveClosure is_alive(_mark_bitmap);
-  {
+    // 2. Reference processing (kept inside NMethodMarkingScope in case Soft/Final
+    //    references transitively keep a parked StackChunk alive).
     ReferenceProcessorPhaseTimes pt(_old_timer, _full_ref_processor->max_num_queues());
     TinyFullRefProcProxyTask task(is_alive, mark_cl, drain_cl);
     _full_ref_processor->process_discovered_references(task, nullptr, pt);
   }
 
+  CodeCache::on_gc_marking_cycle_finish();
+
   // 3. Weak root clearing (StringTable, ResolvedMethodTable, JNIWeak, etc.).
   {
     WeakProcessor::weak_oops_do(&is_alive, &do_nothing_cl);
   }
+
+  // 4. Unlink and free not-entrant, cold, or dead-oop nmethods from CodeCache.
+  {
+    CodeCache::UnlinkingScope scope(&is_alive);
+    CodeCache::do_unloading(false /* unloading_occurred */);
+  }
+  unloading_ctx.purge_nmethods();
+  ScavengableNMethods::prune_unlinked_nmethods();
+  unloading_ctx.free_nmethods();
 }
 
 void TinyHeap::free_completely_dead_regions() {
@@ -783,14 +853,21 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
                            nullptr, gc_cause(), true);
   TraceMemoryManagerStats tmms(_old_manager, gc_cause(), "end of major GC");
 
+  print_before_gc();
   size_t used_before = used();
   size_t cap_before = capacity();
   jlong gc_start_ns = os::javaTimeNanos();
   increment_total_collections(true);
+  const bool should_verify = total_collections() >= VerifyGCStartAt;
+  if (should_verify && VerifyBeforeGC) {
+    prepare_for_verify();
+    Universe::verify("Before GC");
+  }
 
   gc_prologue();
   COMPILER2_PRESENT(DerivedPointerTable::clear());
   _old_timer->register_gc_start();
+  pre_full_gc_dump(_old_timer);
 
   // Phase 1: STW mark into lazy bitmap + immediately reclaim 100%-dead regions.
   mark_live_objects(clear_soft_refs);
@@ -1172,7 +1249,12 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
   record_whole_heap_examined_timestamp();
   MetaspaceGC::compute_new_size();
 
+  _promotion_failed = false;
+  post_full_gc_dump(_old_timer);
   _old_timer->register_gc_end();
+  if (BarrierSet::barrier_set()->barrier_set_nmethod() != nullptr) {
+    CodeCache::arm_all_nmethods();
+  }
   COMPILER2_PRESENT(DerivedPointerTable::update_pointers());
 
   log_info(gc, heap)("Tiny %s: %zuK->%zuK(%zuK->%zuK) old=%zuK hum=%zuK evac=%u os_ret=%zu",
@@ -1182,5 +1264,9 @@ bool TinyHeap::do_old_collection(bool clear_soft_refs,
                      _os_returned_regions.load_relaxed());
 
   gc_epilogue();
+  print_after_gc();
+  if (should_verify && VerifyAfterGC) {
+    Universe::verify("After GC");
+  }
   return true;
 }

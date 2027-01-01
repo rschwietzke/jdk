@@ -168,6 +168,8 @@ private:
   bool _promotion_failed;
   Stack<oop, mtGC> _promo_failure_scan_stack;
   bool _promo_failure_drain_in_progress;
+  jlong _safepoint_soft_ref_clock;
+  bool  _use_safepoint_soft_ref_clock;
 
   // Internal allocation helpers (caller holds Heap_lock or is at safepoint)
   TinyRegion* allocate_low_region(TinyRegion::State new_state);
@@ -277,6 +279,9 @@ public:
   size_t max_capacity() const override { return _reserved.byte_size(); }
   size_t capacity() const override;
   size_t used() const override;
+  size_t soft_target_bytes() const { return _soft_target_bytes; }
+  bool   use_safepoint_soft_ref_clock() const { return _use_safepoint_soft_ref_clock; }
+  jlong  safepoint_soft_ref_clock() const { return _safepoint_soft_ref_clock; }
 
   bool is_in(const void* p) const override;
   bool requires_barriers(stackChunkOop obj) const override;

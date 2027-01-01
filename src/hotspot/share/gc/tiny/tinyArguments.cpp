@@ -113,10 +113,13 @@ void TinyArguments::initialize() {
   GCArguments::initialize();
   assert(UseTinyGC, "Sanity");
 
-  // Disable class unloading for v1 scope.
-  if (FLAG_IS_DEFAULT(ClassUnloading)) {
-    FLAG_SET_ERGO(ClassUnloading, false);
+  // Disable class unloading (all CLDs stay strong; CodeCache still flushes
+  // not-entrant and cold nmethods during Old/Full GC).
+  if (!FLAG_IS_DEFAULT(ClassUnloading) && ClassUnloading) {
+    log_warning(gc, ergo)("TinyGC does not support class unloading; disabling ClassUnloading");
   }
+  FLAG_SET_ERGO(ClassUnloading, false);
+  FLAG_SET_ERGO(ClassUnloadingWithConcurrentMark, false);
 
   if (FLAG_IS_DEFAULT(MaxTenuringThreshold)) {
     FLAG_SET_ERGO(MaxTenuringThreshold, TinyMaxTenuringThreshold);

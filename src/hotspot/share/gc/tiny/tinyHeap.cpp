@@ -22,6 +22,7 @@
  *
  */
 
+#include "classfile/javaClasses.hpp"
 #include "gc/shared/barrierSetNMethod.hpp"
 #include "gc/shared/cardTableBarrierSet.hpp"
 #include "gc/shared/collectedHeap.inline.hpp"
@@ -30,6 +31,7 @@
 #include "gc/shared/gcLocker.inline.hpp"
 #include "gc/shared/gc_globals.hpp"
 #include "gc/shared/locationPrinter.inline.hpp"
+#include "gc/shared/referencePolicy.hpp"
 #include "gc/shared/scavengableNMethods.hpp"
 #include "gc/tiny/tinyHeap.inline.hpp"
 #include "gc/tiny/tinyMemoryPool.hpp"
@@ -50,6 +52,7 @@
 #include "services/memoryManager.hpp"
 #include "services/memoryService.hpp"
 #include "utilities/align.hpp"
+#include "utilities/integerCast.hpp"
 #include "utilities/powerOfTwo.hpp"
 #include "utilities/stack.inline.hpp"
 
@@ -75,6 +78,47 @@ public:
 
 static TinyYoungSubjectToDiscovery _tiny_young_discovery;
 static AlwaysTrueClosure _tiny_full_discovery;
+
+class TinySoftRefPolicy : public ReferencePolicy {
+  TinyHeap* _heap;
+  uint64_t  _max_interval;
+public:
+  explicit TinySoftRefPolicy(TinyHeap* heap) : _heap(heap), _max_interval(0) {}
+
+  void setup() override {
+    const size_t used_bytes = _heap->used_at_last_gc();
+    uint64_t free_mb;
+    if (FLAG_IS_CMDLINE(MaxHeapSize)) {
+      const size_t free_bytes = (MaxHeapSize > used_bytes) ? (MaxHeapSize - used_bytes) : 0;
+      free_mb = free_bytes / M;
+    } else {
+      // Adaptive native-app mode (no explicit -Xmx): measure headroom against TinyGC's
+      // active soft target rather than the 4 GB virtual ceiling, and taper with used_bytes
+      // to cut any SoftReference cache expansion feedback loop.
+      const size_t target = _heap->soft_target_bytes();
+      const size_t free_bytes = (target > used_bytes) ? (target - used_bytes) : 0;
+      const uint64_t raw_free_mb = free_bytes / M;
+      const uint64_t used_mb = used_bytes / M;
+      free_mb = (raw_free_mb * 32) / (32 + used_mb);
+    }
+    uint64_t interval = free_mb * integer_cast<uint64_t>(SoftRefLRUPolicyMSPerMB);
+    if (interval > AbstractLRUReferencePolicy::MaximumMaxInterval) {
+      interval = AbstractLRUReferencePolicy::MaximumMaxInterval;
+    }
+    _max_interval = interval;
+  }
+
+  bool should_clear_reference(oop p, jlong timestamp_clock) override {
+    jlong effective_clock = _heap->use_safepoint_soft_ref_clock()
+                            ? _heap->safepoint_soft_ref_clock()
+                            : timestamp_clock;
+    jlong delta = java_subtract(effective_clock, java_lang_ref_SoftReference::timestamp(p));
+    if (delta <= 0) {
+      return false;
+    }
+    return integer_cast<uint64_t>(delta) > _max_interval;
+  }
+};
 
 TinyHeap::TinyHeap()
   : CollectedHeap(),
@@ -141,7 +185,9 @@ TinyHeap::TinyHeap()
     _old_timer(new STWGCTimer()),
     _promotion_failed(false),
     _promo_failure_scan_stack(),
-    _promo_failure_drain_in_progress(false) {
+    _promo_failure_drain_in_progress(false),
+    _safepoint_soft_ref_clock(0),
+    _use_safepoint_soft_ref_clock(false) {
   GCLocker::initialize();
 }
 
@@ -231,6 +277,8 @@ jint TinyHeap::initialize() {
 
 void TinyHeap::post_initialize() {
   CollectedHeap::post_initialize();
+
+  ReferenceProcessor::set_default_soft_ref_policy(new TinySoftRefPolicy(this));
 
   _young_ref_processor = new ReferenceProcessor(&_tiny_young_discovery);
   _full_ref_processor  = new ReferenceProcessor(&_tiny_full_discovery);
@@ -816,6 +864,10 @@ void TinyHeap::reclaim_pending_os_returns_at_safepoint() {
 }
 
 void TinyHeap::drain_pending_os_returns() {
+  Thread* thr = Thread::current_or_null();
+  if (thr == nullptr || !thr->is_Java_thread()) {
+    return;
+  }
   // Never hit a safepoint poll here: callers in mem_allocate_work() may hold an
   // uninitialized raw HeapWord* op.result() returned from VM_TinyCollectForAllocation.
   NoSafepointVerifier nsv;
@@ -1113,12 +1165,28 @@ HeapWord* TinyHeap::satisfy_failed_allocation(size_t word_size, bool is_tlab) {
 
   bool clear_soft_refs = GCCause::should_clear_all_soft_refs(_gc_cause);
 
-  // 1. Try Young GC first (reclaims Eden, Survivor, and dead YoungHumongous spans).
+  const jlong pre_gc_soft_clock = java_lang_ref_SoftReference::clock();
+
+  // 1. Try Young GC first (reclaims Eden, Survivor, and dead YoungHumongous spans
+  //    without prematurely tenuring surviving YoungHumongous buffers into OldHumongous).
   bool young_ok = do_young_collection(clear_soft_refs);
 
+  struct SafepointSoftClockScope {
+    TinyHeap* _h;
+    SafepointSoftClockScope(TinyHeap* h, jlong clk) : _h(h) {
+      _h->_safepoint_soft_ref_clock = clk;
+      _h->_use_safepoint_soft_ref_clock = true;
+    }
+    ~SafepointSoftClockScope() {
+      _h->_use_safepoint_soft_ref_clock = false;
+    }
+  } soft_clock_scope(this, pre_gc_soft_clock);
+
   // 2. Escalate to Old/Mixed selective evacuation if promotion failed or tenured grew high.
+  bool ran_old_gc = false;
   if (!young_ok || should_trigger_old_gc()) {
     do_old_collection(clear_soft_refs, false /* force_compact */, needed_span);
+    ran_old_gc = true;
   }
 
   // 3. Try satisfying the allocation (allowing budget stretch within MaxHeapSize).
@@ -1129,13 +1197,15 @@ HeapWord* TinyHeap::satisfy_failed_allocation(size_t word_size, bool is_tlab) {
     return res;
   }
 
-  // 4. First fallback: Old/Mixed selective evacuation (if not already run for this span).
-  do_old_collection(clear_soft_refs, false /* force_compact */, needed_span);
-  res = is_humongous
-      ? allocate_humongous_locked(word_size, true)
-      : allocate_small_locked(word_size, is_tlab, true);
-  if (res != nullptr) {
-    return res;
+  // 4. First fallback: Old/Mixed selective evacuation (if not already run in Step 2).
+  if (!ran_old_gc) {
+    do_old_collection(clear_soft_refs, false /* force_compact */, needed_span);
+    res = is_humongous
+        ? allocate_humongous_locked(word_size, true)
+        : allocate_small_locked(word_size, is_tlab, true);
+    if (res != nullptr) {
+      return res;
+    }
   }
 
   // 5. Emergency Tier 2 fallback: clear all soft refs + two-ended Lisp2 full compaction.
@@ -1149,9 +1219,15 @@ void TinyHeap::collect_at_safepoint(bool full) {
   assert(!GCLocker::is_active(), "precondition");
   bool clear_soft_refs = GCCause::should_clear_all_soft_refs(_gc_cause);
   if (!full) {
+    const jlong pre_gc_soft_clock = java_lang_ref_SoftReference::clock();
     if (do_young_collection(clear_soft_refs)) {
       return;
     }
+    _safepoint_soft_ref_clock = pre_gc_soft_clock;
+    _use_safepoint_soft_ref_clock = true;
+    do_old_collection(clear_soft_refs, true /* force_compact */, 0);
+    _use_safepoint_soft_ref_clock = false;
+    return;
   }
   do_old_collection(clear_soft_refs, true /* force_compact */, 0);
 }
@@ -1282,16 +1358,24 @@ HeapWord* TinyHeap::block_start(const void* addr) const {
     HeapWord* cur = _bot->block_start_reaching_into_card(addr);
     HeapWord* last = cur;
     while (cur <= addr) {
+      oop obj = cast_to_oop(cur);
+      if (obj->klass_or_null_acquire() == nullptr) {
+        return cur;
+      }
       last = cur;
-      cur += cast_to_oop(cur)->size();
+      cur += obj->size();
     }
     return last;
   }
   HeapWord* cur = r->bottom();
   HeapWord* last = cur;
   while (cur <= addr) {
+    oop obj = cast_to_oop(cur);
+    if (obj->klass_or_null_acquire() == nullptr) {
+      return cur;
+    }
     last = cur;
-    cur += cast_to_oop(cur)->size();
+    cur += obj->size();
   }
   return last;
 }
@@ -1300,7 +1384,7 @@ bool TinyHeap::block_is_obj(const HeapWord* addr) const {
   if (!is_in(addr)) {
     return false;
   }
-  return block_start(addr) == addr;
+  return block_start(addr) == addr && cast_to_oop(addr)->klass_or_null_acquire() != nullptr;
 }
 
 void TinyHeap::pin_object(JavaThread* thread, oop obj) {
@@ -1331,15 +1415,153 @@ void TinyHeap::prepare_for_verify() {
   ensure_parsability(false);
 }
 
+class TinyVerifyOopClosure : public BasicOopIterateClosure {
+  const TinyHeap* _heap;
+  const TinyRegion* _containing_reg;
+  oop _containing_obj;
+  bool _check_card;
+  bool _imprecise_humongous_card;
+
+  template <typename T>
+  void do_oop_work(T* p) {
+    T heap_oop = RawAccess<>::oop_load(p);
+    if (CompressedOops::is_null(heap_oop)) {
+      return;
+    }
+    oop target = CompressedOops::decode_not_null(heap_oop);
+    guarantee(_heap->is_in(target),
+              "Verify failed: field " PTR_FORMAT " in obj " PTR_FORMAT " points outside live heap " PTR_FORMAT,
+              p2i(p), p2i(_containing_obj), p2i(target));
+    guarantee(oopDesc::is_oop(target),
+              "Verify failed: field " PTR_FORMAT " in obj " PTR_FORMAT " points to invalid oop " PTR_FORMAT,
+              p2i(p), p2i(_containing_obj), p2i(target));
+
+    if (_check_card && _heap->is_in_young(target)) {
+      TinyCardTable* ct = _heap->card_table();
+      if (_imprecise_humongous_card) {
+        CardTable::CardValue* start_c = ct->byte_for(_containing_reg->bottom());
+        CardTable::CardValue* end_c   = ct->byte_for(_containing_reg->top() - 1) + 1;
+        guarantee(TinyCardTable::find_first_dirty_card(start_c, end_c) != end_c,
+                  "Verify failed: missing dirty card on humongous non-objArray " PTR_FORMAT " -> young " PTR_FORMAT,
+                  p2i(_containing_obj), p2i(target));
+      } else {
+        CardTable::CardValue* field_card = ct->byte_for(p);
+        bool dirty = TinyCardTable::is_dirty(field_card);
+        if (!dirty && !_containing_obj->is_objArray()) {
+          // Mutator card-table barriers on non-objArray objects are imprecise and dirty the object header card.
+          CardTable::CardValue* head_card = ct->byte_for(cast_from_oop<void*>(_containing_obj));
+          dirty = TinyCardTable::is_dirty(head_card);
+        }
+        guarantee(dirty,
+                  "Verify failed: clean card at field " PTR_FORMAT " in old obj " PTR_FORMAT " -> young " PTR_FORMAT,
+                  p2i(p), p2i(_containing_obj), p2i(target));
+      }
+    }
+  }
+
+public:
+  TinyVerifyOopClosure(const TinyHeap* heap,
+                       const TinyRegion* containing_reg,
+                       oop containing_obj,
+                       bool check_card,
+                       bool imprecise_humongous_card)
+    : _heap(heap),
+      _containing_reg(containing_reg),
+      _containing_obj(containing_obj),
+      _check_card(check_card),
+      _imprecise_humongous_card(imprecise_humongous_card) {}
+
+  ReferenceIterationMode reference_iteration_mode() override { return DO_FIELDS; }
+
+  void do_oop(oop* p) override       { do_oop_work(p); }
+  void do_oop(narrowOop* p) override { do_oop_work(p); }
+};
+
 void TinyHeap::verify(VerifyOption option) {
-  // Basic structural verification of region accounting.
+  guarantee(_low_frontier <= _high_frontier && _high_frontier <= _num_regions,
+            "Invalid frontiers: low=%u high=%u num=%u", _low_frontier, _high_frontier, _num_regions);
+
   for (uint32_t i = 0; i < _low_frontier; i++) {
-    assert(!_regions[i].is_humongous(), "humongous in low half");
+    const TinyRegion& r = _regions[i];
+    guarantee(!r.is_humongous() && !r.is_uncommitted() && !r.is_to_survivor(),
+              "Invalid region state %u in low half at idx %u", (uint)r.state(), i);
+  }
+  for (uint32_t i = _low_frontier; i < _high_frontier; i++) {
+    guarantee(_regions[i].is_uncommitted(),
+              "Non-uncommitted region in middle gap at idx %u", i);
   }
   for (uint32_t i = _high_frontier; i < _num_regions; i++) {
-    assert(_regions[i].is_free() || _regions[i].is_pending_return() || _regions[i].is_humongous(),
-           "non-humongous in high half");
+    const TinyRegion& r = _regions[i];
+    guarantee(r.is_free() || r.is_pending_return() || r.is_humongous(),
+              "Non-humongous state %u in high half at idx %u", (uint)r.state(), i);
   }
+
+  guarantee(_eden_bytes == (size_t)_eden_regions.length() * _region_bytes, "Eden byte accounting mismatch");
+  guarantee(_survivor_bytes == (size_t)_survivor_regions.length() * _region_bytes, "Survivor byte accounting mismatch");
+  guarantee(_old_bytes == (size_t)_old_regions.length() * _region_bytes, "Old byte accounting mismatch");
+
+  const bool check_old_to_young_cards = !_promotion_failed;
+
+  auto verify_small_list = [&](const GrowableArrayCHeap<uint32_t, mtGC>& list,
+                               TinyRegion::State expected_state,
+                               bool is_old_gen) {
+    for (int i = 0; i < list.length(); i++) {
+      uint32_t idx = list.at(i);
+      const TinyRegion* r = &_regions[idx];
+      guarantee(r->state() == expected_state,
+                "Region %u state %u != expected %u", idx, (uint)r->state(), (uint)expected_state);
+      HeapWord* p = r->parse_start();
+      HeapWord* t = r->top();
+      while (p < t) {
+        oop obj = cast_to_oop(p);
+        guarantee(oopDesc::is_oop(obj), "Invalid oop " PTR_FORMAT " in region %u", p2i(obj), idx);
+        size_t sz = obj->size();
+        HeapWord* limit = r->is_archive() ? _archive_end : t;
+        guarantee(p + sz <= limit, "Object " PTR_FORMAT " (sz=%zu) overflows region %u top " PTR_FORMAT,
+                  p2i(obj), sz, idx, p2i(limit));
+        TinyVerifyOopClosure vcl(this, r, obj,
+                                 is_old_gen && check_old_to_young_cards,
+                                 false /* imprecise_humongous_card */);
+        obj->oop_iterate(&vcl);
+        p += sz;
+      }
+    }
+  };
+
+  verify_small_list(_eden_regions, TinyRegion::Eden, false);
+  verify_small_list(_survivor_regions, TinyRegion::Survivor, false);
+  verify_small_list(_old_regions, TinyRegion::Old, true);
+
+  size_t sum_hum_bytes = 0;
+  size_t sum_yhum_bytes = 0;
+  for (int i = 0; i < _humongous_regions.length(); i++) {
+    uint32_t idx = _humongous_regions.at(i);
+    const TinyRegion* sr = &_regions[idx];
+    guarantee(sr->is_starts_humongous(), "Expected StartsHumongous at idx %u", idx);
+    uint32_t span = sr->humongous_span();
+    guarantee(span > 0 && idx + span <= _num_regions, "Invalid humongous span %u at idx %u", span, idx);
+    for (uint32_t k = 1; k < span; k++) {
+      guarantee(_regions[idx + k].is_continues_humongous() && _regions[idx + k].humongous_start() == idx,
+                "Broken ContinuesHumongous chain at idx %u", idx + k);
+    }
+    size_t span_bytes = (size_t)span * _region_bytes;
+    sum_hum_bytes += span_bytes;
+    bool young_hum = is_young_humongous(sr);
+    if (young_hum) {
+      sum_yhum_bytes += span_bytes;
+    }
+
+    oop obj = cast_to_oop(sr->bottom());
+    guarantee(oopDesc::is_oop(obj), "Invalid humongous oop " PTR_FORMAT " at idx %u", p2i(obj), idx);
+    guarantee(sr->bottom() + obj->size() == sr->top(), "Humongous top mismatch at idx %u", idx);
+    if (!obj->is_typeArray()) {
+      bool check_card = (!young_hum && !sr->fresh_humongous() && check_old_to_young_cards);
+      TinyVerifyOopClosure vcl(this, sr, obj, check_card, !obj->is_objArray());
+      obj->oop_iterate(&vcl);
+    }
+  }
+  guarantee(sum_hum_bytes == _humongous_bytes, "Humongous byte accounting mismatch");
+  guarantee(sum_yhum_bytes == _young_humongous_bytes, "YoungHumongous byte accounting mismatch");
 }
 
 void TinyHeap::print_heap_on(outputStream* st) const {
