@@ -149,6 +149,7 @@ private:
   bool should_trigger_full_gc_locked(size_t extra_bytes) const;
   bool should_trigger_gc_locked(size_t extra_bytes, bool is_young_alloc) const;
   HeapWord* try_allocate_small_fast(size_t word_size);
+  HeapWord* try_allocate_tlab_fast(size_t min_words, size_t max_words, size_t* actual_words);
   HeapWord* try_allocate_medium_fast(size_t word_size);
   HeapWord* allocate_small_locked(size_t word_size, bool respect_trigger);
   HeapWord* allocate_medium_locked(size_t word_size, bool respect_trigger);
@@ -191,7 +192,7 @@ public:
                               size_t requested_size,
                               size_t* actual_size) override;
 
-  size_t tlab_capacity()         const override { return capacity(); }
+  size_t tlab_capacity()         const override { return MAX2(capacity(), _young_trigger_bytes); }
   size_t tlab_used()             const override { return used(); }
   size_t max_tlab_size()         const override { return _max_tlab_size; }
   size_t unsafe_max_tlab_alloc() const override { return _max_tlab_size * HeapWordSize; }

@@ -162,10 +162,14 @@ jint RegionHeap::initialize() {
   _workers->initialize_workers();
 
   // Compute object size class boundaries and TLAB limits.
+  // Allow TLABs up to half a Small region (128K for default 256K Small regions),
+  // matching G1's RegionSize/2 rule so high-rate mutators avoid tiny-TLAB thrash
+  // while packing densely into Small regions.
   _small_object_limit_words  = RegionSmallObjectLimit / HeapWordSize;
   _medium_object_limit_words = RegionMediumObjectLimit / HeapWordSize;
-  _max_tlab_size = MIN2(CollectedHeap::max_tlab_size(),
-                        align_object_size(_small_object_limit_words));
+  size_t max_tlab_words = align_down((RegionSmallSize / 2) / HeapWordSize, MinObjAlignment);
+  max_tlab_words = MAX2(max_tlab_words, align_object_size(_small_object_limit_words));
+  _max_tlab_size = MIN2(CollectedHeap::max_tlab_size(), max_tlab_words);
 
   // Evaluate initial OS / container memory pressure before setting triggers.
   _dynamic_soft_max_bytes = max_capacity();
@@ -480,6 +484,30 @@ HeapWord* RegionHeap::try_allocate_small_fast(size_t word_size) {
   return nullptr;
 }
 
+HeapWord* RegionHeap::try_allocate_tlab_fast(size_t min_words,
+                                             size_t max_words,
+                                             size_t* actual_words) {
+  RegionDesc* r = _current_small_region.load_acquire();
+  if (r != nullptr) {
+    size_t got = 0;
+    HeapWord* res = r->par_allocate_at_least(min_words, max_words, &got);
+    if (res != nullptr) {
+      size_t bytes = got * HeapWordSize;
+      _used_bytes.add_then_fetch(bytes, memory_order_relaxed);
+      if (RegionGCGenerational) {
+        _young_bytes.add_then_fetch(bytes, memory_order_relaxed);
+      } else {
+        _old_bytes.add_then_fetch(bytes, memory_order_relaxed);
+      }
+      _allocated_bytes_since_gc.add_then_fetch(bytes, memory_order_relaxed);
+      _allocated_bytes_since_full_gc.add_then_fetch(bytes, memory_order_relaxed);
+      *actual_words = got;
+      return res;
+    }
+  }
+  return nullptr;
+}
+
 HeapWord* RegionHeap::try_allocate_medium_fast(size_t word_size) {
   RegionDesc* r = _current_medium_region.load_acquire();
   if (r != nullptr) {
@@ -679,7 +707,17 @@ HeapWord* RegionHeap::allocate_new_tlab(size_t min_size,
     return nullptr;
   }
 
-  HeapWord* res = allocate_no_gc(size, /* is_tlab */ true, /* respect_trigger */ true);
+  // Fast path: pack cleanly into the current Small region (accepting down to
+  // half the requested TLAB size if at least min_size fits) to avoid wasting
+  // Small region tail space with larger 128K TLABs.
+  size_t min_aligned = align_up(min_size, MinObjAlignment);
+  size_t fast_min = MAX2(min_aligned, align_up(size / 2, MinObjAlignment));
+  HeapWord* res = try_allocate_tlab_fast(fast_min, size, actual_size);
+  if (res != nullptr) {
+    return res;
+  }
+
+  res = allocate_no_gc(size, /* is_tlab */ true, /* respect_trigger */ true);
   if (res != nullptr) {
     *actual_size = size;
     return res;
@@ -687,7 +725,6 @@ HeapWord* RegionHeap::allocate_new_tlab(size_t min_size,
 
   // If requested TLAB didn't fit, try smaller TLAB before triggering GC.
   if (min_size < size) {
-    size_t min_aligned = align_up(min_size, MinObjAlignment);
     if (min_aligned <= _max_tlab_size) {
       res = allocate_no_gc(min_aligned, /* is_tlab */ true, /* respect_trigger */ true);
       if (res != nullptr) {

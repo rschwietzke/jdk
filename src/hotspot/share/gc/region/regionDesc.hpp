@@ -178,6 +178,29 @@ public:
     return nullptr;
   }
 
+  // Lock-free variable-size bump-pointer allocation (for TLABs to consume
+  // remaining space in the current Small region without wasting tail space).
+  HeapWord* par_allocate_at_least(size_t min_words, size_t max_words, size_t* actual_words) {
+    HeapWord* obj = _top.load_relaxed();
+    while (true) {
+      size_t avail = pointer_delta(_end, obj);
+      if (avail < min_words) {
+        return nullptr;
+      }
+      size_t take = align_down(MIN2(avail, max_words), MinObjAlignment);
+      if (take < min_words) {
+        return nullptr;
+      }
+      HeapWord* new_top = obj + take;
+      HeapWord* prev = _top.compare_exchange(obj, new_top);
+      if (prev == obj) {
+        *actual_words = take;
+        return obj;
+      }
+      obj = prev;
+    }
+  }
+
   // Non-atomic bump-pointer allocation (STW GC evacuation only).
   HeapWord* allocate_stw(size_t word_size) {
     HeapWord* obj = _top.load_relaxed();
