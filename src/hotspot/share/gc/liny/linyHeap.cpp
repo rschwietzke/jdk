@@ -198,7 +198,7 @@ LinyHeap::LinyHeap()
     _humongous_regions(16),
     _young_hum_objarr_queue(8),
     _pending_os_returns(8),
-    _pending_os_returns_lock(new Mutex(Mutex::nosafepoint, "LinyPendingReturn_lock")),
+    _pending_os_returns_lock(new Mutex(Mutex::nosafepoint - 1, "LinyPendingReturn_lock")),
     _pending_bitmap_release(false),
     _eden_bytes(0),
     _survivor_bytes(0),
@@ -220,6 +220,7 @@ LinyHeap::LinyHeap()
     _gc_cpu_ewma_pct(0.0),
     _adaptive_eden_extra_bytes(0),
     _young_surv_pct_ewma(25.0),
+    _old_probe_backoff_ms(0),
     _last_native_trim_ns(0),
     _last_gc_activity_ns(0),
     _idle_gc_done(false),
@@ -236,6 +237,7 @@ LinyHeap::LinyHeap()
     _mark_task_queues(nullptr),
     _worker_mark_queues(nullptr),
     _worker_splitters(nullptr),
+    _gc_alloc_lock(new Mutex(Mutex::nosafepoint, "LinyGCAlloc_lock")),
     _service_thread(nullptr),
     _young_ref_processor(nullptr),
     _full_ref_processor(nullptr),
@@ -392,7 +394,9 @@ void LinyHeap::post_initialize() {
 
   ReferenceProcessor::set_default_soft_ref_policy(new LinySoftRefPolicy(this));
 
-  _young_ref_processor = new ReferenceProcessor(&_liny_young_discovery);
+  _young_ref_processor = new ReferenceProcessor(&_liny_young_discovery,
+                                                _max_workers /* mt_processing_degree */,
+                                                _max_workers /* mt_discovery_degree */);
   _full_ref_processor  = new ReferenceProcessor(&_liny_full_discovery,
                                                 _max_workers /* mt_processing_degree */,
                                                 _max_workers /* mt_discovery_degree */);
@@ -904,6 +908,23 @@ HeapWord* LinyHeap::allocate_in_old_slow(size_t word_size) {
   return res;
 }
 
+LinyRegion* LinyHeap::par_allocate_to_survivor_region() {
+  MutexLocker ml(_gc_alloc_lock, Mutex::_no_safepoint_check_flag);
+  if ((uint32_t)_to_survivor_regions.length() >= _to_survivor_region_limit) {
+    return nullptr;
+  }
+  return allocate_low_region(LinyRegion::ToSurvivor);
+}
+
+LinyRegion* LinyHeap::par_allocate_old_region() {
+  MutexLocker ml(_gc_alloc_lock, Mutex::_no_safepoint_check_flag);
+  LinyRegion* r = allocate_low_region(LinyRegion::Old);
+  if (r != nullptr) {
+    _old_bytes += _region_bytes;
+  }
+  return r;
+}
+
 void LinyHeap::free_region(LinyRegion* r) {
   r->reset_to_free();
   if (r->index() < _low_frontier && r->index() < _low_free_hint) {
@@ -1286,26 +1307,30 @@ bool LinyHeap::should_trigger_old_gc() const {
       tenured > _last_old_live_bytes + (2 * M)) {
     return true;
   }
-  // Periodic dead-spike reclaim during light ephemeral traffic (adopted from LeanGC,
-  // gated strictly on actual tenured growth above _last_old_live_bytes to avoid
-  // steady-state thrashing when a live Old cache experiences zero promotions).
+  // Periodic dead-spike reclaim during continuous light ephemeral traffic:
+  // If tenured footprint is substantial and the latest Young GC promoted very
+  // little (light/ephemeral phase rather than an active build-up), probe Old
+  // once after _old_probe_backoff_ms (starts at LinyPeriodicIdleGCIntervalMs
+  // and backs off 4x up to 300s whenever a probe reclaims <10%, preventing
+  // steady-state thrashing on genuinely live Old caches).
   if (LinyPeriodicIdleGCIntervalMs > 0 &&
-      tenured > _last_old_live_bytes + MAX2((size_t)(4 * M), _last_old_live_bytes / 4) &&
-      (_young_promoted_words * HeapWordSize) <= (64 * K)) {
+      tenured > MAX2(LinyMinSoftTargetBytes * 2, (size_t)(16 * M)) &&
+      (_young_promoted_words * HeapWordSize) <= (1 * M)) {
     jlong now_ns = os::javaTimeNanos();
+    jlong backoff_ms = MAX2((jlong)LinyPeriodicIdleGCIntervalMs, _old_probe_backoff_ms);
     if (_last_old_gc_ns > 0 &&
-        (now_ns - _last_old_gc_ns) / NANOSECS_PER_MILLISEC >= (jlong)LinyPeriodicIdleGCIntervalMs) {
+        (now_ns - _last_old_gc_ns) / NANOSECS_PER_MILLISEC >= backoff_ms) {
       return true;
     }
   }
   return false;
 }
 
-void LinyHeap::do_idle_collection() {
+void LinyHeap::do_idle_collection(bool is_idle) {
   do_old_collection(false /* clear_soft_refs */,
                     false /* force_compact */,
                     0     /* needed_humongous_span */,
-                    true  /* is_idle */);
+                    is_idle);
 }
 
 void LinyHeap::service_tick() {
@@ -1320,9 +1345,14 @@ void LinyHeap::service_tick() {
   jlong now_ns = os::javaTimeNanos();
   uint interval_ms = LinyPeriodicIdleGCIntervalMs;
 
-  // 1. True-idle shrink: if no GC has happened for LinyPeriodicIdleGCIntervalMs,
-  //    run at most ONE idle Old/Mixed collection to reclaim dropped spikes, unload
-  //    dead classes, and drain warm cushions back to the OS.
+  // 1. True-idle shrink & active post-drop Old probe:
+  //    (a) If no GC has happened for LinyPeriodicIdleGCIntervalMs, run at most ONE
+  //        true-idle Old/Mixed collection to reclaim dropped spikes, unload dead
+  //        classes, and drain warm cushions back to the OS.
+  //    (b) Otherwise, if Young GCs are resetting the idle timer during continuous
+  //        light ephemeral traffic while Old holds >16M and hasn't been checked
+  //        for _old_probe_backoff_ms, run ONE active Mixed probe (keeps active
+  //        cushions; backs off 4x up to 300s if <10% is reclaimed).
   if (interval_ms > 0 && !_idle_gc_done.load_relaxed()) {
     jlong last_ns = _last_gc_activity_ns.load_relaxed();
     jlong elapsed_ms = (now_ns - last_ns) / NANOSECS_PER_MILLISEC;
@@ -1340,7 +1370,7 @@ void LinyHeap::service_tick() {
         cur_cap = capacity();
       }
       if (cur_used > 2 * M || cur_cap > cur_used + 2 * M) {
-        VM_LinyIdleCollect op(gc_count_before);
+        VM_LinyIdleCollect op(gc_count_before, true /* is_idle */);
         VMThread::execute(&op);
         if (op.executed()) {
           drain_pending_os_returns();
@@ -1349,6 +1379,34 @@ void LinyHeap::service_tick() {
       } else {
         _idle_gc_done.store_relaxed(true);
         _trim_native_requested.store_relaxed(true);
+      }
+    } else {
+      uint full_gc_count_before = 0;
+      bool should_probe = false;
+      {
+        MutexLocker ml(Heap_lock);
+        if (CollectedHeap::is_shutting_down()) {
+          return;
+        }
+        size_t old_hum = (_humongous_bytes > _young_humongous_bytes)
+                         ? (_humongous_bytes - _young_humongous_bytes) : 0;
+        size_t tenured = _old_bytes + old_hum;
+        jlong backoff_ms = MAX2((jlong)interval_ms, _old_probe_backoff_ms);
+        if (_last_old_gc_ns > 0 &&
+            (now_ns - _last_old_gc_ns) / NANOSECS_PER_MILLISEC >= backoff_ms &&
+            tenured > MAX2(LinyMinSoftTargetBytes * 2, (size_t)(16 * M)) &&
+            ((_young_promoted_words * HeapWordSize) <= (1 * M) || elapsed_ms >= 500)) {
+          full_gc_count_before = total_full_collections();
+          should_probe = true;
+        }
+      }
+      if (should_probe) {
+        VM_LinyIdleCollect op(full_gc_count_before, false /* is_idle */);
+        VMThread::execute(&op);
+        if (op.executed()) {
+          drain_pending_os_returns();
+          now_ns = os::javaTimeNanos();
+        }
       }
     }
   }
@@ -1732,7 +1790,7 @@ void LinyHeap::verify(VerifyOption option) {
   guarantee(_survivor_bytes == (size_t)_survivor_regions.length() * _region_bytes, "Survivor byte accounting mismatch");
   guarantee(_old_bytes == (size_t)_old_regions.length() * _region_bytes, "Old byte accounting mismatch");
 
-  const bool check_old_to_young_cards = !_promotion_failed;
+  const bool check_old_to_young_cards = !promotion_failed();
 
   auto verify_small_list = [&](const GrowableArrayCHeap<uint32_t, mtGC>& list,
                                LinyRegion::State expected_state,

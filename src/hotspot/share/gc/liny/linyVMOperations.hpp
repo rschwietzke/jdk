@@ -62,11 +62,12 @@ public:
 class VM_LinyIdleCollect : public VM_Heap_Sync_Operation {
 private:
   uint _gc_count_before;
+  bool _is_idle;
   bool _executed;
 
 public:
-  explicit VM_LinyIdleCollect(uint gc_count_before)
-    : _gc_count_before(gc_count_before), _executed(false) {}
+  explicit VM_LinyIdleCollect(uint gc_count_before, bool is_idle = true)
+    : _gc_count_before(gc_count_before), _is_idle(is_idle), _executed(false) {}
 
   VMOp_Type type() const override { return VMOp_LinyGCCollect; }
   bool doit_prologue() override;

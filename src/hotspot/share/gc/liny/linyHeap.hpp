@@ -148,7 +148,8 @@ private:
   size_t _adaptive_eden_extra_bytes;
   double _young_surv_pct_ewma; // Fast-attack / slow-decay Young survival % for copy-reserve sizing
 
-  // Idle shrink & native C-heap trim state (adopted from LeanGC)
+  // Idle shrink, active post-drop Old probe backoff, & native C-heap trim state
+  jlong         _old_probe_backoff_ms;
   jlong         _last_native_trim_ns;
   Atomic<jlong> _last_gc_activity_ns;
   Atomic<bool>  _idle_gc_done;
@@ -165,12 +166,13 @@ private:
   LinyBlockOffsetTable* _bot;
   LinyMarkBitMap*       _mark_bitmap;
 
-  // Parallel Major GC worker pool & sleeping service thread (adopted from LeanGC)
+  // Parallel Young & Major GC worker pool & sleeping service thread
   WorkerThreads*        _workers;
   uint                  _max_workers;
   LinyMarkTaskQueueSet* _mark_task_queues;
   LinyMarkTaskQueue**   _worker_mark_queues;
   PartialArraySplitter* _worker_splitters;
+  Mutex*                _gc_alloc_lock;
   LinyServiceThread*    _service_thread;
 
   // Reference processors (young-only discovery vs full-heap discovery)
@@ -187,7 +189,7 @@ private:
   STWGCTimer* _old_timer;
 
   // Promotion failure state during Young GC
-  bool _promotion_failed;
+  Atomic<bool> _promotion_failed;
   Stack<oop, mtGC> _promo_failure_scan_stack;
   bool _promo_failure_drain_in_progress;
   jlong _safepoint_soft_ref_clock;
@@ -240,6 +242,7 @@ private:
   void handle_promotion_failure(oop old_obj);
   void drain_promo_failure_scan_stack();
   void remove_young_forwarding_pointers();
+  void do_young_evacuation_parallel(uint n_workers, int pre_old_count);
 
   // Old/Full GC helpers
   void mark_live_objects(bool clear_soft_refs);
@@ -272,7 +275,7 @@ public:
   void safepoint_synchronize_end() override;
 
   void service_tick();
-  void do_idle_collection();
+  void do_idle_collection(bool is_idle = true);
 
   GrowableArray<GCMemoryManager*> memory_managers() override;
   GrowableArray<MemoryPool*> memory_pools() override;
@@ -286,13 +289,21 @@ public:
   uint32_t high_frontier() const { return _high_frontier; }
   size_t   humongous_threshold_words() const { return _humongous_threshold_words; }
 
-  // Parallel Major GC accessors
+  // Parallel Young & Major GC accessors
   WorkerThreads*        workers() const                  { return _workers; }
   uint                  max_workers() const              { return _max_workers; }
   LinyMarkTaskQueueSet* mark_task_queues() const         { return _mark_task_queues; }
   LinyMarkTaskQueue*    worker_mark_queue(uint id) const { return _worker_mark_queues[id]; }
   PartialArraySplitter* worker_splitter(uint id) const   { return &_worker_splitters[id]; }
+  ReferenceProcessor*   young_ref_processor() const      { return _young_ref_processor; }
   ReferenceProcessor*   full_ref_processor() const       { return _full_ref_processor; }
+  uint                  tenuring_threshold() const       { return _tenuring_threshold; }
+  bool                  promotion_failed() const         { return _promotion_failed.load_relaxed(); }
+  void                  set_promotion_failed()           { _promotion_failed.store_relaxed(true); }
+  const GrowableArrayCHeap<uint32_t, mtGC>& old_regions() const       { return _old_regions; }
+  const GrowableArrayCHeap<uint32_t, mtGC>& humongous_regions() const { return _humongous_regions; }
+  LinyRegion*           par_allocate_to_survivor_region();
+  LinyRegion*           par_allocate_old_region();
 
   // Fast 1-byte-per-region attribute values during Young/Old GC
   enum FastAttr : uint8_t {

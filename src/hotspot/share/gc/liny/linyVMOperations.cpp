@@ -48,8 +48,9 @@ void VM_LinyGCCollect::doit() {
 
 bool VM_LinyIdleCollect::doit_prologue() {
   VM_Heap_Sync_Operation::doit_prologue();
-  if (CollectedHeap::is_shutting_down() ||
-      Universe::heap()->total_collections() != _gc_count_before) {
+  uint cur_count = _is_idle ? Universe::heap()->total_collections()
+                            : Universe::heap()->total_full_collections();
+  if (CollectedHeap::is_shutting_down() || cur_count != _gc_count_before) {
     Heap_lock->unlock();
     return false;
   }
@@ -62,7 +63,7 @@ void VM_LinyIdleCollect::doit() {
   }
   LinyHeap* heap = LinyHeap::heap();
   GCCauseSetter gccs(heap, GCCause::_liny_periodic_collection);
-  heap->do_idle_collection();
+  heap->do_idle_collection(_is_idle);
   _executed = true;
 }
 

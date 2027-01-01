@@ -12,10 +12,12 @@
   - Learned Young copy-reserve, tapered live-set headroom (`100%` up to `32 MiB`, `35%` above), standard `-XX:GCTimeRatio` adaptive Eden dial, `LinySoftRefPolicy`, and post-safepoint batched OS return with budget-matched 1-GC warm hysteresis.
   - CDS archived heap support (straddle-safe pinned archive prefix) and `vmStructs` registration.
 
-- **From LeanGC (Scale, Lifecycle & Operational Polish):**
-  - **Parallel Major GC (`LinyParallelMajorGC`, default on):** Multi-threaded `WorkerThreads` (`min(cpus, 4)`) for Major/Full GC Phase 1 marking (lock-free `LinyMarkBitMap::par_mark`, work-stealing `OverflowTaskQueue`, `PartialArraySplitter` on large `Object[]`, in-place `typeArray` marking, thread-local region live-word caching) and parallel region-level pointer adjustment in both Tier 1 and Tier 2.
+- **From LeanGC & LinyGC Enhancements (Scale, Lifecycle & Operational Polish):**
+  - **Parallel Young & Major GC (`LinyParallelMajorGC`, default on):** Multi-threaded `WorkerThreads` (`min(cpus, 4)`) across all three tiers:
+    - *Tier 0 (Parallel Young GC):* Per-worker exclusive `ToSurvivor` and `Old` destination regions (zero lock contention on object allocation), lock-free `forward_to_atomic` CAS forwarding (`UseCompactObjectHeaders`-safe) with zero-waste rollback, parallel dirty-card scanning of Old/humongous regions, work-stealing `OverflowTaskQueue` + `PartialArraySplitter`, and parallel Reference/Weak processing.
+    - *Tier 1 & Tier 2 (Parallel Major/Full GC):* Lock-free `LinyMarkBitMap::par_mark`, work-stealing `OverflowTaskQueue`, `PartialArraySplitter` on large `Object[]`, in-place `typeArray` marking, thread-local region live-word caching, parallel pointer adjustment, dense-prefix preservation on `System.gc()`, no-move short-circuiting, and parallel BOT rebuild.
   - **Full Class Unloading & Tighter Metaspace Ergonomics:** Standard `ClassUnloading` enabled via `ClaimMetadataVisitingOopIterateClosure`, `SystemDictionary::do_unloading`, `Klass::clean_weak_klass_links`, and `ClassLoaderDataGraph::purge`, paired with `MinMetaspaceFreeRatio=10` / `MaxMetaspaceFreeRatio=20`. `Metadata GC Threshold` runs Tier-1 Mixed GC (full mark + class unloading) rather than forcing full compaction.
-  - **True-Idle Shrink, Dead-Spike Reclaim & Native C-Heap Trim:** Sleeping 0%-CPU `LinyGC Service` thread (`ConcurrentGCThread`, safepoint-coordinated via `SuspendibleThreadSet`) performs at most **one** idle Old/Mixed GC + warm-cushion drain + throttled `os::trim_native_heap()` (`malloc_trim(0)`) after `LinyPeriodicIdleGCIntervalMs` (default `2000 ms`). Periodic dead-spike reclaim under light ephemeral traffic is strictly gated on actual Old growth above `_last_old_live_bytes` so steady-state live Old caches never thrash.
+  - **True-Idle Shrink, Active Post-Drop Reclaim & Native C-Heap Trim:** Sleeping 0%-CPU `LinyGC Service` thread (`ConcurrentGCThread`, safepoint-coordinated via `SuspendibleThreadSet`) performs at most **one** true-idle Old/Mixed GC + warm-cushion drain + throttled `os::trim_native_heap()` (`malloc_trim(0)`) after `LinyPeriodicIdleGCIntervalMs` (default `2000 ms`). Under continuous light ephemeral traffic after a large Old drop, an exponential-backoff Mixed probe (`2s → 8s → 32s → 128s → 300s`, resetting on Old growth or `>= 10%` reclaim) reclaims dropped Old spikes without thrashing steady-state live caches.
   - **Large Compressed-Oops Virtual Ceiling (Cgroup-Safe):** Reserves up to the zero-based compressed-oops limit (`~30 GiB` on x86_64) clamped to `os::physical_memory()` / cgroup limits while committing only ~2 MiB at startup and lazily faulting region/attribute/card/BOT pages.
   - **First-Class Build & Operations:** Product `-XX:+UseLinyGC` flag, `linygc` autoconf/Makefile JVM feature gate (`INCLUDE_LINYGC`), `MANAGEABLE` runtime flags (`jcmd VM.set_flag`), JMX usage threshold support on `Liny Heap`, cross-platform OS uncommit fallback, and a dedicated `test/hotspot/jtreg/gc/liny/` suite.
 
@@ -31,13 +33,13 @@
 0                            _low_frontier             _high_frontier                  _num_regions
 ```
 
-1. **Tier 0 — Young GC (`Pause Young (Liny)`):** Single-threaded generational copying of `Eden` + `From-Survivor` using the L1 `_fast_attr` table, 8-slot `PREFETCHW` evacuation ring, dynamic tenuring (`0..4`), `ToSurvivor` cap (`25%` of Eden), and zero-copy eager reclamation of dead `YoungHumongous` primitive and `objArray` spans.
-2. **Tier 1 — Selective Sparse Evacuation (`Pause Old (Liny Mixed)`):** Triggered when tenured usage crosses `_old_gc_trigger_bytes`, on `Metadata GC Threshold`, on post-spike promotion stall, or once on true idleness:
+1. **Tier 0 — Young GC (`Pause Young (Liny)`):** Parallel generational copying (or fast serial path for tiny Young sets / `-XX:-LinyParallelMajorGC` 0-thread CLI mode) of `Eden` + `From-Survivor` using the L1 `_fast_attr` table, per-worker exclusive destination regions, lock-free CAS forwarding, dynamic tenuring (`0..4`), `ToSurvivor` cap (`25%` of Eden), and zero-copy eager reclamation of dead `YoungHumongous` primitive and `objArray` spans.
+2. **Tier 1 — Selective Sparse Evacuation (`Pause Old (Liny Mixed)`):** Triggered when tenured usage crosses `_old_gc_trigger_bytes`, on `Metadata GC Threshold`, on exponential-backoff active post-drop probe, or once on true idleness:
    - Parallel (or serial when `-XX:-LinyParallelMajorGC`) STW mark into the lazy `LinyMarkBitMap`, plus full class unloading & CodeCache nmethod unlinking.
    - Instant free of 100%-dead regions and dead humongous spans; in-place promotion of `>= 70%`-live Young regions.
    - Density-bucketed evacuation of sparse `< 70%`-live Old regions with a low-ROI skip gate (bypassed during idle shrink) and parallel pointer adjustment.
    - Post-safepoint mark bitmap release (`madvise`) and batched OS return of freed regions.
-3. **Tier 2 — Two-Ended Emergency Compaction (`Pause Full (Liny Compact)`):** Used only for explicit `System.gc()`, tight `-Xmx` exhaustion, or humongous fragmentation. Preserves CDS archive and `>= 95%`-live dense Old prefixes, runs parallel pointer adjustment, and slides remaining small objects bottom-up and humongous spans top-down.
+3. **Tier 2 — Two-Ended Emergency Compaction (`Pause Full (Liny Compact)`):** Used only for explicit `System.gc()`, tight `-Xmx` exhaustion, or humongous fragmentation. Preserves CDS archive and `>= 95%`-live dense Old prefixes (short-circuiting Phase 3/4 completely when no objects move), runs parallel pointer adjustment and parallel BOT rebuild, and slides remaining small objects bottom-up and humongous spans top-down.
 
 ---
 
@@ -67,9 +69,9 @@ java -XX:+UseLinyGC -XX:-LinyParallelMajorGC -XX:LinyPeriodicIdleGCIntervalMs=0 
 | `-XX:LinyHumongousCushionRegions=<N>` | `uint` | `64` | **Yes** | Warm high-end free regions kept across active GCs (`0` = return all). |
 | `-XX:LinyMixedLiveThresholdPercent=<N>` | `uint` | `70` | **Yes** | Evacuate Old regions below this live occupancy during Tier-1 Mixed GC. |
 | `-XX:LinyReturnMemoryToOS` | `bool` | `true` | **Yes** | Return freed regions outside cushions/hysteresis to the OS (`madvise(MADV_DONTNEED)` on Linux, `os::uncommit_memory` elsewhere). |
-| `-XX:+LinyParallelMajorGC` | `bool` | `true` | No | Enable parallel worker threads for Major/Full GC marking and pointer adjustment. |
-| `-XX:LinyParallelGCThreads=<N>` | `uint` | `0` *(auto)* | No | Worker count for `LinyParallelMajorGC` (`0` = `min(active_cpus, 4)`). |
-| `-XX:LinyPeriodicIdleGCIntervalMs=<ms>` | `uint` | `2000` | **Yes** | Idle interval in ms before one automatic idle shrink + cushion drain + `malloc_trim` (`0` = off). |
+| `-XX:+LinyParallelMajorGC` | `bool` | `true` | No | Enable parallel worker threads for Young and Major/Full GC phases. |
+| `-XX:LinyParallelGCThreads=<N>` | `uint` | `0` *(auto)* | No | Worker count for parallel GC phases (`0` = `min(active_cpus, 4)`). |
+| `-XX:LinyPeriodicIdleGCIntervalMs=<ms>` | `uint` | `2000` | **Yes** | Idle / active-probe base interval in ms (`0` = off; active Old probes back off `4×` up to `300s` on low reclaim). |
 | `-XX:GCTimeRatio=<N>` | `uint` | `19` *(5% GC CPU)* | No | Standard HotSpot CPU-vs-memory dial (lower values tighten headroom, cushions, and adaptive Eden cap). |
 
 ---
@@ -83,48 +85,41 @@ LinyGC is wired as an optional OpenJDK JVM feature (`linygc`) controlled via `--
 ## 5. Verification Summary (`fastdebug`, Linux x86_64, 4 vCPUs)
 
 - **`TestLinyGCEnabled`:** Passed in both default parallel/service mode and 0-thread CLI mode (`-XX:-LinyParallelMajorGC -XX:LinyPeriodicIdleGCIntervalMs=0`); verified `Liny Young`/`Liny Old` MXBeans, `Liny Heap` usage-threshold support, and runtime `MANAGEABLE` flag updates.
-- **`TestLinyGCVerify` (`-XX:+VerifyBeforeGC -XX:+VerifyAfterGC`):** Passed in parallel Major GC, serial Major GC, and tight `-Xmx32m -XX:LinyRegionSize=64k -XX:+UseCompactObjectHeaders` modes (heap, BOT, CardTable, humongous primitive/`objArray`, `identityHashCode` preserved marks, `WeakReference`/`SoftReference`).
-- **`TestLinyGCClassUnloading`:** Passed in both parallel and serial Major GC modes, unloading isolated `ClassLoader` classes and purging Metaspace.
-- **`TestLinyGCUncommitAndIdle`:** Reclaimed a `101 MiB -> 2 MiB` committed heap drop in `19.7 ms` automatically during 100% allocation idleness without `System.gc()`, did not repeat idle GCs while idle, and did not thrash Old GC under steady-state live Old + ephemeral Eden traffic.
-- **`TestGCOld` & `TestGCBasher`:** Passed in parallel and serial Major GC modes with exact checksums; parallel 4-worker Major GC reduced `Pause Old (Liny Mixed)` pauses by `2.0×–4.6×` (`176 ms -> 87 ms` on `TestGCOld`, `1,151 ms -> 250 ms` on `TestGCBasher` on `fastdebug`).
+- **`TestLinyGCVerify` (`-XX:+VerifyBeforeGC -XX:+VerifyAfterGC`):** Passed in parallel Young+Major GC, 0-thread serial mode, and tight `-Xmx32m -XX:LinyRegionSize=64k -XX:+UseCompactObjectHeaders` modes (heap, BOT, CardTable, humongous primitive/`objArray`, `identityHashCode` preserved marks, `WeakReference`/`SoftReference`).
+- **`TestLinyGCClassUnloading`:** Passed in both parallel and serial modes, unloading isolated `ClassLoader` classes and purging Metaspace.
+- **`TestLinyGCUncommitAndIdle`:** Reclaimed a `101 MiB -> 2 MiB` committed heap drop automatically during 100% allocation idleness without `System.gc()`, did not repeat idle GCs while idle, and did not thrash Old GC under steady-state live Old + ephemeral Eden traffic.
+- **`TestGCOld` & `TestGCBasher`:** Passed in parallel and serial modes with `-XX:+VerifyAfterGC` and exact checksums.
 - **VirtualThread + Multi-Thread Stress (`-Xmx64m -XX:+VerifyAfterGC`):** Passed with 200 parked VirtualThreads (`StackChunk` oops/nmethods), 4 concurrent allocator threads churning small/humongous/reference objects, both standard and `-XX:+UseCompactObjectHeaders`.
 
 ---
 
 ## 6. Release Benchmark Comparison (`LinyGC` vs `TinyGC`, `LeanGC`, `G1GC`, `SerialGC`)
 
-Measured on the exact same OpenJDK 29 `release` image (`c52c4f885` base, CDS archives dumped per JVM) on Linux x86_64 (4 vCPUs, 15 GiB RAM), interleaved across all five collectors with each collector's default ergonomics (no `-Xmx` set):
+Measured on the exact same OpenJDK 29 `release` image (`c52c4f885` base, CDS archives dumped per JVM) on Linux x86_64 (4 vCPUs, 15 GiB RAM), with each collector's default ergonomics (no `-Xmx` set):
 
-| Workload | Metric | **LinyGC** | TinyGC | LeanGC | G1GC | SerialGC |
-|---|---|---:|---:|---:|---:|---:|
-| **HelloCold** (7 reps) | Wall / End RSS | **122.0 ms** / **40.4 M** (0 GC) | 122.2 ms / 41.6 M (0 GC) | 128.1 ms / 41.3 M (2Y) | 131.0 ms / 41.7 M (0 GC) | 124.2 ms / 39.6 M (0 GC) |
-| **javac** (57 DuckDBJ files) | Wall / Peak HWM | **4,464 ms** / **206.4 M** | 4,581 ms / 210.5 M | 4,921 ms / 171.3 M | 4,400 ms / 273.4 M | 4,239 ms / 351.3 M |
-| | Old GC max / Total GC | **22.3 ms** / 245 ms | 35.7 ms / 257 ms | 50.6 ms / 456 ms | 0 ms / 127 ms | 19.9 ms / 53 ms |
-| **TestGCOld 16M** | Wall / Peak HWM | **1,681 ms** / **142.9 M** | 1,727 ms / 145.0 M | 3,420 ms / 81.2 M | 2,264 ms / 1,112.0 M | 2,609 ms / 1,363.5 M |
-| | Old GC max / Total GC | **19.9 ms** / 492 ms (97Y/2O) | 26.1 ms / 473 ms (96Y/2O) | 51.8 ms / 2,261 ms (712Y/41O) | 4.2 ms / 131 ms (19Y/4O) | 83.4 ms / 744 ms (289Y/3O) |
-| **TestGCOld 64M** | Wall / Peak HWM | **3,809 ms** / **235.8 M** | 3,728 ms / 237.2 M | 4,380 ms / 148.7 M | 5,080 ms / 2,132.2 M | 4,400 ms / 1,419.5 M |
-| | Old GC max / Old total | **114.0 ms** / **186 ms** (4O) | 157.4 ms / 256 ms (4O) | 148.2 ms / 2,416 ms (23O) | 13.0 ms / 25 ms (4O) | 317.0 ms / 816 ms (4O) |
-| **LargeGraphChurn** (~120M live) | Wall / Peak HWM | **857 ms** / **267.6 M** | 901 ms / 269.6 M | 1,335 ms / 188.0 M | 528 ms / 331.6 M | 421 ms / 299.2 M |
-| | Old GC max / Old total | **88.0 ms** / **148 ms** (4O) | 129.2 ms / 198 ms (4O) | 141.8 ms / 806 ms (10O) | 27.9 ms / 53 ms (5O) | 15.3 ms / 15 ms (1O) |
-| **HumongousStream** (256K–2M) | Wall / Peak HWM | **598 ms** / **131.9 M** | 555 ms / 132.7 M | 463 ms / 95.1 M | 1,033 ms / 686.0 M | 1,525 ms / 1,360.6 M |
-| | End RSS / Total GC | **101.3 M** / 56 ms (58Y/2O) | 101.8 M / 51 ms (57Y/2O) | 90.7 M / 134 ms (202Y/13O) | 682.0 M / 57 ms (14Y/6O) | 104.4 M / 184 ms (9Y/2O) |
-| **TrueIdleShrink** (200M->2M, 3.5s idle) | Peak HWM -> **End RSS** | 300.8 M -> **45.0 M** | 302.6 M -> 250.5 M | 247.1 M -> 47.6 M | 325.5 M -> 321.0 M | 250.9 M -> 245.4 M |
-| **SteadyOldCache** (100M live + 3.2s) | Peak HWM -> **End RSS** | 222.3 M -> **146.3 M** | 226.5 M -> 222.5 M | 154.2 M -> 150.5 M | 285.5 M -> 280.0 M | 304.7 M -> 299.5 M |
-| **ClassUnloadChurn** (500 loaders) | Unloaded / **End RSS** | **500/500** / **50.0 M** | 0/500 / 71.7 M | 500/500 / 51.1 M | 500/500 / 80.8 M | 500/500 / 54.2 M |
-| | Old GC max | **6.8 ms** | 18.1 ms | 7.6 ms | 14.6 ms | 14.8 ms |
-| **PhaseDropCache** (200M->8M + 80M/s) | Peak HWM -> End RSS | 354.5 M -> 349.2 M | 351.7 M -> 347.9 M | 253.2 M -> **56.2 M** | 375.1 M -> 370.7 M | 417.3 M -> 412.5 M |
-| **FullCompact** (257M->129M `System.gc`) | 1st Pause / Committed | **256.7 ms** / **131 M** | 339.3 ms / 257 M | 228.0 ms / 162 M | 175.7 ms / 432 M | 373.0 ms / 1,312 M |
+| Workload | Metric | **LinyGC** | LinyGC (v1) | TinyGC | LeanGC | G1GC | SerialGC |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **HelloCold** (7 reps) | End RSS / GCs | **41.3 M** (`0 GC`) | 40.4 M (`0 GC`) | 41.6 M (`0 GC`) | 41.3 M (`2Y`) | 42.4 M (`0 GC`) | 41.1 M (`0 GC`) |
+| **javac** (57 DuckDBJ files) | Wall / Peak HWM | **4,584–4,677 ms** / **195–201 M** | 4,464 ms / 206 M | 4,581 ms / 211 M | 4,921 ms / 171 M | 4,611–4,742 ms / 270–277 M | 4,648–4,715 ms / 354–357 M |
+| | Young GC / p50 pause | **98 ms** / **6.6 ms** | 222 ms / 19.1 ms | 222 ms / 19.5 ms | 289 ms / 1.6 ms | 112–131 ms / 8.3–10.4 ms | 34–37 ms / 4.5 ms |
+| **TestGCOld 16M** | Wall / Peak HWM | **1,579–1,742 ms** / **140 M** | 1,681 ms / 143 M | 1,727 ms / 145 M | 3,420 ms / 81 M | 2,223–2,264 ms / 1,111 M | 2,609–5,005 ms / 1,364 M |
+| | Young GC / Total GC | **305–323 ms** / **361–382 ms** | 462 ms / 492 ms | 437 ms / 473 ms | 615 ms / 2,261 ms | 121–130 ms / 137 ms | 575–676 ms / 744–863 ms |
+| **TestGCOld 64M** | Wall / Peak HWM | **2,751–2,860 ms** / **235 M** | 3,809 ms / 236 M | 3,728 ms / 237 M | 4,380 ms / 149 M | 5,080–10,036 ms / 2,135 M | 4,400–5,321 ms / 1,419 M |
+| | Young GC / Old max | **1,035 ms** / **96–100 ms** | 2,065 ms / 114 ms | 1,972 ms / 157 ms | 911 ms / 148 ms | 232–271 ms / 13 ms | 1,336–1,449 ms / 317 ms |
+| **LargeGraphChurn** (~120M live) | Wall / Peak HWM | **697–793 ms** / **269 M** | 857 ms / 268 M | 901 ms / 270 M | 1,335 ms / 188 M | 528–616 ms / 331 M | 421–495 ms / 299 M |
+| | Young GC / Max pause | **197–255 ms** / **67–77 ms** | 354 ms / 121 ms | 348 ms / 129 ms | 270 ms / 142 ms | 126–143 ms / 44–47 ms | 14–19 ms / 15–18 ms |
+| **HumongousStream** (256K–2M) | Wall / Peak HWM | **666–748 ms** / **134 M** | 598 ms / 132 M | 555 ms / 133 M | 463 ms / 95 M | 1,033–1,207 ms / 686–728 M | 1,525–1,899 ms / 1,361 M |
+| **PhaseDropCache** (200M→8M + 80M/s) | Peak HWM → **End RSS** | 347.8 M → **54.3 M** | 354.5 M → 349.2 M | 351.7 M → 347.9 M | 253.2 M → 56.2 M | 376.9 M → 372.1 M | 417.2 M → 413.1 M |
+| **TrueIdleShrink** (200M→2M, 3.5s idle) | Peak HWM → **End RSS** | 302.0 M → **45.7 M** | 300.8 M → 45.0 M | 302.6 M → 250.5 M | 247.1 M → 47.6 M | 324.7 M → 320.6 M | 250.4 M → 245.8 M |
+| **SteadyOldCache** (100M + 3.2s) | Peak HWM → **End RSS** | 223.4 M → **147.2 M** | 222.3 M → 146.3 M | 226.5 M → 222.5 M | 154.2 M → 150.5 M | 285.9 M → 282.2 M | 305.2 M → 300.5 M |
+| **ClassUnloadChurn** (500 loaders) | Unloaded / **End RSS** | **500/500** / **49.7 M** | 500/500 / 50.0 M | 0/500 / 71.7 M | 500/500 / 51.1 M | 500/500 / 79.9 M | 500/500 / 54.1 M |
+| **FullCompact** (257M→129M `System.gc`) | 1st / 2nd Pause | **245–270 ms** / **64–140 ms** | 257 ms / 213 ms | 339 ms / 312 ms | 228 ms / 107 ms | 153–176 ms / 99 ms | 373–384 ms / 325–331 ms |
 
-### Key Takeaways & Honest Trade-offs
+### Key Takeaways
 
-- **Where LinyGC clearly improves over TinyGC:**
-  - **Parallel Major/Full GC pauses:** `24%–37%` lower max Old/Full pauses across `javac` (`22.3 vs 35.7 ms`), `TestGCOld 64M` (`114.0 vs 157.4 ms`), `LargeGraphChurn` (`88.0 vs 129.2 ms`), `FullCompact` (`256.7 vs 339.3 ms`, immediately returning `126 MiB` in one GC), and `ClassUnloadChurn` (`6.8 vs 18.1 ms`).
-  - **True-idle memory return:** Automatically shrinks `300.8 M -> 45.0 M` End RSS during 0-allocation idleness (`5.6×` lower than TinyGC's stuck `250.5 M` and `7.1×` lower than G1's `321.0 M`), and shrinks `SteadyOldCache` to `146.3 M` (`76 MiB` below TinyGC).
-  - **Zero classloader leaks:** Unloads `500/500` dynamic classes with `50.0 M` End RSS (lowest of all five collectors), whereas TinyGC unloads `0/500` and leaks `+21.7 MiB`.
-- **Where LinyGC clearly improves over LeanGC:**
-  - **Throughput & GC overhead:** `2.03×` faster on `TestGCOld 16M` (`4.6×` less GC time), `56%` faster on `LargeGraphChurn` (`5.5×` less Old GC time), `15%` faster on `TestGCOld 64M` (`13×` less Old GC time), `9.3%` faster on `javac`, and faster cold start (`122.0 vs 128.1 ms`, `0` vs `2` startup GCs).
-  - **Memory vs G1GC / SerialGC:** Beats G1 and Serial in wall time on `TestGCOld 16M/64M` and `HumongousStream` while using **`5.2×–10.3×` less peak RAM** (`132–236 M` vs `686–2,132 M`), and matches `javac` wall time within `1.5%` of G1 at `25%` less RAM.
-- **Remaining trade-offs / future opportunities:**
-  - **Lower absolute HWM ceiling vs LeanGC:** LeanGC's tight contiguous heap still achieves `20%–40%` lower peak HWM on allocation-heavy workloads (`81 M` vs `143 M` on `TestGCOld 16M`) at the cost of `2×–13×` more Old GC time.
-  - **Active post-drop shrink (`PhaseDropCache`):** During continuous light ephemeral traffic (`80 MB/s`) with zero Old promotion, Young GCs reset LinyGC's idle timer and Old never crosses `_old_gc_trigger_bytes`, leaving dropped Old garbage (`349 M`) until a quiet window or Old growth; LeanGC shrinks to `56 M` here.
-  - **Young GC & dense-prefix compaction:** On `LargeGraphChurn`, parallel Major GC cut Old pauses to `88 ms`, leaving single-threaded Young copying (`121 ms` on a huge initial promotion burst) as the dominant max pause. Parallelizing Young GC and skipping already-dense Old regions during explicit `System.gc()` are the highest-leverage next steps.
+- **All three v1 gaps closed:**
+  - **Active post-drop shrink (`PhaseDropCache`):** Drops `347.8 M → 54.3 M` (`6.1 ms` probe), beating `LeanGC` (`56.2 M`) and using `6.4×–7.6×` less End RSS than `TinyGC` (`347.9 M`), `G1GC` (`372.1 M`), and `SerialGC` (`413.1 M`) — while `SteadyOldCache` (`147.2 M`) and `TestLinyGCUncommitAndIdle` remain thrash-free via `4×` exponential backoff.
+  - **Parallel Young GC (`Tier 0`):** Cuts Young GC time by **`1.6×–2.3×`** across `TestGCOld 64M` (`2,065 → 1,035 ms`, wall `3,809 → 2,751–2,860 ms`), `javac` (`222 → 98 ms`, p50 pause `19.1 → 6.6 ms`, beating G1's `8.3–10.4 ms`), `TestGCOld 16M` (`462 → 305–323 ms`), and `LargeGraphChurn` (`354 → 197–255 ms`, cutting max pause `121 → 67–77 ms`).
+  - **Dense-prefix & no-move Tier-2 compaction (`FullCompact`):** 2nd `System.gc()` pause drops from `213 ms` to as low as `64 ms` (vs `TinyGC` `312 ms`, `SerialGC` `331 ms`, `LeanGC` `107 ms`, `G1GC` `99 ms`) while keeping committed heap at `131 M` (vs G1's `432 M` and Serial's `1,326 M`).
+- **Remaining trade-off:** `LeanGC`'s tight contiguous heap still achieves `20%–40%` lower peak HWM on allocation-heavy bursts (`81 M` vs `140 M` on `TestGCOld 16M`, `149 M` vs `235 M` on `TestGCOld 64M`), at the cost of `1.5×–2.0×` slower wall time and `6×–13×` more Old GC time.
+

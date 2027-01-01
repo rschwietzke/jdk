@@ -117,7 +117,7 @@ private:
   uint8_t           _age;                // For YoungHumongous tenuring
   uint8_t           _free_idle_gcs;      // Consecutive GCs spent Free without reuse
   bool              _in_cset;            // Selected for evacuation in current GC
-  bool              _young_humongous_alive; // Referenced during Young GC
+  Atomic<bool>      _young_humongous_alive; // Referenced during Young GC
   bool              _fresh_humongous;    // True until first GC classifies this humongous span
   bool              _is_objarray_humongous; // Cached !obj->is_typeArray() for StartsHumongous
   bool              _os_returned;        // True if OS return (madvise/uncommit) already issued
@@ -138,7 +138,7 @@ public:
     _age = 0;
     _free_idle_gcs = 0;
     _in_cset = false;
-    _young_humongous_alive = false;
+    _young_humongous_alive.store_relaxed(false);
     _fresh_humongous = false;
     _is_objarray_humongous = false;
     _os_returned = false;
@@ -195,8 +195,14 @@ public:
   bool in_cset() const                   { return _in_cset; }
   void set_in_cset(bool v)               { _in_cset = v; }
 
-  bool young_humongous_alive() const     { return _young_humongous_alive; }
-  void set_young_humongous_alive(bool v) { _young_humongous_alive = v; }
+  bool young_humongous_alive() const     { return _young_humongous_alive.load_relaxed(); }
+  void set_young_humongous_alive(bool v) { _young_humongous_alive.store_relaxed(v); }
+  bool par_claim_young_humongous_alive() {
+    if (_young_humongous_alive.load_relaxed()) {
+      return false;
+    }
+    return !_young_humongous_alive.compare_exchange(false, true);
+  }
 
   bool fresh_humongous() const           { return _fresh_humongous; }
   void set_fresh_humongous(bool v)       { _fresh_humongous = v; }
@@ -255,7 +261,7 @@ public:
     _age = 0;
     _free_idle_gcs = 0;
     _in_cset = false;
-    _young_humongous_alive = false;
+    _young_humongous_alive.store_relaxed(false);
     _fresh_humongous = false;
     _is_objarray_humongous = false;
     _is_archive = false;

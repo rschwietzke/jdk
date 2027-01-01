@@ -1056,16 +1056,19 @@ void LinyHeap::do_emergency_compact(bool mark_already_done, bool clear_soft_refs
   PreservedMarksSet preserved_marks(false /* in_c_heap */);
   preserved_marks.init(1);
 
-  const size_t dense_threshold = (_region_words * 95) / 100;
+  // Phase 1 marking already cleared soft references when clear_soft_refs is true.
+  // Preserve already-dense Old prefixes on System.gc() and normal compaction (>=95% live),
+  // and even under OOM compaction skip >=99%-live Old prefix regions.
+  const size_t dense_threshold = (clear_soft_refs && _gc_cause != GCCause::_java_lang_system_gc)
+                                 ? (_region_words * 99) / 100
+                                 : (_region_words * 95) / 100;
   uint32_t dense_prefix_end = 0;
-  if (!clear_soft_refs) {
-    while (dense_prefix_end < _low_frontier) {
-      LinyRegion* r = &_regions[dense_prefix_end];
-      if (r->is_archive() || (r->is_old() && r->live_words() >= dense_threshold)) {
-        dense_prefix_end++;
-      } else {
-        break;
-      }
+  while (dense_prefix_end < _low_frontier) {
+    LinyRegion* r = &_regions[dense_prefix_end];
+    if (r->is_archive() || (r->is_old() && r->live_words() >= dense_threshold)) {
+      dense_prefix_end++;
+    } else {
+      break;
     }
   }
 
@@ -1098,6 +1101,7 @@ void LinyHeap::do_emergency_compact(bool mark_already_done, bool clear_soft_refs
   uint32_t dst_reg = next_non_archive(dense_prefix_end);
   HeapWord* dst_top = (dst_reg < _low_frontier) ? _regions[dst_reg].bottom() : nullptr;
   bool any_small_live = false;
+  bool any_moved = false;
 
   for (int i = 0; i < small_live.length(); i++) {
     LinyRegion* r = &_regions[small_live.at(i)];
@@ -1124,6 +1128,7 @@ void LinyHeap::do_emergency_compact(bool mark_already_done, bool clear_soft_refs
       dst_top += sz;
 
       if (new_addr != p) {
+        any_moved = true;
         markWord m = obj->mark();
         if (obj->mark_must_be_preserved(m)) {
           preserved_marks.get()->push_always(obj, m);
@@ -1161,6 +1166,7 @@ void LinyHeap::do_emergency_compact(bool mark_already_done, bool clear_soft_refs
     hum_moves.append({ src_idx, dst_idx, span, sz });
 
     if (dst_idx != src_idx) {
+      any_moved = true;
       HeapWord* new_addr = _regions[dst_idx].bottom();
       markWord m = obj->mark();
       if (obj->mark_must_be_preserved(m)) {
@@ -1170,111 +1176,124 @@ void LinyHeap::do_emergency_compact(bool mark_already_done, bool clear_soft_refs
     }
   }
 
-  // Phase 3: Adjust all roots, preserved marks, archive span, dense prefix, and compacted objects.
-  {
-    COMPILER2_PRESENT(DerivedPointerTable::set_active(false));
-    ClassLoaderDataGraph::verify_claimed_marks_cleared(ClassLoaderData::_claim_stw_fullgc_adjust);
+  if (any_moved) {
+    // Phase 3: Adjust all roots, preserved marks, archive span, dense prefix, and compacted objects.
+    {
+      COMPILER2_PRESENT(DerivedPointerTable::set_active(false));
+      ClassLoaderDataGraph::verify_claimed_marks_cleared(ClassLoaderData::_claim_stw_fullgc_adjust);
 
-    const bool use_parallel = (_workers != nullptr && _workers->active_workers() > 1);
-    if (use_parallel) {
-      const uint n_workers = _workers->active_workers();
-      ThreadsClaimTokenScope threads_claim_scope;
-      LinyParallelTier2AdjustTask adjust_task(n_workers, this, _regions, preserved_marks.get(),
-                                              _archive_start_idx, _archive_region_count, _archive_end,
-                                              dense_prefix_end, small_live, hum_live);
-      _workers->run_task(&adjust_task, n_workers);
-    } else {
-      LinyAdjustPointerClosure adjust_cl(this, false /* check_cset_only */);
+      const bool use_parallel = (_workers != nullptr && _workers->active_workers() > 1);
+      if (use_parallel) {
+        const uint n_workers = _workers->active_workers();
+        ThreadsClaimTokenScope threads_claim_scope;
+        LinyParallelTier2AdjustTask adjust_task(n_workers, this, _regions, preserved_marks.get(),
+                                                _archive_start_idx, _archive_region_count, _archive_end,
+                                                dense_prefix_end, small_live, hum_live);
+        _workers->run_task(&adjust_task, n_workers);
+      } else {
+        LinyAdjustPointerClosure adjust_cl(this, false /* check_cset_only */);
 
-      adjust_all_roots_serial(&adjust_cl);
-      preserved_marks.get()->adjust_during_full_gc();
+        adjust_all_roots_serial(&adjust_cl);
+        preserved_marks.get()->adjust_during_full_gc();
 
-      adjust_and_fill_archive_span(this, _regions, _archive_start_idx, _archive_region_count,
-                                   _archive_end, _mark_bitmap, _bot, &adjust_cl);
+        adjust_and_fill_archive_span(this, _regions, _archive_start_idx, _archive_region_count,
+                                     _archive_end, _mark_bitmap, _bot, &adjust_cl);
 
-      for (uint32_t i = 0; i < dense_prefix_end; i++) {
-        LinyRegion* r = &_regions[i];
-        if (r->is_archive()) {
-          continue;
-        }
-        adjust_and_fill_kept_old_region(r, r->top(), _mark_bitmap, _bot, &adjust_cl);
-      }
-
-      for (int i = 0; i < small_live.length(); i++) {
-        LinyRegion* r = &_regions[small_live.at(i)];
-        HeapWord* p = r->bottom();
-        HeapWord* limit = r->top();
-        while (p < limit) {
-          p = _mark_bitmap->get_next_marked_addr(p, limit);
-          if (p >= limit) {
-            break;
+        for (uint32_t i = 0; i < dense_prefix_end; i++) {
+          LinyRegion* r = &_regions[i];
+          if (r->is_archive()) {
+            continue;
           }
-          oop obj = cast_to_oop(p);
-          size_t sz = obj->size();
+          adjust_and_fill_kept_old_region(r, r->top(), _mark_bitmap, _bot, &adjust_cl);
+        }
+
+        for (int i = 0; i < small_live.length(); i++) {
+          LinyRegion* r = &_regions[small_live.at(i)];
+          HeapWord* p = r->bottom();
+          HeapWord* limit = r->top();
+          while (p < limit) {
+            p = _mark_bitmap->get_next_marked_addr(p, limit);
+            if (p >= limit) {
+              break;
+            }
+            oop obj = cast_to_oop(p);
+            size_t sz = obj->size();
+            if (!obj->is_typeArray()) {
+              obj->oop_iterate(&adjust_cl);
+            }
+            p += sz;
+          }
+        }
+
+        for (int i = 0; i < hum_live.length(); i++) {
+          LinyRegion* sr = &_regions[hum_live.at(i)];
+          oop obj = cast_to_oop(sr->bottom());
           if (!obj->is_typeArray()) {
             obj->oop_iterate(&adjust_cl);
           }
-          p += sz;
         }
       }
 
-      for (int i = 0; i < hum_live.length(); i++) {
-        LinyRegion* sr = &_regions[hum_live.at(i)];
-        oop obj = cast_to_oop(sr->bottom());
-        if (!obj->is_typeArray()) {
-          obj->oop_iterate(&adjust_cl);
+      COMPILER2_PRESENT(DerivedPointerTable::set_active(true));
+    }
+
+    // Ensure destination regions are recommitted before copying (needed on non-Linux).
+    for (int i = 0; i < dst_reg_indices.length(); i++) {
+      recommit_returned_region(&_regions[dst_reg_indices.at(i)]);
+    }
+    for (int i = 0; i < hum_moves.length(); i++) {
+      const HumMove& hm = hum_moves.at(i);
+      for (uint32_t k = 0; k < hm.span; k++) {
+        recommit_returned_region(&_regions[hm.dst_idx + k]);
+      }
+    }
+
+    // Phase 4a: Relocate non-archive small objects bottom-up.
+    for (int i = 0; i < small_live.length(); i++) {
+      LinyRegion* r = &_regions[small_live.at(i)];
+      HeapWord* p = r->bottom();
+      HeapWord* limit = r->top();
+      while (p < limit) {
+        p = _mark_bitmap->get_next_marked_addr(p, limit);
+        if (p >= limit) {
+          break;
         }
+        oop obj = cast_to_oop(p);
+        size_t sz = obj->size();
+        if (FullGCForwarding::is_forwarded(obj)) {
+          oop new_obj = FullGCForwarding::forwardee(obj);
+          HeapWord* new_addr = cast_from_oop<HeapWord*>(new_obj);
+          Copy::aligned_conjoint_words(p, new_addr, sz);
+          new_obj->init_mark();
+        }
+        p += sz;
       }
     }
 
-    COMPILER2_PRESENT(DerivedPointerTable::set_active(true));
-  }
-
-  // Ensure destination regions are recommitted before copying (needed on non-Linux).
-  for (int i = 0; i < dst_reg_indices.length(); i++) {
-    recommit_returned_region(&_regions[dst_reg_indices.at(i)]);
-  }
-  for (int i = 0; i < hum_moves.length(); i++) {
-    const HumMove& hm = hum_moves.at(i);
-    for (uint32_t k = 0; k < hm.span; k++) {
-      recommit_returned_region(&_regions[hm.dst_idx + k]);
-    }
-  }
-
-  // Phase 4a: Relocate non-archive small objects bottom-up.
-  for (int i = 0; i < small_live.length(); i++) {
-    LinyRegion* r = &_regions[small_live.at(i)];
-    HeapWord* p = r->bottom();
-    HeapWord* limit = r->top();
-    while (p < limit) {
-      p = _mark_bitmap->get_next_marked_addr(p, limit);
-      if (p >= limit) {
-        break;
+    // Phase 4b: Relocate humongous spans top-down.
+    for (int i = 0; i < hum_moves.length(); i++) {
+      const HumMove& hm = hum_moves.at(i);
+      if (hm.dst_idx != hm.src_idx) {
+        HeapWord* src = _regions[hm.src_idx].bottom();
+        HeapWord* dst = _regions[hm.dst_idx].bottom();
+        Copy::aligned_conjoint_words(src, dst, hm.obj_words);
+        cast_to_oop(dst)->init_mark();
       }
-      oop obj = cast_to_oop(p);
-      size_t sz = obj->size();
-      if (FullGCForwarding::is_forwarded(obj)) {
-        oop new_obj = FullGCForwarding::forwardee(obj);
-        HeapWord* new_addr = cast_from_oop<HeapWord*>(new_obj);
-        Copy::aligned_conjoint_words(p, new_addr, sz);
-        new_obj->init_mark();
+    }
+
+    preserved_marks.restore(nullptr);
+  } else {
+    // No objects moved anywhere in the heap: skip pointer adjustment & relocation!
+    // Only fill any dead holes inside the archive span and dense prefix regions.
+    adjust_and_fill_archive_span(this, _regions, _archive_start_idx, _archive_region_count,
+                                 _archive_end, _mark_bitmap, _bot, nullptr);
+    for (uint32_t i = 0; i < dense_prefix_end; i++) {
+      LinyRegion* r = &_regions[i];
+      if (!r->is_archive() && r->live_words() < r->used_words()) {
+        adjust_and_fill_kept_old_region(r, r->top(), _mark_bitmap, _bot, nullptr);
       }
-      p += sz;
     }
   }
-
-  // Phase 4b: Relocate humongous spans top-down.
-  for (int i = 0; i < hum_moves.length(); i++) {
-    const HumMove& hm = hum_moves.at(i);
-    if (hm.dst_idx != hm.src_idx) {
-      HeapWord* src = _regions[hm.src_idx].bottom();
-      HeapWord* dst = _regions[hm.dst_idx].bottom();
-      Copy::aligned_conjoint_words(src, dst, hm.obj_words);
-      cast_to_oop(dst)->init_mark();
-    }
-  }
-
-  preserved_marks.restore(nullptr);
   preserved_marks.reclaim();
 
   _eden_regions.clear();
@@ -1305,16 +1324,61 @@ void LinyHeap::do_emergency_compact(bool mark_already_done, bool clear_soft_refs
     r->set_saved_top(r->top());
     r->set_in_cset(false);
     r->set_live_words(0);
-    _card_table->clear_range(r->bottom(), r->end());
-
-    HeapWord* p = r->bottom();
-    HeapWord* t = r->top();
-    while (p < t) {
-      size_t sz = cast_to_oop(p)->size();
-      _bot->update_for_block(p, p + sz);
-      p += sz;
-    }
     _old_regions.append(idx);
+  }
+
+  // Rebuild BOT and clear card table on compacted destination regions (parallel when large).
+  if (_workers != nullptr && _workers->active_workers() > 1 && dst_reg_indices.length() >= 16) {
+    class LinyParCompactPostTask : public WorkerTask {
+      LinyRegion*                               _regions;
+      const GrowableArrayCHeap<uint32_t, mtGC>& _dst_regs;
+      LinyCardTable*                            _ct;
+      LinyBlockOffsetTable*                     _bot;
+      Atomic<int>                               _next;
+    public:
+      LinyParCompactPostTask(LinyRegion* regions,
+                             const GrowableArrayCHeap<uint32_t, mtGC>& dst_regs,
+                             LinyCardTable* ct,
+                             LinyBlockOffsetTable* bot)
+        : WorkerTask("Liny Par Compact Post"),
+          _regions(regions), _dst_regs(dst_regs), _ct(ct), _bot(bot), _next(0) {}
+
+      void work(uint worker_id) override {
+        const int n = _dst_regs.length();
+        while (true) {
+          int start = _next.fetch_then_add(8);
+          if (start >= n) {
+            break;
+          }
+          int end = MIN2(start + 8, n);
+          for (int i = start; i < end; i++) {
+            LinyRegion* r = &_regions[_dst_regs.at(i)];
+            _ct->clear_range(r->bottom(), r->end());
+            HeapWord* p = r->bottom();
+            HeapWord* t = r->top();
+            while (p < t) {
+              size_t sz = cast_to_oop(p)->size();
+              _bot->update_for_block(p, p + sz);
+              p += sz;
+            }
+          }
+        }
+      }
+    };
+    LinyParCompactPostTask post_task(_regions, dst_reg_indices, _card_table, _bot);
+    _workers->run_task(&post_task, _workers->active_workers());
+  } else {
+    for (int i = 0; i < dst_reg_indices.length(); i++) {
+      LinyRegion* r = &_regions[dst_reg_indices.at(i)];
+      _card_table->clear_range(r->bottom(), r->end());
+      HeapWord* p = r->bottom();
+      HeapWord* t = r->top();
+      while (p < t) {
+        size_t sz = cast_to_oop(p)->size();
+        _bot->update_for_block(p, p + sz);
+        p += sz;
+      }
+    }
   }
   _old_bytes = (size_t)_old_regions.length() * _region_bytes;
   _current_old_alloc = (dst_reg_indices.length() > 0)
@@ -1373,6 +1437,10 @@ bool LinyHeap::do_old_collection(bool clear_soft_refs,
   print_before_gc();
   size_t used_before = used();
   size_t cap_before = capacity();
+  size_t old_hum_before = (_humongous_bytes > _young_humongous_bytes)
+                          ? (_humongous_bytes - _young_humongous_bytes) : 0;
+  size_t tenured_before = _old_bytes + old_hum_before;
+  size_t prev_old_live  = _last_old_live_bytes;
   jlong gc_start_ns = os::javaTimeNanos();
   increment_total_collections(true);
   const bool should_verify = total_collections() >= VerifyGCStartAt;
@@ -1716,6 +1784,17 @@ bool LinyHeap::do_old_collection(bool clear_soft_refs,
   record_whole_heap_examined_timestamp();
   MetaspaceGC::compute_new_size();
 
+  // Update active post-drop probe backoff: reset when Old grew or >=10% was reclaimed,
+  // otherwise back off 4x (up to 300s) so genuinely live steady Old caches never thrash.
+  const bool old_grew = (tenured_before > prev_old_live + (4 * M));
+  const bool reclaimed_meaningful = (used_before > 0 && used() * 10 <= used_before * 9);
+  if (old_grew || reclaimed_meaningful) {
+    _old_probe_backoff_ms = (jlong)LinyPeriodicIdleGCIntervalMs;
+  } else if (LinyPeriodicIdleGCIntervalMs > 0) {
+    jlong base = MAX2((jlong)LinyPeriodicIdleGCIntervalMs, _old_probe_backoff_ms);
+    _old_probe_backoff_ms = MIN2((jlong)300000, base * 4);
+  }
+
   _last_old_gc_ns = gc_end_ns;
   _last_gc_activity_ns.store_relaxed(gc_end_ns);
   _idle_gc_done.store_relaxed(is_idle);
@@ -1723,7 +1802,7 @@ bool LinyHeap::do_old_collection(bool clear_soft_refs,
     _trim_native_requested.store_relaxed(true);
   }
 
-  _promotion_failed = false;
+  _promotion_failed.store_relaxed(false);
   post_full_gc_dump(_old_timer);
   _old_timer->register_gc_end();
   if (BarrierSet::barrier_set()->barrier_set_nmethod() != nullptr) {
