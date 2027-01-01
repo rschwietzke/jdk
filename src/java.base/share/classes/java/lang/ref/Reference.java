@@ -204,7 +204,7 @@ public abstract sealed class Reference<@jdk.internal.RequiresIdentity T>
      */
     private static class ReferenceHandler extends Thread {
         ReferenceHandler(ThreadGroup g, String name) {
-            super(g, null, name, 0, false);
+            super(g, null, name, 192 * 1024L, false);
         }
 
         public void run() {

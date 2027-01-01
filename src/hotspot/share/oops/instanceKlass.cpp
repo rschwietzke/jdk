@@ -3055,7 +3055,7 @@ void InstanceKlass::metaspace_pointers_do(MetaspaceClosure* it) {
 #if INCLUDE_CDS
   }
 #endif
-  it->push(&_default_methods);
+  it->push(&_default_methods, MetaspaceClosure::_writable);
   it->push(&_local_interfaces);
   it->push(&_transitive_interfaces);
   it->push(&_method_ordering);

@@ -40,7 +40,7 @@ class ServiceThread : public JavaThread {
   static JvmtiDeferredEventQueue _jvmti_service_queue;
 
   static void service_thread_entry(JavaThread* thread, TRAPS);
-  ServiceThread(ThreadFunction entry_point) : JavaThread(entry_point) {};
+  ServiceThread(ThreadFunction entry_point) : JavaThread(entry_point, 192 * K) {};
 
  public:
   static void initialize();

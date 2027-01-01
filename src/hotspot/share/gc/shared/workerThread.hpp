@@ -166,7 +166,9 @@ public:
   }
 
   ~WithActiveWorkers() {
-    _workers->set_active_workers(_prev_active_workers);
+    if (_prev_active_workers > 0) {
+      _workers->set_active_workers(_prev_active_workers);
+    }
   }
 };
 

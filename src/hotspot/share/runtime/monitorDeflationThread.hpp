@@ -33,7 +33,7 @@ class MonitorDeflationThread : public JavaThread {
  private:
 
   static void monitor_deflation_thread_entry(JavaThread* thread, TRAPS);
-  MonitorDeflationThread(ThreadFunction entry_point) : JavaThread(entry_point) {};
+  MonitorDeflationThread(ThreadFunction entry_point) : JavaThread(entry_point, 192 * K) {};
 
  public:
   static void initialize();

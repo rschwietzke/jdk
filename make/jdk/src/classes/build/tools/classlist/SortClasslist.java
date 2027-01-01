@@ -46,7 +46,7 @@ import java.util.Scanner;
  */
 public class SortClasslist {
     public static void main(String args[]) throws FileNotFoundException  {
-        ArrayList<String> classes = new ArrayList<>();
+        java.util.LinkedHashSet<String> classes = new java.util.LinkedHashSet<>();
         ArrayList<String> lambdas = new ArrayList<>();
 
         FileInputStream fis = new FileInputStream(args[0]);
@@ -86,7 +86,6 @@ public class SortClasslist {
             }
         }
 
-        Collections.sort(classes);
         Collections.sort(lambdas);
 
         for (String s : classes) {

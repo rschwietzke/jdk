@@ -41,7 +41,7 @@ public final class CleanerFactory {
         @Override
         public Thread newThread(Runnable r) {
             return InnocuousThread.newSystemThread("Common-Cleaner",
-                    r, Thread.MAX_PRIORITY - 2);
+                    r, 192 * 1024L, Thread.MAX_PRIORITY - 2);
         }
     });
 

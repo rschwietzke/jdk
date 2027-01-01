@@ -97,13 +97,15 @@ inline void GenericTaskQueueSet<T, MT>::print_and_reset_taskqueue_stats(const ch
 
 template<class E, MemTag MT, unsigned int N>
 inline GenericTaskQueue<E, MT, N>::GenericTaskQueue() :
-  _elems(MallocArrayAllocator<E>::allocate(N, MT)),
+  _elems(nullptr),
   _last_stolen_queue_id(InvalidQueueId),
   _seed(17 /* random number */) {}
 
 template<class E, MemTag MT, unsigned int N>
 inline GenericTaskQueue<E, MT, N>::~GenericTaskQueue() {
-  MallocArrayAllocator<E>::free(_elems);
+  if (_elems != nullptr) {
+    MallocArrayAllocator<E>::free(_elems);
+  }
 }
 
 template<class E, MemTag MT, unsigned int N> inline bool
@@ -124,6 +126,9 @@ GenericTaskQueue<E, MT, N>::push(E t) {
   // so can't underflow to -1 (== N-1) with push.
   assert(dirty_n_elems <= max_elems(), "n_elems out of range.");
   if (dirty_n_elems < max_elems()) {
+    if (_elems == nullptr) {
+      _elems = MallocArrayAllocator<E>::allocate(N, MT);
+    }
     _elems[localBot] = t;
     release_set_bottom(increment_index(localBot));
     TASKQUEUE_STATS_ONLY(stats.record_push());

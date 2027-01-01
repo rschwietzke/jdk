@@ -224,7 +224,7 @@ void G1Arguments::initialize() {
     FLAG_SET_DEFAULT(MinHeapFreeRatio, 0);
   }
   if (FLAG_IS_DEFAULT(MaxHeapFreeRatio)) {
-    FLAG_SET_DEFAULT(MaxHeapFreeRatio, 100);
+    FLAG_SET_DEFAULT(MaxHeapFreeRatio, 50);
   }
 
   // Below, we might need to calculate the pause time interval based on

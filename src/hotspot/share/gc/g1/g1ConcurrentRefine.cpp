@@ -85,7 +85,9 @@ jint G1ConcurrentRefineThreadControl::initialize(G1ConcurrentRefine* cr) {
       return JNI_ENOMEM;
     }
     _workers = new WorkerThreads("G1 Refinement Workers", max_num_threads());
-    _workers->initialize_workers();
+    if (!UseDynamicNumberOfGCThreads) {
+      _workers->initialize_workers();
+    }
   }
   return JNI_OK;
 }
@@ -101,8 +103,12 @@ void G1ConcurrentRefineThreadControl::activate() {
 }
 
 void G1ConcurrentRefineThreadControl::run_task(WorkerTask* task, uint num_workers) {
-  WithActiveWorkers w(_workers, num_workers);
-  _workers->run_task(task);
+  if (_workers->active_workers() > 0 || num_workers > 1) {
+    WithActiveWorkers w(_workers, num_workers);
+    _workers->run_task(task);
+  } else {
+    task->work(0);
+  }
 }
 
 void G1ConcurrentRefineThreadControl::control_thread_do(ThreadClosure* tc) {

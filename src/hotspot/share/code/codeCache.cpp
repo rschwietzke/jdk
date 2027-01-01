@@ -555,7 +555,7 @@ void CodeCache::add_heap(ReservedSpace rs, const char* name, CodeBlobType code_b
   size_t default_initial = InitialCodeCacheSize;
   if (FLAG_IS_DEFAULT(InitialCodeCacheSize) && SegmentedCodeCache) {
     if (code_blob_type == CodeBlobType::NonNMethod) {
-      default_initial = MIN2(InitialCodeCacheSize, (size_t)(1024 * K));
+      default_initial = MIN2(InitialCodeCacheSize, (size_t)(768 * K));
     } else {
       default_initial = MIN2(InitialCodeCacheSize, (size_t)(128 * K));
     }

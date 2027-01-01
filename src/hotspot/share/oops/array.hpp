@@ -166,16 +166,16 @@ protected:
   }
 
 private:
-  // Elements are neither pointers nor metadata objects => no need to relocate, so put the array
+  // Elements do not contain relocatable metadata structs => put the array
   // in read-only region by default.
-  template <typename U, ENABLE_IF(!std::is_pointer<U>::value && !HAS_METASPACE_POINTERS_DO(U))>
+  template <typename U, ENABLE_IF(!HAS_METASPACE_POINTERS_DO(U))>
   static bool is_read_only_by_default_impl() {
     return true;
   }
 
-  // The opposite of the above => the array may contain relocatable pointers, so put it
-  // in read-write region by default.
-  template <typename U, ENABLE_IF(std::is_pointer<U>::value || HAS_METASPACE_POINTERS_DO(U))>
+  // Elements are metadata structs that may contain relocatable pointers => put
+  // the array in read-write region by default.
+  template <typename U, ENABLE_IF(HAS_METASPACE_POINTERS_DO(U))>
   static bool is_read_only_by_default_impl() {
     return false;
   }

@@ -218,7 +218,7 @@ class Compilation: public StackObj {
   const char* bailout_msg() const                { return _bailout_msg; }
   const CompilationFailureInfo* first_failure_details() const { return _first_failure_details; }
 
-  const static uint desired_max_code_buffer_size = 64*K * wordSize;
+  const static uint desired_max_code_buffer_size = 32*K * wordSize;
   const static uint desired_max_constant_size = desired_max_code_buffer_size / 10;
 
   static bool setup_code_buffer(CodeBuffer* cb, int call_stub_estimate);

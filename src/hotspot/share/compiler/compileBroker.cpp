@@ -71,6 +71,7 @@
 #include "runtime/threadSMR.inline.hpp"
 #include "runtime/timerTrace.hpp"
 #include "runtime/vframe.inline.hpp"
+#include "utilities/align.hpp"
 #include "utilities/debug.hpp"
 #include "utilities/dtrace.hpp"
 #include "utilities/events.hpp"
@@ -409,7 +410,20 @@ CompileTask* CompileQueue::get(CompilerThread* thread) {
     // We need a timed wait here, since compiler threads can exit if compilation
     // is disabled forever. We use 5 seconds wait time; the exiting of compiler threads
     // is not critical and we do not want idle compiler threads to wake up too often.
-    locker.wait(5*1000);
+    CompilerThread* ct = CompilerThread::current();
+    if (!UseLargePages) {
+      BufferBlob* blob = ct->get_buffer_blob();
+      if (blob != nullptr) {
+        char* start = align_up((char*)blob->content_begin(), os::vm_page_size());
+        char* end = align_down((char*)blob->content_end(), os::vm_page_size());
+        if (end > start) {
+          os::disclaim_memory(start, end - start);
+        }
+      }
+    }
+    int64_t wait_ms = (UseDynamicNumberOfCompilerThreads && ct->compiler() != nullptr &&
+                       ct->compiler()->num_compiler_threads() > 1) ? 1000 : 5000;
+    locker.wait(wait_ms);
 
     if (UseDynamicNumberOfCompilerThreads && _first == nullptr) {
       // Still nothing to compile. Give caller a chance to stop this thread.

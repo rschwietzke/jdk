@@ -4618,7 +4618,12 @@ void os::init(void) {
   g_malloc_info = CAST_TO_FN_PTR(malloc_info_func_t, dlsym(RTLD_DEFAULT, "malloc_info"));
 #ifdef M_ARENA_MAX
   if (getenv("MALLOC_ARENA_MAX") == nullptr && getenv("GLIBC_TUNABLES") == nullptr) {
-    mallopt(M_ARENA_MAX, 2);
+    mallopt(M_ARENA_MAX, 1);
+  }
+#endif
+#ifdef M_MMAP_THRESHOLD
+  if (getenv("MALLOC_MMAP_THRESHOLD_") == nullptr && getenv("GLIBC_TUNABLES") == nullptr) {
+    mallopt(M_MMAP_THRESHOLD, 32 * 1024);
   }
 #endif
 #endif // __GLIBC__

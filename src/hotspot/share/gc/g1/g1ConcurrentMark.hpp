@@ -199,6 +199,7 @@ private:
     }
 
     size_t capacity() const { return _capacity; }
+    size_t min_capacity() const { return _min_capacity; }
 
     // Expand the mark stack doubling its size.
     bool try_expand();
@@ -254,7 +255,7 @@ private:
   // _chunk_list.
   bool is_empty() const { return _chunk_list.load_relaxed() == nullptr; }
 
-  size_t capacity() const  { return _chunk_allocator.capacity(); }
+  size_t capacity() const  { return MAX2(_chunk_allocator.capacity(), _chunk_allocator.min_capacity()); }
 
   void set_should_grow() {
     _chunk_allocator.set_should_grow();

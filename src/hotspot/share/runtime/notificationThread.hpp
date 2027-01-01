@@ -36,7 +36,7 @@ class NotificationThread : public JavaThread {
  private:
 
   static void notification_thread_entry(JavaThread* thread, TRAPS);
-  NotificationThread(ThreadFunction entry_point) : JavaThread(entry_point) {};
+  NotificationThread(ThreadFunction entry_point) : JavaThread(entry_point, 192 * K) {};
 
  public:
   static void initialize();

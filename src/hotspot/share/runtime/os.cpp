@@ -489,7 +489,7 @@ void os::initialize_jdk_signal_support(TRAPS) {
     const char* name = "Signal Dispatcher";
     Handle thread_oop = JavaThread::create_system_thread_object(name, CHECK);
 
-    JavaThread* thread = new JavaThread(&signal_thread_entry);
+    JavaThread* thread = new JavaThread(&signal_thread_entry, 192 * K);
     JavaThread::vm_exit_on_osthread_failure(thread);
 
     JavaThread::start_internal_daemon(THREAD, thread, thread_oop, NearMaxPriority);

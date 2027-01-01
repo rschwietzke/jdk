@@ -46,7 +46,7 @@ private:
 
   // The automatic region size calculation will try to have around this
   // many regions in the heap.
-  static const size_t TARGET_REGION_NUMBER = 2048;
+  static const size_t TARGET_REGION_NUMBER = 4096;
 
 public:
   static inline size_t min_size();

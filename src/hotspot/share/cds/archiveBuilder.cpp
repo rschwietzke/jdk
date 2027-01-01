@@ -604,8 +604,41 @@ int ArchiveBuilder::compare_src_objs(SourceObjInfo** a, SourceObjInfo** b) {
   }
 }
 
+static int rw_mutation_tier(MetaspaceClosureType type) {
+  switch (type) {
+    // Tier 0: cold / lazy CP resolution arrays packed contiguously before ClassType alignment gaps
+    case MetaspaceClosureType::TypeArrayOtherType:
+    case MetaspaceClosureType::TypeArrayU8Type:
+    case MetaspaceClosureType::TypeArrayU1Type:
+    case MetaspaceClosureType::TypeArrayU2Type:
+    case MetaspaceClosureType::TypeArrayU4Type:
+    case MetaspaceClosureType::ValueFieldInfoType:
+      return 0;
+    // Tier 1: mutated only when class is linked
+    case MetaspaceClosureType::MethodType:
+      return 1;
+    // Tier 2: mutated on class load (ConstantPoolCache fills Class 128B alignment gaps)
+    default:
+      return 2;
+  }
+}
+
+int ArchiveBuilder::compare_rw_src_objs(SourceObjInfo** a, SourceObjInfo** b) {
+  if ((*a)->has_embedded_pointer() && !(*b)->has_embedded_pointer()) {
+    return 1;
+  } else if (!(*a)->has_embedded_pointer() && (*b)->has_embedded_pointer()) {
+    return -1;
+  }
+  int tier_a = rw_mutation_tier((*a)->type());
+  int tier_b = rw_mutation_tier((*b)->type());
+  if (tier_a != tier_b) {
+    return tier_a - tier_b;
+  }
+  return (*a)->id() - (*b)->id();
+}
+
 void ArchiveBuilder::sort_metadata_objs() {
-  _rw_src_objs.objs()->sort(compare_src_objs);
+  _rw_src_objs.objs()->sort(compare_rw_src_objs);
   _ro_src_objs.objs()->sort(compare_src_objs);
 }
 

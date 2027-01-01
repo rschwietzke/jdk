@@ -38,8 +38,11 @@ final class Finalizer extends FinalReference<Object> { /* Package-private; must 
     /** Head of doubly linked list of Finalizers awaiting finalization. */
     private static Finalizer unfinalized = null;
 
-    /** Lock guarding access to unfinalized list. */
+    /** Lock guarding access to unfinalized list and lazy thread start. */
     private static final Object lock = new Object();
+
+    private static ThreadGroup systemThreadGroup;
+    private static boolean threadStarted;
 
     private Finalizer next, prev;
 
@@ -67,6 +70,7 @@ final class Finalizer extends FinalReference<Object> { /* Package-private; must 
     static void register(Object finalizee) {
         if (ENABLED) {
             new Finalizer(finalizee);
+            ensureFinalizerThreadStarted();
         } else {
             throw new InternalError("unexpected call to Finalizer::register when finalization is disabled");
         }
@@ -151,7 +155,7 @@ final class Finalizer extends FinalReference<Object> { /* Package-private; must 
     private static class FinalizerThread extends Thread {
         private volatile boolean running;
         FinalizerThread(ThreadGroup g) {
-            super(g, null, "Finalizer", 0, false);
+            super(g, null, "Finalizer", 192 * 1024L, false);
         }
         public void run() {
             // in case of recursive call to run()
@@ -171,15 +175,35 @@ final class Finalizer extends FinalReference<Object> { /* Package-private; must 
         }
     }
 
+    private static void ensureFinalizerThreadStarted() {
+        ThreadGroup tg;
+        synchronized (lock) {
+            if (threadStarted || systemThreadGroup == null) {
+                return;
+            }
+            threadStarted = true;
+            tg = systemThreadGroup;
+        }
+        Thread finalizer = new FinalizerThread(tg);
+        finalizer.setPriority(Thread.MAX_PRIORITY - 2);
+        finalizer.setDaemon(true);
+        finalizer.start();
+    }
+
     /**
-     * Start the Finalizer thread as a daemon thread.
+     * Record the system thread group and start the Finalizer thread lazily
+     * if any finalizable objects were already registered.
      */
     static void startFinalizerThread(ThreadGroup tg) {
         if (ENABLED) {
-            Thread finalizer = new FinalizerThread(tg);
-            finalizer.setPriority(Thread.MAX_PRIORITY - 2);
-            finalizer.setDaemon(true);
-            finalizer.start();
+            boolean startNow;
+            synchronized (lock) {
+                systemThreadGroup = tg;
+                startNow = (unfinalized != null);
+            }
+            if (startNow) {
+                ensureFinalizerThreadStarted();
+            }
         }
     }
 }

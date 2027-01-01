@@ -172,16 +172,16 @@
           "Back edge threshold at which tier 2 compilation is invoked")     \
           range(0, max_jint)                                                \
                                                                             \
-  product(intx, Tier3InvocationThreshold, 200,                              \
+  product(intx, Tier3InvocationThreshold, 600,                              \
           "Compile if number of method invocations crosses this "           \
           "threshold")                                                      \
           range(0, max_jint)                                                \
                                                                             \
-  product(intx, Tier3MinInvocationThreshold, 100,                           \
+  product(intx, Tier3MinInvocationThreshold, 300,                           \
           "Minimum invocation to compile at tier 3")                        \
           range(0, max_jint)                                                \
                                                                             \
-  product(intx, Tier3CompileThreshold, 2000,                                \
+  product(intx, Tier3CompileThreshold, 4000,                                \
           "Threshold at which tier 3 compilation is invoked (invocation "   \
           "minimum must be satisfied)")                                     \
           range(0, max_jint)                                                \

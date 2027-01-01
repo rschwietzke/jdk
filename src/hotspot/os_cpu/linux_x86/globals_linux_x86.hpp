@@ -28,9 +28,9 @@
 // Sets the default values for platform dependent flags used by the runtime system.
 // (see globals.hpp)
 
-define_pd_global(intx, CompilerThreadStackSize,  1024);
+define_pd_global(intx, CompilerThreadStackSize,  512);
 define_pd_global(intx, ThreadStackSize,          1024); // 0 => use system default
-define_pd_global(intx, VMThreadStackSize,        1024);
+define_pd_global(intx, VMThreadStackSize,        256);
 
 define_pd_global(size_t, JVMInvokeMethodSlack,   8192);
 

@@ -40,7 +40,7 @@ size_t MaxOldSize = 0;
 // together with NewSize, is used to derive them.
 // Using the same value when it was a configurable flag to avoid breakage.
 // See more in JDK-8346005
-size_t OldSize = ScaleForWordSize(4*M);
+size_t OldSize = 1*M;
 
 size_t GenArguments::scale_by_NewRatio_aligned(size_t base_size, size_t alignment) {
   return align_down_bounded(base_size / (NewRatio + 1), alignment);

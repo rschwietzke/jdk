@@ -67,7 +67,7 @@ public class HelloClasslist {
         List<String> strings = Arrays.asList("Hello", "World!", "From: ",
                 InetAddress.getLoopbackAddress().toString());
 
-        String helloWorld = strings.parallelStream()
+        String helloWorld = strings.stream()
                 .map(s -> s.toLowerCase(Locale.ROOT))
                 .collect(joining(","));
 
@@ -172,6 +172,7 @@ public class HelloClasslist {
         // an inconsistency in the classlist between builds (see JDK-8295951).
         // To avoid the problem, load the class explicitly.
         Class<?> striped64Class = Class.forName("java.util.concurrent.atomic.Striped64$Cell");
+        java.util.concurrent.ForkJoinPool.commonPool().submit(() -> {}).get();
     }
 
     public HelloClasslist() {}

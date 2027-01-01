@@ -2004,11 +2004,11 @@ const int ObjectAlignmentInBytes = 8;
           "of spins on the order of O(2^value)")                            \
           range(1, 30)                                                      \
                                                                             \
-  product(uint, TrimNativeHeapInterval, 5000,                               \
+  product(uint, TrimNativeHeapInterval, 0,                                  \
           "Interval, in ms, at which the JVM will trim the native heap if " \
           "the platform supports that. Lower values will reclaim memory "   \
           "more eagerly at the cost of higher overhead. A value of 0 "      \
-          "disables native heap trimming.")                                 \
+          "(default) disables native heap trimming.")                       \
           range(0, UINT_MAX)                                                \
                                                                             \
   develop(bool, SimulateFullAddressSpace, false,                            \

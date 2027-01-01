@@ -163,14 +163,14 @@ G1CMMarkStack::TaskQueueEntryChunk* G1CMMarkStack::ChunkAllocator::allocate_new_
 
   size_t bucket = get_bucket(cur_idx);
   if (_buckets[bucket].load_acquire() == nullptr) {
-    if (!_should_grow) {
+    if (bucket > 0 && !_should_grow) {
       // Prefer to restart the CM.
       return nullptr;
     }
 
     MutexLocker x(G1MarkStackChunkList_lock, Mutex::_no_safepoint_check_flag);
     if (_buckets[bucket].load_acquire() == nullptr) {
-      size_t desired_capacity = bucket_size(bucket) * 2;
+      size_t desired_capacity = (bucket == 0) ? bucket_size(0) : bucket_size(bucket) * 2;
       if (!try_expand_to(desired_capacity)) {
         return nullptr;
       }
@@ -206,12 +206,7 @@ bool G1CMMarkStack::ChunkAllocator::initialize(size_t initial_capacity, size_t m
     _buckets[i].store_relaxed(nullptr);
   }
 
-  size_t new_capacity = bucket_size(0);
-
-  if (!reserve(new_capacity)) {
-    log_warning(gc)("Failed to reserve memory for new overflow mark stack with %zu chunks and size %zuB.", new_capacity, new_capacity * sizeof(TaskQueueEntryChunk));
-    return false;
-  }
+  // Defer committing bucket 0 until the mark stack actually overflows.
   return true;
 }
 
@@ -233,7 +228,7 @@ bool G1CMMarkStack::ChunkAllocator::try_expand_to(size_t desired_capacity) {
 }
 
 bool G1CMMarkStack::ChunkAllocator::try_expand() {
-  size_t new_capacity = _capacity * 2;
+  size_t new_capacity = (_capacity == 0) ? _min_capacity : _capacity * 2;
   return try_expand_to(new_capacity);
 }
 

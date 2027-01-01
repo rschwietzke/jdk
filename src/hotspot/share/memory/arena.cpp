@@ -30,6 +30,7 @@
 #include "memory/resourceArea.hpp"
 #include "nmt/memTracker.inline.hpp"
 #include "runtime/os.hpp"
+#include "runtime/safepoint.hpp"
 #include "runtime/task.hpp"
 #include "runtime/trimNativeHeap.hpp"
 #include "utilities/align.hpp"
@@ -86,7 +87,7 @@ const char* Arena::tag_desc[] = {
 class ChunkPool {
   // Our four static pools
   static constexpr int _num_pools = 4;
-  static constexpr size_t _max_cached_chunks = 8;
+  static constexpr size_t _max_cached_chunks = 2;
   static ChunkPool _pools[_num_pools];
 
   Chunk*       _first;
@@ -241,12 +242,16 @@ void ChunkPool::deallocate_chunk(Chunk* c) {
 ChunkPool ChunkPool::_pools[] = { Chunk::size, Chunk::medium_size, Chunk::init_size, Chunk::tiny_size };
 
 class ChunkPoolCleaner : public PeriodicTask {
-  static const int cleaning_interval = 5000; // cleaning interval in ms
+  static const int cleaning_interval = 2000; // cleaning interval in ms
 
  public:
    ChunkPoolCleaner() : PeriodicTask(cleaning_interval) {}
    void task() {
      ChunkPool::clean();
+     if (!NativeHeapTrimmer::enabled() && os::can_trim_native_heap() &&
+         !SafepointSynchronize::is_at_safepoint()) {
+       os::trim_native_heap();
+     }
    }
 };
 

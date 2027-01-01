@@ -148,7 +148,12 @@ define CreateCDSArchive
   $1_$2_$3_DUMP_EXTRA_ARG := $$($1_$2_COOPS_OPTION) $$($1_$2_NOCOH_OPTION) $(if $(findstring _preview, $3), --enable-preview,)
   $1_$2_$3_DUMP_TYPE      := $(if $(findstring _nocoops, $2),-NOCOOPS,)$(if $(findstring _nocoh, $2),-NOCOH,)$(if $(findstring _preview, $3),-PREVIEW,)
 
-  $1_$2_$3_CDS_DUMP_FLAGS := $(CDS_DUMP_FLAGS) $(if $(filter g1gc, $(JVM_FEATURES_$1)), -XX:+UseG1GC)
+  ifeq ($(call isTargetCpuBits, 64), true)
+    $1_$2_HEAP_DUMP_FLAGS := $(if $(findstring _nocoops, $2),-Xmx128M -Xms128M,-Xmx4G -Xms128M)
+  else
+    $1_$2_HEAP_DUMP_FLAGS := $(CDS_DUMP_FLAGS)
+  endif
+  $1_$2_$3_CDS_DUMP_FLAGS := $$($1_$2_HEAP_DUMP_FLAGS) $(if $(filter g1gc, $(JVM_FEATURES_$1)), -XX:+UseG1GC)
 
   ifeq ($(OPENJDK_TARGET_OS), windows)
     $1_$2_$3_CDS_ARCHIVE := bin/$1/classes$2$3.jsa
