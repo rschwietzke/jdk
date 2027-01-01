@@ -1288,7 +1288,7 @@ void TinyHeap::do_idle_reclaim() {
 }
 
 bool TinyHeap::is_tight_heap() const {
-  return FLAG_IS_CMDLINE(MaxHeapSize) || used() >= (max_capacity() * 75) / 100;
+  return used() >= (max_capacity() * 75) / 100;
 }
 
 bool TinyHeap::is_cpu_circuit_breaker_active() const {
@@ -1393,7 +1393,10 @@ void TinyHeap::recompute_pacing() {
     size_t max_safe_young = MAX2(_region_bytes,
                                  ((max_capacity() - live) * effective_young_pct) / 100);
     if (is_cpu_circuit_breaker_active()) {
-      young_budget = max_safe_young;
+      // Stretch young_budget up toward max_safe_young (avoiding 2M micro-young thrashing
+      // when live >= soft_target), while capping extra expansion at 32 MiB.
+      size_t cb_young_cap = MAX2(young_budget, (size_t)(32 * M));
+      young_budget = MIN2(max_safe_young, cb_young_cap);
     } else {
       young_budget = MIN2(young_budget, max_safe_young);
     }

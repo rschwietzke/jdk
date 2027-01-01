@@ -25,11 +25,13 @@ package gc.tiny;
 
 /*
  * @test TestTinyCircuitBreaker
- * @summary Verify TinyGC tight-heap CPU circuit breaker and SoftReference escape hatch
+ * @summary Verify TinyGC tight-heap CPU circuit breaker, SoftReference escape hatch, and low-occupancy -Xmx compactness
  * @requires vm.gc.Tiny
  * @modules java.management
  * @run main/othervm -XX:+UnlockExperimentalVMOptions -XX:+UseTinyGC -Xmx64m -XX:TinyGCCpuCircuitBreakerPercent=50 gc.tiny.TestTinyCircuitBreaker
  * @run main/othervm -XX:+UnlockExperimentalVMOptions -XX:+UseTinyGC -Xmx64m -XX:TinyGCCpuCircuitBreakerPercent=0 gc.tiny.TestTinyCircuitBreaker
+ * @run main/othervm -XX:+UnlockExperimentalVMOptions -XX:+UseTinyGC -Xmx1g -XX:TinyGCCpuCircuitBreakerPercent=50 gc.tiny.TestTinyCircuitBreaker compact-xmx
+ * @run main/othervm -XX:+UnlockExperimentalVMOptions -XX:+UseTinyGC -Xmx192m -XX:TinyGCCpuCircuitBreakerPercent=50 gc.tiny.TestTinyCircuitBreaker frontier-humongous
  */
 
 import java.lang.management.GarbageCollectorMXBean;
@@ -43,6 +45,16 @@ public class TestTinyCircuitBreaker {
     static volatile Object blackhole;
 
     public static void main(String[] args) {
+        String mode = (args.length > 0) ? args[0] : "tight";
+        switch (mode) {
+            case "tight" -> runTightHeapCircuitBreaker();
+            case "compact-xmx" -> runCompactLowOccupancyXmx();
+            case "frontier-humongous" -> runFrontierHumongousAfterSpike();
+            default -> throw new IllegalArgumentException("Unknown mode: " + mode);
+        }
+    }
+
+    private static void runTightHeapCircuitBreaker() {
         // Retain ~36 MiB of strongly live data inside -Xmx64m (~56% live)
         List<byte[]> live = new ArrayList<>();
         long expectedSum = 0;
@@ -94,12 +106,111 @@ public class TestTinyCircuitBreaker {
         }
 
         // Verify GC MXBeans recorded collections
-        long totalGCs = 0;
-        for (GarbageCollectorMXBean bean : ManagementFactory.getGarbageCollectorMXBeans()) {
-            totalGCs += bean.getCollectionCount();
-        }
+        long totalGCs = totalCollectionCount();
         if (totalGCs == 0) {
             throw new AssertionError("Expected GC collections during tight-heap churn");
         }
+    }
+
+    private static void runCompactLowOccupancyXmx() {
+        // Regression for DEFECT-2: a 10 MiB live set churning 600 MiB under -Xmx1g must NOT
+        // misfire the tight-heap CPU circuit breaker and explode committed heap to ~616 MiB.
+        List<byte[]> live = new ArrayList<>();
+        long expectedSum = 0;
+        for (int i = 0; i < 2500; i++) {
+            byte[] b = new byte[4096];
+            b[0] = (byte) (i & 0x7F);
+            b[b.length - 1] = (byte) ((i * 5) & 0x7F);
+            live.add(b);
+            expectedSum += b[0] + b[b.length - 1];
+        }
+
+        long maxCommitted = Runtime.getRuntime().totalMemory();
+        for (int i = 0; i < 150_000; i++) {
+            byte[] garbage = new byte[4096];
+            garbage[0] = (byte) i;
+            blackhole = garbage;
+            if ((i & 0xFFF) == 0) {
+                long committed = Runtime.getRuntime().totalMemory();
+                if (committed > maxCommitted) {
+                    maxCommitted = committed;
+                }
+            }
+        }
+        long finalCommitted = Runtime.getRuntime().totalMemory();
+        if (finalCommitted > maxCommitted) {
+            maxCommitted = finalCommitted;
+        }
+
+        long limitBytes = 128L * 1024 * 1024;
+        if (maxCommitted >= limitBytes) {
+            throw new AssertionError("Committed heap exploded on low-occupancy -Xmx1g workload: "
+                    + (maxCommitted / (1024 * 1024)) + " MiB >= 128 MiB");
+        }
+
+        long actualSum = 0;
+        for (byte[] b : live) {
+            actualSum += b[0] + b[b.length - 1];
+        }
+        if (actualSum != expectedSum) {
+            throw new AssertionError("Live data corrupted: " + actualSum + " != " + expectedSum);
+        }
+
+        long totalGCs = totalCollectionCount();
+        if (totalGCs < 5) {
+            throw new AssertionError("Expected regular Young GCs during 600 MiB churn, got " + totalGCs);
+        }
+    }
+
+    private static void runFrontierHumongousAfterSpike() {
+        // Regression for DEFECT-2: 10 MiB live + 250 MiB short-lived churn under -Xmx192m
+        // triggers startup Young->Old Mixed pauses. Under DEFECT-2, the misfiring circuit
+        // breaker exploded young_budget to ~146-192 MiB and drove the monotonic low-end
+        // frontier near 192 MiB, starving high-end humongous allocations after System.gc().
+        List<byte[]> live = new ArrayList<>();
+        for (int i = 0; i < 2500; i++) { // ~10 MiB live
+            byte[] b = new byte[4096];
+            b[0] = (byte) i;
+            live.add(b);
+        }
+        for (int i = 0; i < 64_000; i++) { // ~250 MiB short-lived churn
+            byte[] g = new byte[4096];
+            g[0] = (byte) i;
+            blackhole = g;
+        }
+        long committedAfterChurn = Runtime.getRuntime().totalMemory();
+        if (committedAfterChurn >= 96L * 1024 * 1024) {
+            throw new AssertionError("Low-end heap expanded excessively under -Xmx192m churn: "
+                    + (committedAfterChurn / (1024 * 1024)) + " MiB >= 96 MiB");
+        }
+        blackhole = live.size();
+        live = null;
+        System.gc();
+
+        // Must have ample high-end room (>= 64 MiB) for humongous 1 MiB arrays after compaction
+        List<byte[]> humongous = new ArrayList<>();
+        for (int i = 0; i < 64; i++) {
+            byte[] h = new byte[1024 * 1024];
+            h[0] = (byte) (i + 1);
+            h[h.length - 1] = (byte) (i + 17);
+            humongous.add(h);
+        }
+        for (int i = 0; i < humongous.size(); i++) {
+            byte[] h = humongous.get(i);
+            if (h[0] != (byte) (i + 1) || h[h.length - 1] != (byte) (i + 17)) {
+                throw new AssertionError("Humongous data corrupted at index " + i);
+            }
+        }
+    }
+
+    private static long totalCollectionCount() {
+        long total = 0;
+        for (GarbageCollectorMXBean bean : ManagementFactory.getGarbageCollectorMXBeans()) {
+            long c = bean.getCollectionCount();
+            if (c > 0) {
+                total += c;
+            }
+        }
+        return total;
     }
 }
