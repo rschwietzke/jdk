@@ -150,6 +150,9 @@ private:
   HeapWord*   _idle_last_eden_top;
   bool        _idle_hysteresis_flushed;
   bool        _idle_reclaimed_since_alloc;
+  bool        _idle_has_post_reclaim;
+  uint        _idle_post_reclaim_gc_count;
+  size_t      _idle_post_reclaim_used;
 
   // Survivor aging & dynamic tenuring
   AgeTable _age_table;

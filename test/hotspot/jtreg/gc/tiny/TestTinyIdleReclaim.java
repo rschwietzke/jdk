@@ -30,6 +30,7 @@ package gc.tiny;
  * @modules java.management
  * @run main/othervm -XX:+UnlockExperimentalVMOptions -XX:+UseTinyGC -Xmx256m -XX:TinyIdleReclaimIntervalMs=500 gc.tiny.TestTinyIdleReclaim reclaim
  * @run main/othervm -XX:+UnlockExperimentalVMOptions -XX:+UseTinyGC -Xmx256m -XX:TinyIdleReclaimIntervalMs=0 gc.tiny.TestTinyIdleReclaim disabled
+ * @run main/othervm -XX:+UnlockExperimentalVMOptions -XX:+UseTinyGC -Xmx256m -XX:TinyIdleReclaimIntervalMs=500 gc.tiny.TestTinyIdleReclaim live_set_antiloop
  */
 
 import java.lang.management.GarbageCollectorMXBean;
@@ -51,9 +52,94 @@ public class TestTinyIdleReclaim {
         return sum;
     }
 
+    private static void runLiveSetAntiLoop(MemoryMXBean mem) throws Exception {
+        // Hold a permanent 12 MiB live set (> TinyMinSoftTargetBytes of 4 MiB)
+        int liveCount = (12 * 1024 * 1024) / 4096;
+        byte[][] live = new byte[liveCount][];
+        for (int i = 0; i < liveCount; i++) {
+            live[i] = new byte[4096];
+            live[i][0] = (byte) (i & 0xff);
+        }
+
+        // Spike 50 MiB of humongous garbage, then drop it
+        byte[][] hums = new byte[50][];
+        for (int i = 0; i < hums.length; i++) {
+            hums[i] = new byte[1024 * 1024];
+            hums[i][0] = (byte) i;
+        }
+        long peakCommitted = mem.getHeapMemoryUsage().getCommitted();
+        if (peakCommitted < 50L * 1024 * 1024) {
+            throw new AssertionError("Expected peak committed >= 50 MiB, got " + peakCommitted);
+        }
+        hums = null;
+
+        // Wait for 1st idle reclamation (interval is 500ms)
+        long committedAfterFirst = peakCommitted;
+        for (int i = 0; i < 6; i++) {
+            Thread.sleep(1000);
+            committedAfterFirst = mem.getHeapMemoryUsage().getCommitted();
+            if (committedAfterFirst < peakCommitted / 2) {
+                break;
+            }
+        }
+        if (committedAfterFirst >= peakCommitted / 2) {
+            throw new AssertionError("Expected committed heap to shrink after 1st spike: peak="
+                    + peakCommitted + " after=" + committedAfterFirst);
+        }
+
+        // Repeatedly sleep > TinyIdleReclaimIntervalMs and poll MXBean:
+        // verify ZERO additional GCs fire on the already-compacted 12 MiB live set.
+        long gcsAfterFirstReclaim = totalGcCount();
+        for (int i = 0; i < 4; i++) {
+            Thread.sleep(900);
+            long gcsNow = totalGcCount();
+            if (gcsNow != gcsAfterFirstReclaim) {
+                throw new AssertionError("Idle GC looped on >4 MiB live set during sleep/poll iter "
+                        + i + ": " + gcsAfterFirstReclaim + " -> " + gcsNow);
+            }
+        }
+
+        // Verify re-arming: a genuine second spike must still be reclaimed on idle
+        byte[][] hums2 = new byte[48][];
+        for (int i = 0; i < hums2.length; i++) {
+            hums2[i] = new byte[1024 * 1024];
+            hums2[i][0] = (byte) (i ^ 0x5a);
+        }
+        long peak2Committed = mem.getHeapMemoryUsage().getCommitted();
+        if (peak2Committed < 48L * 1024 * 1024) {
+            throw new AssertionError("Expected 2nd spike committed >= 48 MiB, got " + peak2Committed);
+        }
+        hums2 = null;
+
+        long committedAfterSecond = peak2Committed;
+        for (int i = 0; i < 6; i++) {
+            Thread.sleep(1000);
+            committedAfterSecond = mem.getHeapMemoryUsage().getCommitted();
+            if (committedAfterSecond < peak2Committed / 2) {
+                break;
+            }
+        }
+        if (committedAfterSecond >= peak2Committed / 2) {
+            throw new AssertionError("Expected re-armed idle reclaim after 2nd spike: peak2="
+                    + peak2Committed + " after2=" + committedAfterSecond);
+        }
+
+        // Verify live set integrity
+        for (int i = 0; i < liveCount; i++) {
+            if (live[i][0] != (byte) (i & 0xff)) {
+                throw new AssertionError("Live set corruption at index " + i);
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         String mode = args.length > 0 ? args[0] : "reclaim";
         MemoryMXBean mem = ManagementFactory.getMemoryMXBean();
+
+        if ("live_set_antiloop".equals(mode)) {
+            runLiveSetAntiLoop(mem);
+            return;
+        }
 
         // Allocate a ~48 MiB spike of Old + Humongous objects (without calling System.gc())
         List<byte[]> spike = new ArrayList<>();

@@ -178,6 +178,9 @@ TinyHeap::TinyHeap()
     _idle_last_eden_top(nullptr),
     _idle_hysteresis_flushed(false),
     _idle_reclaimed_since_alloc(false),
+    _idle_has_post_reclaim(false),
+    _idle_post_reclaim_gc_count(0),
+    _idle_post_reclaim_used(0),
     _age_table(false /* global */),
     _tenuring_threshold(TinyMaxTenuringThreshold),
     _to_survivor_region_limit(2),
@@ -1209,16 +1212,31 @@ void TinyHeap::do_idle_reclaim() {
   // Step B: One-shot idle GC + full cushion uncommit at full interval.
   if (idle_ns >= interval_ns && !_idle_reclaimed_since_alloc) {
     bool need_idle_gc = false;
+    bool gc_locker_active = false;
+    uint gc_count_before = 0;
     {
       MutexLocker ml(Heap_lock);
       if (CollectedHeap::is_shutting_down()) {
         return;
       }
       size_t archive_bytes = (size_t)_archive_region_count * _region_bytes;
-      size_t non_archive_used = (used() > archive_bytes) ? (used() - archive_bytes) : 0;
+      size_t cur_used = used();
+      size_t non_archive_used = (cur_used > archive_bytes) ? (cur_used - archive_bytes) : 0;
       size_t young_used = _eden_bytes + _survivor_bytes + _young_humongous_bytes;
-      need_idle_gc = !GCLocker::is_active() &&
-                     (non_archive_used > TinyMinSoftTargetBytes || young_used > _region_bytes * 4);
+      gc_locker_active = GCLocker::is_active();
+      gc_count_before = total_collections();
+      bool already_compacted_clean = _idle_has_post_reclaim &&
+                                     (gc_count_before == _idle_post_reclaim_gc_count);
+      if (already_compacted_clean) {
+        size_t growth_threshold = MAX2(_region_bytes * 4, (size_t)(TinyMinSoftTargetBytes / 4));
+        bool grew_materially = (non_archive_used > _idle_post_reclaim_used) &&
+                               ((non_archive_used - _idle_post_reclaim_used) > growth_threshold);
+        need_idle_gc = !gc_locker_active &&
+                       (young_used > _region_bytes * 4 || grew_materially);
+      } else {
+        need_idle_gc = !gc_locker_active &&
+                       (non_archive_used > TinyMinSoftTargetBytes || young_used > _region_bytes * 4);
+      }
     }
 
     if (need_idle_gc) {
@@ -1231,14 +1249,41 @@ void TinyHeap::do_idle_reclaim() {
       drain_pending_os_returns();
     }
 
-    // Re-snapshot post-reclaim state so ServiceThread stays at 0 idle CPU until new allocation.
-    _idle_last_gc_count = total_collections();
-    _idle_last_young_alloc_bytes = _young_allocated_bytes.load_relaxed();
-    TinyRegion* cur_eden = _current_eden.load_acquire();
-    _idle_last_eden = cur_eden;
-    _idle_last_eden_top = (cur_eden != nullptr) ? cur_eden->top() : nullptr;
-    _idle_hysteresis_flushed = true;
-    _idle_reclaimed_since_alloc = true;
+    bool collect_skipped = false;
+    if (need_idle_gc) {
+      MutexLocker ml(Heap_lock);
+      if (CollectedHeap::is_shutting_down()) {
+        return;
+      }
+      uint post_gc_count = total_collections();
+      if (post_gc_count != gc_count_before) {
+        size_t archive_bytes = (size_t)_archive_region_count * _region_bytes;
+        size_t post_used = used();
+        size_t post_non_archive_used = (post_used > archive_bytes) ? (post_used - archive_bytes) : 0;
+        _idle_has_post_reclaim = true;
+        _idle_post_reclaim_gc_count = post_gc_count;
+        _idle_post_reclaim_used = post_non_archive_used;
+      } else {
+        collect_skipped = true;
+      }
+    }
+
+    if (!gc_locker_active && !collect_skipped) {
+      // Re-snapshot post-reclaim state so ServiceThread stays at 0 idle CPU until new allocation.
+      _idle_last_gc_count = total_collections();
+      _idle_last_young_alloc_bytes = _young_allocated_bytes.load_relaxed();
+      TinyRegion* cur_eden = _current_eden.load_acquire();
+      _idle_last_eden = cur_eden;
+      _idle_last_eden_top = (cur_eden != nullptr) ? cur_eden->top() : nullptr;
+      _idle_hysteresis_flushed = true;
+      _idle_reclaimed_since_alloc = true;
+    } else {
+      // GCLocker prevented Step B collection: leave _idle_reclaimed_since_alloc false so it
+      // retries once GCLocker exits, while backing off slightly to avoid ServiceThread spinning.
+      jlong retry_delay_ns = MIN2(interval_ns, (jlong)(100 * 1000000LL));
+      _idle_last_activity_ns = (now_ns > interval_ns) ? (now_ns - interval_ns + retry_delay_ns) : now_ns;
+      _idle_hysteresis_flushed = true;
+    }
   }
 }
 
