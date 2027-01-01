@@ -89,3 +89,42 @@ LinyGC is wired as an optional OpenJDK JVM feature (`linygc`) controlled via `--
 - **`TestGCOld` & `TestGCBasher`:** Passed in parallel and serial Major GC modes with exact checksums; parallel 4-worker Major GC reduced `Pause Old (Liny Mixed)` pauses by `2.0×–4.6×` (`176 ms -> 87 ms` on `TestGCOld`, `1,151 ms -> 250 ms` on `TestGCBasher` on `fastdebug`).
 - **VirtualThread + Multi-Thread Stress (`-Xmx64m -XX:+VerifyAfterGC`):** Passed with 200 parked VirtualThreads (`StackChunk` oops/nmethods), 4 concurrent allocator threads churning small/humongous/reference objects, both standard and `-XX:+UseCompactObjectHeaders`.
 
+---
+
+## 6. Release Benchmark Comparison (`LinyGC` vs `TinyGC`, `LeanGC`, `G1GC`, `SerialGC`)
+
+Measured on the exact same OpenJDK 29 `release` image (`c52c4f885` base, CDS archives dumped per JVM) on Linux x86_64 (4 vCPUs, 15 GiB RAM), interleaved across all five collectors with each collector's default ergonomics (no `-Xmx` set):
+
+| Workload | Metric | **LinyGC** | TinyGC | LeanGC | G1GC | SerialGC |
+|---|---|---:|---:|---:|---:|---:|
+| **HelloCold** (7 reps) | Wall / End RSS | **122.0 ms** / **40.4 M** (0 GC) | 122.2 ms / 41.6 M (0 GC) | 128.1 ms / 41.3 M (2Y) | 131.0 ms / 41.7 M (0 GC) | 124.2 ms / 39.6 M (0 GC) |
+| **javac** (57 DuckDBJ files) | Wall / Peak HWM | **4,464 ms** / **206.4 M** | 4,581 ms / 210.5 M | 4,921 ms / 171.3 M | 4,400 ms / 273.4 M | 4,239 ms / 351.3 M |
+| | Old GC max / Total GC | **22.3 ms** / 245 ms | 35.7 ms / 257 ms | 50.6 ms / 456 ms | 0 ms / 127 ms | 19.9 ms / 53 ms |
+| **TestGCOld 16M** | Wall / Peak HWM | **1,681 ms** / **142.9 M** | 1,727 ms / 145.0 M | 3,420 ms / 81.2 M | 2,264 ms / 1,112.0 M | 2,609 ms / 1,363.5 M |
+| | Old GC max / Total GC | **19.9 ms** / 492 ms (97Y/2O) | 26.1 ms / 473 ms (96Y/2O) | 51.8 ms / 2,261 ms (712Y/41O) | 4.2 ms / 131 ms (19Y/4O) | 83.4 ms / 744 ms (289Y/3O) |
+| **TestGCOld 64M** | Wall / Peak HWM | **3,809 ms** / **235.8 M** | 3,728 ms / 237.2 M | 4,380 ms / 148.7 M | 5,080 ms / 2,132.2 M | 4,400 ms / 1,419.5 M |
+| | Old GC max / Old total | **114.0 ms** / **186 ms** (4O) | 157.4 ms / 256 ms (4O) | 148.2 ms / 2,416 ms (23O) | 13.0 ms / 25 ms (4O) | 317.0 ms / 816 ms (4O) |
+| **LargeGraphChurn** (~120M live) | Wall / Peak HWM | **857 ms** / **267.6 M** | 901 ms / 269.6 M | 1,335 ms / 188.0 M | 528 ms / 331.6 M | 421 ms / 299.2 M |
+| | Old GC max / Old total | **88.0 ms** / **148 ms** (4O) | 129.2 ms / 198 ms (4O) | 141.8 ms / 806 ms (10O) | 27.9 ms / 53 ms (5O) | 15.3 ms / 15 ms (1O) |
+| **HumongousStream** (256K–2M) | Wall / Peak HWM | **598 ms** / **131.9 M** | 555 ms / 132.7 M | 463 ms / 95.1 M | 1,033 ms / 686.0 M | 1,525 ms / 1,360.6 M |
+| | End RSS / Total GC | **101.3 M** / 56 ms (58Y/2O) | 101.8 M / 51 ms (57Y/2O) | 90.7 M / 134 ms (202Y/13O) | 682.0 M / 57 ms (14Y/6O) | 104.4 M / 184 ms (9Y/2O) |
+| **TrueIdleShrink** (200M->2M, 3.5s idle) | Peak HWM -> **End RSS** | 300.8 M -> **45.0 M** | 302.6 M -> 250.5 M | 247.1 M -> 47.6 M | 325.5 M -> 321.0 M | 250.9 M -> 245.4 M |
+| **SteadyOldCache** (100M live + 3.2s) | Peak HWM -> **End RSS** | 222.3 M -> **146.3 M** | 226.5 M -> 222.5 M | 154.2 M -> 150.5 M | 285.5 M -> 280.0 M | 304.7 M -> 299.5 M |
+| **ClassUnloadChurn** (500 loaders) | Unloaded / **End RSS** | **500/500** / **50.0 M** | 0/500 / 71.7 M | 500/500 / 51.1 M | 500/500 / 80.8 M | 500/500 / 54.2 M |
+| | Old GC max | **6.8 ms** | 18.1 ms | 7.6 ms | 14.6 ms | 14.8 ms |
+| **PhaseDropCache** (200M->8M + 80M/s) | Peak HWM -> End RSS | 354.5 M -> 349.2 M | 351.7 M -> 347.9 M | 253.2 M -> **56.2 M** | 375.1 M -> 370.7 M | 417.3 M -> 412.5 M |
+| **FullCompact** (257M->129M `System.gc`) | 1st Pause / Committed | **256.7 ms** / **131 M** | 339.3 ms / 257 M | 228.0 ms / 162 M | 175.7 ms / 432 M | 373.0 ms / 1,312 M |
+
+### Key Takeaways & Honest Trade-offs
+
+- **Where LinyGC clearly improves over TinyGC:**
+  - **Parallel Major/Full GC pauses:** `24%–37%` lower max Old/Full pauses across `javac` (`22.3 vs 35.7 ms`), `TestGCOld 64M` (`114.0 vs 157.4 ms`), `LargeGraphChurn` (`88.0 vs 129.2 ms`), `FullCompact` (`256.7 vs 339.3 ms`, immediately returning `126 MiB` in one GC), and `ClassUnloadChurn` (`6.8 vs 18.1 ms`).
+  - **True-idle memory return:** Automatically shrinks `300.8 M -> 45.0 M` End RSS during 0-allocation idleness (`5.6×` lower than TinyGC's stuck `250.5 M` and `7.1×` lower than G1's `321.0 M`), and shrinks `SteadyOldCache` to `146.3 M` (`76 MiB` below TinyGC).
+  - **Zero classloader leaks:** Unloads `500/500` dynamic classes with `50.0 M` End RSS (lowest of all five collectors), whereas TinyGC unloads `0/500` and leaks `+21.7 MiB`.
+- **Where LinyGC clearly improves over LeanGC:**
+  - **Throughput & GC overhead:** `2.03×` faster on `TestGCOld 16M` (`4.6×` less GC time), `56%` faster on `LargeGraphChurn` (`5.5×` less Old GC time), `15%` faster on `TestGCOld 64M` (`13×` less Old GC time), `9.3%` faster on `javac`, and faster cold start (`122.0 vs 128.1 ms`, `0` vs `2` startup GCs).
+  - **Memory vs G1GC / SerialGC:** Beats G1 and Serial in wall time on `TestGCOld 16M/64M` and `HumongousStream` while using **`5.2×–10.3×` less peak RAM** (`132–236 M` vs `686–2,132 M`), and matches `javac` wall time within `1.5%` of G1 at `25%` less RAM.
+- **Remaining trade-offs / future opportunities:**
+  - **Lower absolute HWM ceiling vs LeanGC:** LeanGC's tight contiguous heap still achieves `20%–40%` lower peak HWM on allocation-heavy workloads (`81 M` vs `143 M` on `TestGCOld 16M`) at the cost of `2×–13×` more Old GC time.
+  - **Active post-drop shrink (`PhaseDropCache`):** During continuous light ephemeral traffic (`80 MB/s`) with zero Old promotion, Young GCs reset LinyGC's idle timer and Old never crosses `_old_gc_trigger_bytes`, leaving dropped Old garbage (`349 M`) until a quiet window or Old growth; LeanGC shrinks to `56 M` here.
+  - **Young GC & dense-prefix compaction:** On `LargeGraphChurn`, parallel Major GC cut Old pauses to `88 ms`, leaving single-threaded Young copying (`121 ms` on a huge initial promotion burst) as the dominant max pause. Parallelizing Young GC and skipping already-dense Old regions during explicit `System.gc()` are the highest-leverage next steps.
