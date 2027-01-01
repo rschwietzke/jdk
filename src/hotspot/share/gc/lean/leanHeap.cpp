@@ -51,6 +51,7 @@
 #include "oops/access.inline.hpp"
 #include "oops/compressedOops.inline.hpp"
 #include "oops/oop.inline.hpp"
+#include "runtime/atomicAccess.hpp"
 #include "runtime/globals_extension.hpp"
 #include "runtime/init.hpp"
 #include "runtime/java.hpp"
@@ -304,7 +305,11 @@ protected:
         if (should_terminate()) {
           break;
         }
-        ml.wait(500);
+        uint interval_ms = AtomicAccess::load(&LeanPeriodicFullGCIntervalMs);
+        jlong wait_ms = (interval_ms > 0)
+                        ? clamp((jlong)interval_ms / 4, (jlong)100, (jlong)500)
+                        : (jlong)500;
+        ml.wait(wait_ms);
       }
       if (should_terminate()) {
         break;
@@ -367,7 +372,13 @@ LeanHeap::LeanHeap() :
   _minor_gcs_since_full_gc(0),
   _commit_granularity(64 * K),
   _old_gc_threshold(1 * M),
-  _old_used_at_periodic_check(0) {
+  _old_used_at_periodic_check(0),
+  _last_gc_end_ns(0),
+  _minor_gc_time_ns_since_full(0),
+  _gc_cpu_debt_ns(0),
+  _gc_cpu_ewma(0.0),
+  _adaptive_headroom_mult(1.0),
+  _last_seen_soft_max_heap_size(0) {
   GCLocker::initialize();
 }
 
@@ -477,8 +488,11 @@ jint LeanHeap::initialize() {
   _last_minor_gc_time_ns = now_ns;
   _last_periodic_check_ns = now_ns;
   _last_native_trim_ns = now_ns;
+  _last_gc_end_ns = now_ns;
   _last_gc_activity_ns.store_relaxed(now_ns);
-  _old_gc_threshold = MAX2(_old_vs.committed_size(), compute_desired_old_bytes(0, 0));
+  _last_seen_soft_max_heap_size.store_relaxed(AtomicAccess::load(&SoftMaxHeapSize));
+  _old_gc_threshold = MAX2(_old_vs.committed_size(),
+                           compute_desired_old_bytes(0, 0, true /* snap_to_base */));
   _old_used_at_periodic_check = 0;
 
   if (LeanParallelFullGC) {
@@ -500,6 +514,10 @@ jint LeanHeap::initialize() {
   }
 
   GCInitLogger::print();
+  log_info(gc, init)("LeanGC Policy: Headroom=%u%%, GCTimeRatio=%u, MaxGCCPU=%u%%, "
+                     "MaxAdaptiveHeadroom=%zuM, SoftMaxHeapSize=%zuM",
+                     LeanHeadroomPercent, GCTimeRatio, LeanMaxGCCPUPercent,
+                     LeanMaxAdaptiveHeadroomSize / M, SoftMaxHeapSize / M);
   FullGCForwarding::initialize(_reserved);
 
   return JNI_OK;
@@ -696,29 +714,202 @@ void LeanHeap::ensure_old_capacity_for_compaction(size_t live_words) {
   }
 }
 
-size_t LeanHeap::compute_desired_old_bytes(size_t old_live_bytes, size_t extra_needed_bytes) const {
-  size_t min_hr = LeanMinHeadroomSize;
-  size_t max_hr = MAX2(min_hr, (size_t)LeanMaxHeadroomSize);
-  size_t headroom = (old_live_bytes * LeanHeadroomPercent) / 100;
-  headroom = clamp(headroom, min_hr, max_hr);
-  headroom = MAX2(headroom, _eden_space->capacity());
+static inline size_t lean_saturating_sub(size_t a, size_t b) {
+  return (a > b) ? (a - b) : 0;
+}
 
-  physical_memory_size_type avail = 0;
-  if (os::available_memory(avail) && avail < 64 * M) {
-    headroom = 0;
+static inline size_t lean_saturating_add(size_t a, size_t b) {
+  return (a > max_uintx - b) ? max_uintx : (a + b);
+}
+
+void LeanHeap::update_gc_cpu_bucket(jlong gc_start_ns, jlong gc_end_ns) {
+  const jlong gc_ns = MAX2((jlong)0, gc_end_ns - gc_start_ns);
+  const jlong mut_ns = (_last_gc_end_ns > 0 && gc_start_ns > _last_gc_end_ns)
+                       ? (gc_start_ns - _last_gc_end_ns) : 0;
+
+  // Recompute credit ratio from live MANAGEABLE LeanMaxGCCPUPercent (range 10..95).
+  // Equilibrium when credit == debit:
+  //   mut_ns * (max_pct / (100 - max_pct)) == gc_ns
+  //   <=> gc_ns / (gc_ns + mut_ns) == max_pct / 100.
+  const uint max_pct = clamp(AtomicAccess::load(&LeanMaxGCCPUPercent), 10u, 95u);
+  const double credit_ratio = (double)max_pct / (double)(100u - max_pct);
+  const double credit_d = (double)mut_ns * credit_ratio;
+
+  // Compute in double to prevent signed 64-bit overflow on very long pauses/idle intervals.
+  double debt_d = (double)_gc_cpu_debt_ns + (double)gc_ns - credit_d;
+  if (debt_d <= 0.0) {
+    _gc_cpu_debt_ns = 0;
+  } else if (debt_d >= (double)GcCpuBucketMaxNs) {
+    _gc_cpu_debt_ns = GcCpuBucketMaxNs;
+  } else {
+    _gc_cpu_debt_ns = (jlong)debt_d;
+  }
+  _last_gc_end_ns = gc_end_ns;
+}
+
+void LeanHeap::record_minor_gc_timing(jlong gc_start_ns, jlong gc_end_ns) {
+  const jlong gc_ns = MAX2((jlong)0, gc_end_ns - gc_start_ns);
+  _minor_gc_time_ns_since_full += gc_ns;
+  update_gc_cpu_bucket(gc_start_ns, gc_end_ns);
+}
+
+void LeanHeap::record_full_gc_timing(jlong gc_start_ns,
+                                     jlong gc_end_ns,
+                                     bool is_idle,
+                                     bool is_explicit) {
+  const jlong full_gc_ns = MAX2((jlong)0, gc_end_ns - gc_start_ns);
+  if (is_idle) {
+    _gc_cpu_ewma = 0.0;
+    _gc_cpu_debt_ns = 0;
+    _minor_gc_time_ns_since_full = 0;
+    _last_gc_end_ns = gc_end_ns;
+    return;
   }
 
-  size_t max_old = _old_reserved.byte_size();
-  size_t target = align_commit(old_live_bytes + extra_needed_bytes + headroom);
-  size_t floor_sz = MIN2(align_commit(MAX2(old_live_bytes + extra_needed_bytes, _commit_granularity)), max_old);
+  if (is_explicit) {
+    // Explicit System.gc() / jcmd GC.run: apply mutator credit earned before this
+    // call without debiting user-forced GC pause time into the thrash guard.
+    update_gc_cpu_bucket(gc_start_ns, gc_start_ns);
+    _minor_gc_time_ns_since_full = 0;
+    _last_gc_end_ns = gc_end_ns;
+    return;
+  }
+
+  update_gc_cpu_bucket(gc_start_ns, gc_end_ns);
+
+  const jlong cycle_gc_ns = _minor_gc_time_ns_since_full + full_gc_ns;
+  jlong cycle_wall_ns = (_last_full_gc_time_ns > 0 && gc_end_ns > _last_full_gc_time_ns)
+                        ? (gc_end_ns - _last_full_gc_time_ns)
+                        : cycle_gc_ns;
+  cycle_wall_ns = MAX2(cycle_wall_ns, cycle_gc_ns);
+  const double gc_frac = (cycle_wall_ns > 0)
+                         ? clamp((double)cycle_gc_ns / (double)cycle_wall_ns, 0.0, 1.0)
+                         : 0.0;
+  _gc_cpu_ewma = 0.5 * _gc_cpu_ewma + 0.5 * gc_frac;
+  _minor_gc_time_ns_since_full = 0;
+}
+
+bool LeanHeap::is_thrash_guard_active() const {
+  const uint max_pct = clamp(AtomicAccess::load(&LeanMaxGCCPUPercent), 10u, 95u);
+  const double max_frac = (double)max_pct / 100.0;
+  return (_gc_cpu_ewma >= max_frac) || (_gc_cpu_debt_ns >= GcCpuBucketMaxNs);
+}
+
+void LeanHeap::update_adaptive_headroom_mult(bool snap_to_base) {
+  if (snap_to_base) {
+    _adaptive_headroom_mult = 1.0;
+    return;
+  }
+
+  // Standard HotSpot GCTimeRatio semantics: target GC time fraction = 1 / (1 + GCTimeRatio).
+  // LeanArguments::initialize() sets ergonomic default GCTimeRatio = 9 (10% GC CPU target).
+  // GCTimeRatio == 0 => target_gc_frac == 1.0 (never expands adaptive headroom).
+  const double target_gc_frac = 1.0 / (1.0 + (double)GCTimeRatio);
+  constexpr double MaxAdaptiveMult = 5.0;
+
+  if (_gc_cpu_ewma > target_gc_frac) {
+    const double ratio = _gc_cpu_ewma / target_gc_frac;
+    const double step = clamp(ratio, 1.25, 2.0);
+    _adaptive_headroom_mult = MIN2(_adaptive_headroom_mult * step, MaxAdaptiveMult);
+  } else if (_gc_cpu_ewma < target_gc_frac * 0.5) {
+    _adaptive_headroom_mult = MAX2(1.0, (1.0 + _adaptive_headroom_mult) * 0.5);
+  }
+}
+
+size_t LeanHeap::compute_desired_old_bytes(size_t old_live_bytes,
+                                           size_t extra_needed_bytes,
+                                           bool snap_to_base) const {
+  const size_t min_hr   = AtomicAccess::load(&LeanMinHeadroomSize);
+  const size_t max_hr   = MAX2(min_hr, AtomicAccess::load(&LeanMaxHeadroomSize));
+  const uint   hr_pct   = clamp(AtomicAccess::load(&LeanHeadroomPercent), 1u, 100u);
+  const size_t eden_cap = _eden_space->capacity();
+  const size_t max_old  = _old_reserved.byte_size();
+
+  // Step 1: Base headroom (overflow-safe percentage, clamped to [min_hr, max_hr], >= eden).
+  const size_t base_pct_hr = (old_live_bytes / 100) * hr_pct +
+                             ((old_live_bytes % 100) * hr_pct) / 100;
+  size_t base_hr = clamp(base_pct_hr, min_hr, max_hr);
+  base_hr = MAX2(base_hr, eden_cap);
+
+  // Step 2: Adaptive headroom for GCTimeRatio (skipped when snap_to_base is true).
+  size_t headroom = base_hr;
+  if (!snap_to_base && _adaptive_headroom_mult > 1.0) {
+    // Ensure base_hr <= max_adaptive_hr even if eden_cap > LeanMaxAdaptiveHeadroomSize.
+    const size_t max_adaptive_hr = MAX2(base_hr, MAX2(max_hr, AtomicAccess::load(&LeanMaxAdaptiveHeadroomSize)));
+    const double scaled_d = (double)old_live_bytes * ((double)hr_pct / 100.0) * _adaptive_headroom_mult;
+    const size_t adaptive_hr = (scaled_d >= (double)max_adaptive_hr)
+                               ? max_adaptive_hr
+                               : (size_t)scaled_d;
+    headroom = clamp(adaptive_hr, base_hr, max_adaptive_hr);
+  }
+
+  // Step 3: OS available-memory smooth pressure ramp & SoftMaxHeapSize (GOMEMLIMIT) ceiling.
+  physical_memory_size_type avail = 0;
+  if (os::available_memory(avail)) {
+    if (avail >= 128 * M) {
+      // Plentiful RAM: cap adaptive expansion above base_hr to 25% of free RAM.
+      if (headroom > base_hr) {
+        const size_t avail_cap = (size_t)(avail / 4);
+        headroom = MIN2(headroom, MAX2(base_hr, avail_cap));
+      }
+    } else if (avail >= 64 * M) {
+      // Smooth pressure ramp [64 MiB, 128 MiB): disallow adaptive expansion and
+      // linearly taper base_hr down toward min_hr as avail approaches 64 MiB.
+      const size_t clamped_base = MIN2(headroom, base_hr);
+      if (clamped_base > min_hr) {
+        const size_t span = clamped_base - min_hr;
+        const size_t frac_num = (size_t)(avail - 64 * M);
+        headroom = min_hr + (size_t)(((double)span * (double)frac_num) / (double)(64 * M));
+      } else {
+        headroom = clamped_base;
+      }
+    } else {
+      // Memory-pressure zone (< 64 MiB): smooth taper from min_hr at 64 MiB to 0 at <= 32 MiB
+      // (eliminates the previous binary cliff at 64 MiB).
+      if (avail <= 32 * M) {
+        headroom = 0;
+      } else {
+        const size_t frac_num = (size_t)(avail - 32 * M);
+        headroom = (size_t)(((double)min_hr * (double)frac_num) / (double)(32 * M));
+      }
+    }
+  }
+
+  const size_t soft_max = AtomicAccess::load(&SoftMaxHeapSize);
+  if (soft_max > 0) {
+    // Saturating subtraction prevents unsigned underflow when soft_max < nursery_capacity()
+    // or when live + extra exceeds soft_old_ceiling.
+    size_t soft_old_ceiling = MIN2(max_old, lean_saturating_sub(soft_max, nursery_capacity()));
+    soft_old_ceiling = align_down(soft_old_ceiling, _commit_granularity);
+    const size_t used_base = lean_saturating_add(old_live_bytes, extra_needed_bytes);
+    const size_t max_hr_under_soft = lean_saturating_sub(soft_old_ceiling, used_base);
+    headroom = MIN2(headroom, max_hr_under_soft);
+  }
+
+  // Step 4: ~50% GC CPU thrash guard (overrides OS <64M clamping and SoftMaxHeapSize,
+  // NEVER overrides hard -Xmx / _old_reserved.byte_size()).
+  if (is_thrash_guard_active() && !snap_to_base) {
+    const size_t thrash_floor = MAX2(min_hr, MAX2(eden_cap, MIN2(old_live_bytes / 10, (size_t)(16 * M))));
+    headroom = MAX2(headroom, thrash_floor);
+  }
+
+  // Step 5: Align and clamp strictly to [floor_sz, max_old].
+  const size_t required = lean_saturating_add(old_live_bytes, extra_needed_bytes);
+  const size_t floor_sz = (required >= max_old)
+                          ? max_old
+                          : MIN2(align_commit(MAX2(required, _commit_granularity)), max_old);
+  const size_t raw_target = lean_saturating_add(required, headroom);
+  const size_t target = (raw_target >= max_old) ? max_old : align_commit(raw_target);
   return clamp(target, floor_sz, max_old);
 }
 
-void LeanHeap::resize_after_full_gc(size_t extra_needed_bytes) {
+void LeanHeap::resize_after_full_gc(size_t extra_needed_bytes, bool snap_to_base) {
   size_t live_bytes = _old_space->used();
   reset_eden_after_full_gc(live_bytes);
 
-  size_t target_old = compute_desired_old_bytes(live_bytes, extra_needed_bytes);
+  update_adaptive_headroom_mult(snap_to_base);
+
+  size_t target_old = compute_desired_old_bytes(live_bytes, extra_needed_bytes, snap_to_base);
   size_t cur_old = _old_vs.committed_size();
   if (target_old < cur_old) {
     shrink_old_to(target_old);
@@ -726,6 +917,7 @@ void LeanHeap::resize_after_full_gc(size_t extra_needed_bytes) {
     expand_old_to(target_old);
   }
   _old_gc_threshold = _old_vs.committed_size();
+  _last_seen_soft_max_heap_size.store_relaxed(AtomicAccess::load(&SoftMaxHeapSize));
   _last_periodic_check_ns = os::javaTimeNanos();
   _old_used_at_periodic_check = live_bytes;
 }
@@ -782,7 +974,8 @@ HeapWord* LeanHeap::expand_and_allocate_during_init(size_t word_size, bool is_tl
   if (!is_tlab) {
     HeapWord* res = allocate_in_old_locked(word_size, true /* allow_expand */);
     if (res != nullptr) {
-      _old_gc_threshold = MAX2(_old_gc_threshold, compute_desired_old_bytes(_old_space->used(), 0));
+      _old_gc_threshold = MAX2(_old_gc_threshold,
+                               compute_desired_old_bytes(_old_space->used(), 0, true /* snap_to_base */));
     }
     return res;
   }
@@ -880,7 +1073,10 @@ void LeanHeap::gc_epilogue() {
   MetaspaceCounters::update_performance_counters();
 }
 
-bool LeanHeap::should_do_minor_gc(size_t word_size, bool is_tlab) {
+bool LeanHeap::should_do_minor_gc(size_t word_size, bool is_tlab, bool* out_is_periodic) {
+  if (out_is_periodic != nullptr) {
+    *out_is_periodic = false;
+  }
   if (_eden_space->is_empty() && _from_space->is_empty()) {
     return false;
   }
@@ -898,20 +1094,42 @@ bool LeanHeap::should_do_minor_gc(size_t word_size, bool is_tlab) {
   if (_old_space->free() + _old_vs.uncommitted_size() < nursery_used()) {
     return false;
   }
+  // Dynamic SoftMaxHeapSize check: if SoftMaxHeapSize was newly set or lowered
+  // at runtime below current committed capacity, escalate once to Full GC to shrink.
+  const size_t soft_max = AtomicAccess::load(&SoftMaxHeapSize);
+  const size_t prev_soft_max = _last_seen_soft_max_heap_size.load_relaxed();
+  if (soft_max > 0 && soft_max != prev_soft_max) {
+    if (capacity() > soft_max) {
+      if (out_is_periodic != nullptr) {
+        *out_is_periodic = true; // snap adaptive headroom back toward new soft ceiling
+      }
+      return false;
+    }
+    _last_seen_soft_max_heap_size.store_relaxed(soft_max);
+  } else if (soft_max == 0 && prev_soft_max != 0) {
+    _last_seen_soft_max_heap_size.store_relaxed(0);
+  }
+
   // Periodic Full GC check: if old_used barely grew over the last interval,
   // reclaim any dropped spikes regardless of configured LeanHeadroomPercent.
-  if (LeanPeriodicFullGCIntervalMs > 0 &&
+  // Suppressed while GC CPU thrash guard is active.
+  const uint periodic_ms = AtomicAccess::load(&LeanPeriodicFullGCIntervalMs);
+  if (periodic_ms > 0 &&
+      !is_thrash_guard_active() &&
       _old_space->used() > 4 * M &&
       _minor_gcs_since_full_gc >= 1) {
     jlong now_ns = os::javaTimeNanos();
     jlong elapsed_ms = (now_ns - _last_periodic_check_ns) / NANOSECS_PER_MILLISEC;
-    if (elapsed_ms >= (jlong)LeanPeriodicFullGCIntervalMs) {
+    if (elapsed_ms >= (jlong)periodic_ms) {
       size_t cur_old = _old_space->used();
       size_t recent_promoted = (cur_old > _old_used_at_periodic_check)
                                ? (cur_old - _old_used_at_periodic_check) : 0;
       _last_periodic_check_ns = now_ns;
       _old_used_at_periodic_check = cur_old;
       if (recent_promoted <= MAX2((size_t)(256 * K), cur_old / 100)) {
+        if (out_is_periodic != nullptr) {
+          *out_is_periodic = true;
+        }
         return false;
       }
     }
@@ -923,6 +1141,7 @@ void LeanHeap::do_minor_collection(bool clear_soft_refs) {
   IsSTWGCActiveMark gc_active_mark;
   SvcGCMarker sgcm(SvcGCMarker::MINOR);
   GCIdMark gc_id_mark;
+  jlong gc_start_ns = os::javaTimeNanos();
   size_t used_before = used();
   const MetaspaceCombinedStats prev_meta_stats = MetaspaceUtils::get_combined_statistics();
   GCTraceTime(Info, gc) t("Pause Young (Lean)", nullptr, gc_cause(), true);
@@ -988,6 +1207,7 @@ void LeanHeap::do_minor_collection(bool clear_soft_refs) {
 
   _minor_gcs_since_full_gc++;
   jlong now_ns = os::javaTimeNanos();
+  record_minor_gc_timing(gc_start_ns, now_ns);
   adapt_eden_after_minor_gc(now_ns);
   _last_minor_gc_time_ns = now_ns;
   _last_gc_activity_ns.store_relaxed(now_ns);
@@ -1004,10 +1224,12 @@ void LeanHeap::do_minor_collection(bool clear_soft_refs) {
 void LeanHeap::do_full_collection_internal(bool clear_all_soft_refs,
                                            bool force_full_compact,
                                            size_t extra_needed_bytes,
-                                           bool is_idle) {
+                                           bool is_idle,
+                                           bool is_periodic) {
   IsSTWGCActiveMark gc_active_mark;
   SvcGCMarker sgcm(SvcGCMarker::FULL);
   GCIdMark gc_id_mark;
+  jlong gc_start_ns = os::javaTimeNanos();
   size_t used_before = used();
   size_t cap_before  = capacity();
   const MetaspaceCombinedStats prev_meta_stats = MetaspaceUtils::get_combined_statistics();
@@ -1034,13 +1256,22 @@ void LeanHeap::do_full_collection_internal(bool clear_all_soft_refs,
   CodeCache::arm_all_nmethods();
   COMPILER2_PRESENT(DerivedPointerTable::update_pointers());
 
-  // Immediately shrink/uncommit old & eden down to live + tight headroom.
-  resize_after_full_gc(extra_needed_bytes);
+  // Update GC CPU accounting BEFORE resizing so adaptive headroom & thrash guard
+  // react immediately to this Full GC cycle.
+  jlong gc_end_ns = os::javaTimeNanos();
+  const bool is_explicit = GCCause::is_user_requested_gc(_gc_cause);
+  const bool snap_to_base = is_idle || is_periodic || is_explicit ||
+                            (_gc_cause == GCCause::_lean_periodic_collection);
+  record_full_gc_timing(gc_start_ns, gc_end_ns, is_idle, is_explicit);
+
+  // Immediately shrink/uncommit (or expand adaptively) old & eden.
+  resize_after_full_gc(extra_needed_bytes, snap_to_base);
   MetaspaceGC::compute_new_size();
 
   jlong now_ns = os::javaTimeNanos();
   _last_full_gc_time_ns = now_ns;
   _last_minor_gc_time_ns = now_ns;
+  _last_gc_end_ns = now_ns;
   _last_gc_activity_ns.store_relaxed(now_ns);
   _idle_gc_done.store_relaxed(is_idle);
   if (is_idle || capacity() < cap_before) {
@@ -1050,6 +1281,13 @@ void LeanHeap::do_full_collection_internal(bool clear_all_soft_refs,
 
   log_info(gc, heap)("Lean Full: %zuM(%zuM)->%zuM(%zuM)",
                      used_before / M, cap_before / M, used() / M, capacity() / M);
+  log_debug(gc, ergo)("LeanGC sizing: live=%zuK old_cap=%zuK soft_max=%zuK "
+                      "gc_cpu=%.1f%% mult=%.2fx thrash=%s snap=%s",
+                      old_used() / K, old_capacity() / K,
+                      AtomicAccess::load(&SoftMaxHeapSize) / K,
+                      _gc_cpu_ewma * 100.0, _adaptive_headroom_mult,
+                      is_thrash_guard_active() ? "on" : "off",
+                      snap_to_base ? "yes" : "no");
   MetaspaceUtils::print_metaspace_change(prev_meta_stats);
   MemoryService::track_memory_usage();
   gc_epilogue();
@@ -1069,18 +1307,26 @@ void LeanHeap::service_tick() {
   }
 
   jlong now_ns = os::javaTimeNanos();
-  uint interval_ms = LeanPeriodicFullGCIntervalMs;
+  uint interval_ms = AtomicAccess::load(&LeanPeriodicFullGCIntervalMs);
+  const size_t soft_max = AtomicAccess::load(&SoftMaxHeapSize);
+  if (soft_max > 0 && soft_max != _last_seen_soft_max_heap_size.load_relaxed()) {
+    MutexLocker ml(Heap_lock);
+    if (!CollectedHeap::is_shutting_down() && capacity() > soft_max) {
+      _idle_gc_done.store_relaxed(false);
+    }
+  }
 
-  // 1. True-idle Full GC: if no GC has happened for max(2s, 2 * interval),
+  // 1. True-idle Full GC: if no GC has happened for max(200ms, interval),
   // compact and uncommit once so completely idle JVMs return memory to the OS.
   if (interval_ms > 0 && !_idle_gc_done.load_relaxed()) {
-    jlong idle_delay_ms = MAX2((jlong)2000, (jlong)interval_ms * 2);
+    jlong idle_delay_ms = MAX2((jlong)200, (jlong)interval_ms);
     jlong last_ns = _last_gc_activity_ns.load_relaxed();
     jlong elapsed_ms = (now_ns - last_ns) / NANOSECS_PER_MILLISEC;
     if (elapsed_ms >= idle_delay_ms) {
       uint gc_count_before;
       size_t cur_old;
       size_t cur_young;
+      size_t cur_cap;
       {
         MutexLocker ml(Heap_lock);
         if (CollectedHeap::is_shutting_down()) {
@@ -1089,8 +1335,9 @@ void LeanHeap::service_tick() {
         gc_count_before = total_collections();
         cur_old = _old_space->used();
         cur_young = nursery_used();
+        cur_cap = capacity();
       }
-      if (cur_old > 2 * M || cur_young > 1 * M) {
+      if (cur_old > 2 * M || cur_young > 1 * M || (soft_max > 0 && cur_cap > soft_max)) {
         VM_LeanIdleCollect op(gc_count_before);
         VMThread::execute(&op);
         if (op.executed()) {
@@ -1139,7 +1386,8 @@ HeapWord* LeanHeap::satisfy_failed_allocation(size_t word_size, bool is_tlab) {
   bool clear_soft = GCCause::should_clear_all_soft_refs(_gc_cause);
   size_t req_bytes = word_size * HeapWordSize;
 
-  if (should_do_minor_gc(word_size, is_tlab)) {
+  bool is_periodic = false;
+  if (should_do_minor_gc(word_size, is_tlab, &is_periodic)) {
     do_minor_collection(clear_soft);
     HeapWord* res = _eden_space->allocate(word_size);
     if (res == nullptr && !is_tlab && req_bytes <= humongous_threshold_bytes()) {
@@ -1154,7 +1402,8 @@ HeapWord* LeanHeap::satisfy_failed_allocation(size_t word_size, bool is_tlab) {
   }
 
   size_t extra_old = (!is_tlab && req_bytes > humongous_threshold_bytes()) ? req_bytes : 0;
-  do_full_collection_internal(clear_soft, false /* force_full_compact */, extra_old);
+  do_full_collection_internal(clear_soft, false /* force_full_compact */, extra_old,
+                              false /* is_idle */, is_periodic);
 
   HeapWord* res = nullptr;
   if (is_tlab || req_bytes <= humongous_threshold_bytes()) {
@@ -1186,16 +1435,18 @@ HeapWord* LeanHeap::satisfy_failed_allocation(size_t word_size, bool is_tlab) {
 
 void LeanHeap::collect_at_safepoint(bool full) {
   bool clear_soft = GCCause::should_clear_all_soft_refs(_gc_cause);
+  bool is_periodic = false;
   if (!full) {
     bool force_young = (_gc_cause == GCCause::_wb_young_gc) &&
                        _to_space->is_empty() &&
                        (_old_space->free() + _old_vs.uncommitted_size() >= nursery_used());
-    if (force_young || should_do_minor_gc(1, true)) {
+    if (force_young || should_do_minor_gc(1, true, &is_periodic)) {
       do_minor_collection(clear_soft);
       return;
     }
   }
-  do_full_collection_internal(clear_soft, true /* force_full_compact */, 0);
+  do_full_collection_internal(clear_soft, true /* force_full_compact */, 0,
+                              false /* is_idle */, is_periodic);
 }
 
 void LeanHeap::collect(GCCause::Cause cause) {
@@ -1388,7 +1639,8 @@ HeapWord* LeanHeap::allocate_loaded_archive_space(size_t word_size) {
   MutexLocker ml(Heap_lock);
   HeapWord* res = allocate_in_old_locked(word_size, true /* allow_expand */);
   if (res != nullptr) {
-    _old_gc_threshold = MAX2(_old_gc_threshold, compute_desired_old_bytes(_old_space->used(), 0));
+    _old_gc_threshold = MAX2(_old_gc_threshold,
+                             compute_desired_old_bytes(_old_space->used(), 0, true /* snap_to_base */));
   }
   return res;
 }

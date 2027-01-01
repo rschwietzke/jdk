@@ -91,12 +91,30 @@ private:
   size_t                _old_gc_threshold;
   size_t                _old_used_at_periodic_check;
 
+  // F8 (2C): GCTimeRatio / SoftMaxHeapSize / GC CPU thrash guard state
+  jlong                 _last_gc_end_ns;
+  jlong                 _minor_gc_time_ns_since_full;
+  jlong                 _gc_cpu_debt_ns;
+  double                _gc_cpu_ewma;
+  double                _adaptive_headroom_mult;
+  Atomic<size_t>        _last_seen_soft_max_heap_size;
+
+  static constexpr jlong GcCpuBucketMaxNs = 2 * NANOSECS_PER_SEC;
+
   size_t align_commit(size_t bytes) const;
   size_t humongous_threshold_bytes() const {
     return _eden_max_bytes / 2;
   }
   size_t compute_base_eden_bytes(size_t old_live_bytes) const;
-  size_t compute_desired_old_bytes(size_t old_live_bytes, size_t extra_needed_bytes) const;
+  size_t compute_desired_old_bytes(size_t old_live_bytes,
+                                   size_t extra_needed_bytes,
+                                   bool snap_to_base) const;
+  void update_gc_cpu_bucket(jlong gc_start_ns, jlong gc_end_ns);
+  void record_minor_gc_timing(jlong gc_start_ns, jlong gc_end_ns);
+  void record_full_gc_timing(jlong gc_start_ns, jlong gc_end_ns,
+                             bool is_idle, bool is_explicit);
+  void update_adaptive_headroom_mult(bool snap_to_base);
+  bool is_thrash_guard_active() const;
 
   bool resize_eden_to(size_t target_eden_bytes);
   void adapt_eden_after_minor_gc(jlong now_ns);
@@ -104,19 +122,20 @@ private:
 
   bool expand_old_to(size_t target_bytes);
   void shrink_old_to(size_t target_bytes);
-  void resize_after_full_gc(size_t extra_needed_bytes);
+  void resize_after_full_gc(size_t extra_needed_bytes, bool snap_to_base);
 
   HeapWord* allocate_in_old_locked(size_t word_size, bool allow_expand);
   HeapWord* mem_allocate_noexpand(size_t word_size, bool is_tlab, bool heap_lock_held);
   HeapWord* expand_and_allocate_during_init(size_t word_size, bool is_tlab);
   HeapWord* mem_allocate_work(size_t word_size, bool is_tlab);
 
-  bool should_do_minor_gc(size_t word_size, bool is_tlab);
+  bool should_do_minor_gc(size_t word_size, bool is_tlab, bool* out_is_periodic = nullptr);
   void do_minor_collection(bool clear_soft_refs);
   void do_full_collection_internal(bool clear_all_soft_refs,
                                    bool force_full_compact,
                                    size_t extra_needed_bytes,
-                                   bool is_idle = false);
+                                   bool is_idle = false,
+                                   bool is_periodic = false);
 
   void gc_prologue();
   void gc_epilogue();
@@ -150,6 +169,10 @@ public:
   size_t old_capacity() const     { return _old_space->capacity(); }
   size_t old_used() const         { return _old_space->used(); }
   size_t old_max_capacity() const { return _old_reserved.byte_size(); }
+
+  MemRegion reserved_region() const { return _reserved; }
+  HeapWord* mark_span_base() const  { return _reserved.start(); }
+  HeapWord* mark_span_end() const   { return _old_space->top(); }
 
   ContiguousSpace*      eden_space() const  { return _eden_space; }
   ContiguousSpace*      from_space() const  { return _from_space; }
