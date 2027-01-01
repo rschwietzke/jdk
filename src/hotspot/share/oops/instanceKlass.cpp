@@ -1076,7 +1076,20 @@ void InstanceKlass::initialize_with_aot_initialized_mirror(bool early_init, TRAP
 
 bool InstanceKlass::verify_code(TRAPS) {
   // 1) Verify the bytecodes
-  return Verifier::verify(this, should_verify_class(), THREAD);
+  bool ok = Verifier::verify(this, should_verify_class(), THREAD);
+#if !INCLUDE_JVMTI && !INCLUDE_JFR
+  if (ok && !HAS_PENDING_EXCEPTION && methods() != nullptr) {
+    ClassLoaderData* cld = class_loader_data();
+    for (int i = 0; i < methods()->length(); i++) {
+      ConstMethod* cm = methods()->at(i)->constMethod();
+      if (cm->stackmap_data() != nullptr && !cm->in_aot_cache()) {
+        MetadataFactory::free_array<u1>(cld, cm->stackmap_data());
+        cm->set_stackmap_data(nullptr);
+      }
+    }
+  }
+#endif
+  return ok;
 }
 
 static void load_classes_from_loadable_descriptors_attribute(InstanceKlass *ik, TRAPS) {

@@ -456,7 +456,7 @@ const int ObjectAlignmentInBytes = 8;
           "Number of ring buffer event logs")                               \
           range(1, NOT_LP64(1*K) LP64_ONLY(1*M))                            \
                                                                             \
-  product(bool, BytecodeVerificationRemote, true, DIAGNOSTIC,               \
+  product(bool, BytecodeVerificationRemote, false, DIAGNOSTIC,              \
           "Enable the Java bytecode verifier for remote classes")           \
                                                                             \
   product(bool, BytecodeVerificationLocal, false, DIAGNOSTIC,               \
@@ -1736,7 +1736,7 @@ const int ObjectAlignmentInBytes = 8;
                                                                             \
   /* flags for performance data collection */                               \
                                                                             \
-  product(bool, UsePerfData, true,                                          \
+  product(bool, UsePerfData, false,                                         \
           "Flag to disable jvmstat instrumentation for performance testing "\
           "and problem isolation purposes")                                 \
                                                                             \
@@ -1776,7 +1776,7 @@ const int ObjectAlignmentInBytes = 8;
   product(bool, ManagementServer, false,                                    \
           "Create JMX Management Server")                                   \
                                                                             \
-  product(bool, DisableAttachMechanism, false,                              \
+  product(bool, DisableAttachMechanism, true,                               \
           "Disable mechanism that allows tools to attach to this VM")       \
                                                                             \
   product(bool, StartAttachListener, false,                                 \

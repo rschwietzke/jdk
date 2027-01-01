@@ -405,7 +405,9 @@ AC_DEFUN([JVM_FEATURES_PREPARE_VARIANT],
   elif test "x$variant" = "xzero"; then
     JVM_FEATURES_VARIANT_FILTER="jfr link-time-opt opt-size"
   else
-    JVM_FEATURES_VARIANT_FILTER="link-time-opt opt-size"
+    JVM_FEATURES_VARIANT_FILTER="dtrace epsilongc jfr jni-check jvmti \
+        link-time-opt management parallelgc services shenandoahgc \
+        vm-structs zgc"
   fi
 ])
 

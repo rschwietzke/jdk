@@ -51,7 +51,6 @@ import java.util.NoSuchElementException;
 import java.util.Properties;
 import java.util.StringTokenizer;
 import java.util.jar.JarFile;
-import java.util.zip.CRC32;
 import java.util.jar.JarEntry;
 import java.util.jar.Manifest;
 import java.util.jar.Attributes;
@@ -685,7 +684,7 @@ public class URLClassPath {
                 if (!p.exists()) {
                     throw new FileNotFoundException(p.getPath());
                 }
-                return checkJar(new JarFile(new File(p.getPath()), true, ZipFile.OPEN_READ,
+                return checkJar(new JarFile(new File(p.getPath()), false, ZipFile.OPEN_READ,
                         JarFile.runtimeVersion()));
             }
             @SuppressWarnings("deprecation")
@@ -733,16 +732,6 @@ public class URLClassPath {
                     { return entry.getCodeSigners(); };
                 public Exception getDataError()
                     { return dataError; }
-                public byte[] getBytes() throws IOException {
-                    byte[] bytes = super.getBytes();
-                    CRC32 crc32 = new CRC32();
-                    crc32.update(bytes);
-                    if (crc32.getValue() != entry.getCrc()) {
-                        dataError = new IOException(
-                                "CRC error while extracting entry from JAR file");
-                    }
-                    return bytes;
-                }
             };
         }
 

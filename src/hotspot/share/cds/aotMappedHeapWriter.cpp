@@ -101,18 +101,10 @@ void AOTMappedHeapWriter::init() {
 
     G1GC_ONLY(guarantee(MIN_GC_REGION_ALIGNMENT <= G1HeapRegion::min_region_size_in_words() * HeapWordSize, "must be");)
 
-    if (CDSConfig::old_cds_flags_used()) {
-      // With the old CDS workflow, we can guatantee determninistic output: given
-      // the same classlist file, we can generate the same static CDS archive.
-      // To ensure determinism, we always use the same compressed oop encoding
-      // (zero-based, no shift). See set_requested_address_range().
-      _is_writing_deterministic_heap = true;
-    } else {
-      // Determninistic output is not supported by the new AOT workflow, so
-      // we don't force the (zero-based, no shift) encoding. This way, it is more
-      // likely that we can avoid oop relocation in the production run.
-      _is_writing_deterministic_heap = false;
-    }
+    // Use the dump-time compressed oop encoding and G1 heap top (0x800000000 for
+    // -Xmx4G) so default 64-bit runs map the archived heap with delta = 0 and no
+    // pointer relocation / page dirtying.
+    _is_writing_deterministic_heap = false;
   }
 }
 

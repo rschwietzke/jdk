@@ -2466,7 +2466,8 @@ Method* ClassFileParser::parse_method(const ClassFileStream* const cfs,
                                  &linenumber_table,
                                  CHECK_NULL);
 
-        } else if (LoadLocalVariableTables &&
+        } else if ((INCLUDE_JVMTI || INCLUDE_JFR) &&
+                   LoadLocalVariableTables &&
                    cp->symbol_at(code_attribute_name_index) == vmSymbols::tag_local_variable_table()) {
           // Parse local variable table
           if (!lvt_allocated) {
@@ -2495,7 +2496,8 @@ Method* ClassFileParser::parse_method(const ClassFileStream* const cfs,
                                       CHECK_NULL);
           total_lvt_length += localvariable_table_length[lvt_cnt];
           lvt_cnt++;
-        } else if (LoadLocalVariableTypeTables &&
+        } else if ((INCLUDE_JVMTI || INCLUDE_JFR) &&
+                   LoadLocalVariableTypeTables &&
                    _major_version >= JAVA_1_5_VERSION &&
                    cp->symbol_at(code_attribute_name_index) == vmSymbols::tag_local_variable_type_table()) {
           if (!lvt_allocated) {
@@ -2531,8 +2533,14 @@ Method* ClassFileParser::parse_method(const ClassFileStream* const cfs,
             classfile_parse_error("Multiple StackMapTable attributes in class file %s", THREAD);
             return nullptr;
           }
-          stackmap_data = parse_stackmap_table(cfs, code_attribute_length, CHECK_NULL);
-          stackmap_data_length = code_attribute_length;
+          if (_need_verify
+              JVMTI_ONLY(|| JvmtiExport::should_post_class_file_load_hook() || JvmtiExport::can_redefine_any_class())
+              JFR_ONLY(|| true)) {
+            stackmap_data = parse_stackmap_table(cfs, code_attribute_length, CHECK_NULL);
+            stackmap_data_length = code_attribute_length;
+          } else {
+            cfs->skip_u1(code_attribute_length, CHECK_NULL);
+          }
           parsed_stackmap_attribute = true;
         } else {
           // Skip unknown attributes
@@ -2917,7 +2925,7 @@ static const intArray* sort_methods(Array<Method*>* methods) {
   // We temporarily use the vtable_index field in the Method* to store the
   // class file index, so we can read in after calling qsort.
   // Put the method ordering in the shared archive.
-  if (JvmtiExport::can_maintain_original_method_order() || CDSConfig::is_dumping_archive()) {
+  if (JvmtiExport::can_maintain_original_method_order() JVMTI_ONLY(|| CDSConfig::is_dumping_archive())) {
     for (int index = 0; index < length; index++) {
       Method* const m = methods->at(index);
       assert(!m->valid_vtable_index(), "vtable index should not be set");
@@ -2931,7 +2939,7 @@ static const intArray* sort_methods(Array<Method*>* methods) {
   intArray* method_ordering = nullptr;
   // If JVMTI original method ordering or sharing is enabled construct int
   // array remembering the original ordering
-  if (JvmtiExport::can_maintain_original_method_order() || CDSConfig::is_dumping_archive()) {
+  if (JvmtiExport::can_maintain_original_method_order() JVMTI_ONLY(|| CDSConfig::is_dumping_archive())) {
     method_ordering = new intArray(length, length, -1);
     for (int index = 0; index < length; index++) {
       Method* const m = methods->at(index);

@@ -87,6 +87,7 @@ JLINK_JRE_EXTRA_OPTS := --no-man-pages --no-header-files --strip-debug
 ifeq ($(JLINK_KEEP_PACKAGED_MODULES), true)
   JLINK_JDK_EXTRA_OPTS := --keep-packaged-modules $(JDK_IMAGE_DIR)/jmods
 endif
+JLINK_JDK_EXTRA_OPTS += --strip-debug
 
 JLINK_DISABLE_WARNINGS := | ( $(GREP) -v -e "WARNING: Using incubator module" || test "$$?" = "1" )
 

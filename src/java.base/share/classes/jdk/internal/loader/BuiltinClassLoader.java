@@ -760,6 +760,9 @@ public class BuiltinClassLoader
      * @throws IOException if reading the resource fails
      * @throws SecurityException if there is a sealing violation (JAR spec)
      */
+    private record CachedCodeSource(URL url, CodeSource cs) {}
+    private volatile CachedCodeSource lastCodeSource;
+
     private Class<?> defineClass(String cn, Resource res) throws IOException {
         URL url = res.getCodeSourceURL();
 
@@ -767,22 +770,29 @@ public class BuiltinClassLoader
         int pos = cn.lastIndexOf('.');
         if (pos != -1) {
             String pn = cn.substring(0, pos);
-            Manifest man = res.getManifest();
-            defineOrCheckPackage(pn, man, url);
+            if (getDefinedPackage(pn) == null) {
+                Manifest man = res.getManifest();
+                defineOrCheckPackage(pn, man, url);
+            }
         }
 
         // defines the class to the runtime
         ByteBuffer bb = res.getByteBuffer();
-        if (bb != null) {
-            CodeSigner[] signers = res.getCodeSigners();
-            CodeSource cs = new CodeSource(url, signers);
-            return defineClass(cn, bb, cs);
+        byte[] b = (bb == null) ? res.getBytes() : null;
+        CodeSigner[] signers = res.getCodeSigners();
+        CodeSource cs;
+        if (signers == null) {
+            CachedCodeSource cached = lastCodeSource;
+            if (cached != null && cached.url == url) {
+                cs = cached.cs;
+            } else {
+                cs = new CodeSource(url, (CodeSigner[]) null);
+                lastCodeSource = new CachedCodeSource(url, cs);
+            }
         } else {
-            byte[] b = res.getBytes();
-            CodeSigner[] signers = res.getCodeSigners();
-            CodeSource cs = new CodeSource(url, signers);
-            return defineClass(cn, b, 0, b.length, cs);
+            cs = new CodeSource(url, signers);
         }
+        return (bb != null) ? defineClass(cn, bb, cs) : defineClass(cn, b, 0, b.length, cs);
     }
 
 

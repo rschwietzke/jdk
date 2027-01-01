@@ -58,7 +58,9 @@ public class SecureClassLoader extends ClassLoader {
      * permissions.
      */
     private final Map<CodeSourceKey, ProtectionDomain> pdcache
-            = new ConcurrentHashMap<>(11);
+            = new ConcurrentHashMap<>(2);
+    private record CachedPD(CodeSource cs, ProtectionDomain pd) {}
+    private volatile CachedPD lastPd;
 
     static {
         runtimeSetup();
@@ -210,12 +212,16 @@ public class SecureClassLoader extends ClassLoader {
             return null;
         }
 
+        CachedPD cached = lastPd;
+        if (cached != null && cached.cs == cs) {
+            return cached.pd;
+        }
         // Use a CodeSourceKey object key. It should behave in the
         // same manner as the CodeSource when compared for equality except
         // that no nameservice lookup is done on the hostname (String comparison
         // only), and the fragment is not considered.
         CodeSourceKey key = new CodeSourceKey(cs);
-        return pdcache.computeIfAbsent(key, new Function<>() {
+        ProtectionDomain pd = pdcache.computeIfAbsent(key, new Function<>() {
             // Do not turn this into a lambda since it is executed during bootstrap
             @Override
             public ProtectionDomain apply(CodeSourceKey key) {
@@ -226,6 +232,8 @@ public class SecureClassLoader extends ClassLoader {
                 return pd;
             }
         });
+        lastPd = new CachedPD(cs, pd);
+        return pd;
     }
 
     private record CodeSourceKey(CodeSource cs) {
