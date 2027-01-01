@@ -251,6 +251,24 @@
 #define NOT_ZGC_RETURN_(code) { return code; }
 #endif // INCLUDE_ZGC
 
+#ifndef INCLUDE_LOWMEMGC
+#define INCLUDE_LOWMEMGC 1
+#endif // INCLUDE_LOWMEMGC
+
+#if INCLUDE_LOWMEMGC
+#define LOWMEMGC_ONLY(x) x
+#define LOWMEMGC_ONLY_ARG(arg) arg,
+#define NOT_LOWMEMGC(x)
+#define NOT_LOWMEMGC_RETURN        /* next token must be ; */
+#define NOT_LOWMEMGC_RETURN_(code) /* next token must be ; */
+#else
+#define LOWMEMGC_ONLY(x)
+#define LOWMEMGC_ONLY_ARG(arg)
+#define NOT_LOWMEMGC(x) x
+#define NOT_LOWMEMGC_RETURN        {}
+#define NOT_LOWMEMGC_RETURN_(code) { return code; }
+#endif // INCLUDE_LOWMEMGC
+
 #ifndef INCLUDE_JFR
 #define INCLUDE_JFR 1
 #endif

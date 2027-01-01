@@ -137,6 +137,9 @@
 #include "gc/z/zAddress.inline.hpp"
 #include "gc/z/zHeap.inline.hpp"
 #endif // INCLUDE_ZGC
+#if INCLUDE_LOWMEMGC
+#include "gc/lowmem/lowmemHeap.inline.hpp"
+#endif // INCLUDE_LOWMEMGC
 #ifdef LINUX
 #include "cgroupSubsystem_linux.hpp"
 #include "os_linux.hpp"
@@ -474,6 +477,11 @@ WB_ENTRY(jboolean, WB_isObjectInOldGen(JNIEnv* env, jobject o, jobject obj))
 #if INCLUDE_SERIALGC
   if (UseSerialGC) {
     return !SerialHeap::heap()->is_in_young(p);
+  }
+#endif
+#if INCLUDE_LOWMEMGC
+  if (UseLowmemGC) {
+    return !LowmemHeap::heap()->is_in_young(p);
   }
 #endif
   ShouldNotReachHere();

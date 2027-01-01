@@ -53,6 +53,9 @@
   template(SerialGCCollect)                       \
   template(ParallelCollectForAllocation)          \
   template(ParallelGCCollect)                     \
+  template(LowmemCollectForAllocation)            \
+  template(LowmemGCCollect)                       \
+  template(LowmemIdleCollect)                     \
   template(G1CollectForAllocation)                \
   template(G1CollectFull)                         \
   template(G1PauseRemark)                         \

@@ -384,6 +384,10 @@ public:
                      BoolObjectClosure* is_alive_non_header = nullptr);
 
   static void init_statics();
+  static void set_default_soft_ref_policy(ReferencePolicy* policy) {
+    assert(policy != nullptr, "must not be null");
+    _default_soft_ref_policy = policy;
+  }
 
   // get and set "is_alive_non_header" field
   BoolObjectClosure* is_alive_non_header() {

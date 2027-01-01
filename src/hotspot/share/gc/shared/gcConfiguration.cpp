@@ -54,6 +54,10 @@ GCName GCConfiguration::young_collector() const {
     return NA;
   }
 
+  if (UseLowmemGC) {
+    return LowmemYoung;
+  }
+
   return DefNew;
 }
 
@@ -77,6 +81,10 @@ if (UseZGC) {
     }
 #endif
     return Shenandoah;
+  }
+
+  if (UseLowmemGC) {
+    return LowmemOld;
   }
 
   return SerialOld;

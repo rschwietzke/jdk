@@ -66,6 +66,8 @@ public enum GCCause {
   _z_proactive ("Proactive"),
   _z_high_usage ("High Usage"),
 
+  _lowmem_idle_collection ("Lowmem Idle Collection"),
+
   _last_gc_cause ("ILLEGAL VALUE - last gc cause - ILLEGAL VALUE");
 
   private final String value;

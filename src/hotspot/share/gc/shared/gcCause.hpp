@@ -84,6 +84,8 @@ class GCCause : public AllStatic {
     _z_proactive,
     _z_high_usage,
 
+    _lowmem_idle_collection,
+
     _last_gc_cause
   };
 
