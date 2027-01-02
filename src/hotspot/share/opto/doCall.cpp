@@ -22,6 +22,7 @@
  *
  */
 
+#include "cds/cds_globals.hpp"
 #include "ci/ciCallSite.hpp"
 #include "ci/ciMethodHandle.hpp"
 #include "ci/ciSymbols.hpp"
@@ -38,6 +39,7 @@
 #include "logging/logStream.hpp"
 #include "opto/addnode.hpp"
 #include "opto/callGenerator.hpp"
+#include "opto/callnode.hpp"
 #include "opto/castnode.hpp"
 #include "opto/cfgnode.hpp"
 #include "opto/graphKit.hpp"
@@ -349,6 +351,94 @@ CallGenerator* Compile::call_generator(ciMethod* callee, int vtable_index, bool 
                 return cg;
               }
             }
+          }
+        }
+      }
+
+      // Phase 3b (AOT-Deep EA): generalize guarded inlining up to AOTDeepPolyMaxMorphism
+      // receivers from the profile or archived CHA when compiling AOT code.
+      if (C->is_aot_deep_ea() && !too_many_traps_or_recompiles(caller, bci, Deoptimization::Reason_class_check)) {
+        GrowableArray<ciInstanceKlass*> poly_receivers;
+        if (morphism >= 3 && morphism <= (int)AOTDeepPolyMaxMorphism) {
+          for (int k = 0; k < morphism; k++) {
+            ciKlass* rk = profile.receiver(k);
+            if (rk == nullptr || !rk->is_instance_klass()) {
+              poly_receivers.clear();
+              break;
+            }
+            poly_receivers.append(rk->as_instance_klass());
+          }
+        } else if (morphism == 0 && (C->inlining_alloc_arg() || C->is_aot_deep())) {
+          // Profile overflowed (megamorphic) or unprofiled: query archived CHA.
+          ciInstanceKlass* holder_ci = callee->holder();
+          if (holder_ci != nullptr && holder_ci->is_loaded()) {
+            holder_ci->find_archived_implementors(poly_receivers, (int)AOTDeepPolyMaxMorphism);
+          }
+        }
+        if (poly_receivers.length() == 0 && morphism == 0 && (C->inlining_alloc_arg() || C->is_aot_deep())) {
+          log_debug(aot, compilation)("AOTDeepEA CHA found 0 impls for %s::%s (alloc_arg=%d deep=%d)",
+                                      callee->holder()->name()->as_utf8(), callee->name()->as_utf8(),
+                                      C->inlining_alloc_arg() ? 1 : 0, C->is_aot_deep() ? 1 : 0);
+        }
+        if (poly_receivers.length() >= 2 && poly_receivers.length() <= (int)AOTDeepPolyMaxMorphism) {
+          GrowableArray<CallGenerator*> hit_cgs;
+          bool all_ok = true;
+          const char* fail_reason = nullptr;
+          for (int k = 0; k < poly_receivers.length(); k++) {
+            ciInstanceKlass* recv_k = poly_receivers.at(k);
+            if (!recv_k->is_loaded()) {
+              all_ok = false; fail_reason = "not_loaded"; break;
+            }
+            ciMethod* target_m = callee->resolve_invoke(jvms->method()->holder(), recv_k, check_access);
+            if (target_m == nullptr) {
+              all_ok = false; fail_reason = "resolve_null"; break;
+            }
+            if (target_m->is_static() || !recv_k->is_subclass_of(target_m->holder())) {
+              all_ok = false; fail_reason = "not_instance_subclass"; break;
+            }
+            CallGenerator* hit_cg = nullptr;
+            if (!recv_k->is_initialized() && C->needs_clinit_barrier(recv_k, caller)) {
+              // In A4 assembly, classes not inlined during training lack init_dep entries,
+              // so CI reports them as linked. An exact receiver class check proves recv_k
+              // (and its superclass target_m->holder()) is already initialized at runtime.
+              if (!target_m->is_native() && !target_m->is_abstract() &&
+                  !target_m->dont_inline() && target_m->has_balanced_monitors() &&
+                  target_m->can_be_parsed() && !target_m->get_flow_analysis()->failing() &&
+                  target_m->code_size_for_inlining() <= MAX2(C->freq_inline_size(), (int)AOTDeepFreqInlineSize) &&
+                  target_m->holder()->is_loaded() &&
+                  !target_m->holder()->is_interface()) {
+                float expected_uses = jvms->method()->scale_count(site_count, prof_factor) / (float)poly_receivers.length();
+                hit_cg = CallGenerator::for_inline(target_m, expected_uses);
+              } else {
+                all_ok = false; fail_reason = "not_initialized_or_too_big"; break;
+              }
+            } else {
+              hit_cg = this->call_generator(target_m, vtable_index, !call_does_dispatch, jvms, allow_inline, prof_factor);
+            }
+            if (hit_cg == nullptr || !hit_cg->is_inline()) {
+              all_ok = false; fail_reason = "not_inline"; break;
+            }
+            hit_cgs.append(hit_cg);
+          }
+          if (all_ok) {
+            CallGenerator* chain = CallGenerator::for_uncommon_trap(callee,
+                                      Deoptimization::Reason_class_check,
+                                      Deoptimization::Action_maybe_recompile);
+            float per_prob = 1.0f / (float)poly_receivers.length();
+            for (int k = poly_receivers.length() - 1; k >= 0; k--) {
+              float p = (morphism >= 3) ? profile.receiver_prob(k) : per_prob;
+              chain = CallGenerator::for_predicted_call(poly_receivers.at(k), chain, hit_cgs.at(k), p);
+            }
+            if (chain != nullptr) {
+              C->set_aot_deep_used_poly_inline(true);
+              log_debug(aot, compilation)("AOTDeepEA CHA inlined %d targets for %s::%s",
+                                          poly_receivers.length(), callee->holder()->name()->as_utf8(), callee->name()->as_utf8());
+              return chain;
+            }
+          } else {
+            log_debug(aot, compilation)("AOTDeepEA CHA skipped %s::%s (%d impls): %s",
+                                        callee->holder()->name()->as_utf8(), callee->name()->as_utf8(),
+                                        poly_receivers.length(), fail_reason);
           }
         }
       }
@@ -727,6 +817,20 @@ void Parse::do_call() {
   // unless it knows how to optimize the receiver dispatch.
   bool try_inline = (C->do_inlining() || InlineAccessors);
 
+  // Phase 3a (AOT-Deep EA): detect fresh allocation arguments so the callee
+  // receives an expanded inlining budget for escape analysis.
+  bool saved_inlining_alloc_arg = C->inlining_alloc_arg();
+  bool has_alloc_arg = false;
+  if (C->is_aot_deep_ea() && nargs > 0) {
+    for (int i = 0; i < nargs; i++) {
+      Node* arg = stack(sp() - nargs + i);
+      if (arg != nullptr && AllocateNode::Ideal_allocation(arg) != nullptr) {
+        has_alloc_arg = true;
+        break;
+      }
+    }
+  }
+
   // ---------------------
   dec_sp(nargs);              // Temporarily pop args for JVM state of call
   JVMState* jvms = sync_jvms();
@@ -735,7 +839,11 @@ void Parse::do_call() {
   // Decide call tactic.
   // This call checks with CHA, the interpreter profile, intrinsics table, etc.
   // It decides whether inlining is desirable or not.
+  if (has_alloc_arg) {
+    C->set_inlining_alloc_arg(true);
+  }
   CallGenerator* cg = C->call_generator(callee, vtable_index, call_does_dispatch, jvms, try_inline, prof_factor(), speculative_receiver_type);
+  C->set_inlining_alloc_arg(saved_inlining_alloc_arg);
   if (failing()) {
     return;
   }

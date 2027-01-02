@@ -27,6 +27,7 @@
 #include "gc/shared/barrierSet.hpp"
 #include "gc/shared/c2/barrierSetC2.hpp"
 #include "libadt/vectset.hpp"
+#include "logging/log.hpp"
 #include "memory/allocation.hpp"
 #include "memory/metaspace.hpp"
 #include "memory/resourceArea.hpp"
@@ -133,6 +134,167 @@ void ConnectionGraph::do_analysis(Compile *C, PhaseIterGVN *igvn) {
   }
 
   C->print_method(PHASE_AFTER_EA, 2);
+}
+
+// Debug-only surviving-allocation census for AOTDeepPEA real-world profiling.
+static void pea_log_census(Compile* C, PhaseIterGVN* igvn,
+                           GrowableArray<JavaObjectNode*>& java_objects_worklist,
+                           PointsToNode* phantom_obj, PointsToNode* null_obj) {
+  if (!C->is_aot_deep_pea() || !log_is_enabled(Debug, aot, compilation)) {
+    return;
+  }
+  const char* meth = C->method()->name()->as_utf8();
+  for (int ji = 0; ji < java_objects_worklist.length(); ji++) {
+    JavaObjectNode* jobj = java_objects_worklist.at(ji);
+    if (jobj == nullptr || jobj == phantom_obj || jobj == null_obj) {
+      continue;
+    }
+    Node* ideal = jobj->ideal_node();
+    if (ideal == nullptr || !ideal->is_Allocate()) {
+      continue;
+    }
+    PointsToNode::EscapeState es = jobj->escape_state();
+    if (es == PointsToNode::NoEscape && jobj->scalar_replaceable()) {
+      continue; // Already eliminated by C2
+    }
+    AllocateNode* al = ideal->as_Allocate();
+    bool is_arr = (al->Opcode() == Op_AllocateArray);
+    Node* res = al->result_cast();
+    const char* kname = "unknown";
+    if (res != nullptr) {
+      const Type* rt = igvn->type(res);
+      if (const TypeInstPtr* it = rt->isa_instptr()) {
+        kname = it->instance_klass()->name()->as_utf8();
+      } else if (const TypeAryPtr* at = rt->isa_aryptr()) {
+        kname = (at->elem() != nullptr) ? type2name(at->elem()->basic_type()) : "array";
+      }
+    }
+    if (es == PointsToNode::NoEscape) {
+      const char* reason = "other_nsr";
+      int phi_op = -1;
+      int res_op = -1;
+      bool dyn_len = false;
+      int arr_len = -1;
+      const char* arr_reason = "n/a";
+      if (is_arr) {
+        arr_len = al->in(AllocateNode::ALength)->find_int_con(-1);
+        dyn_len = (arr_len < 0);
+        reason = dyn_len ? "array_dynlen" : "array_constlen";
+        if (!dyn_len && res != nullptr) {
+          bool has_off_bot = false, has_ac = false, has_phi = false, has_mismatch = false;
+          for (DUIterator_Fast imax, i = res->fast_outs(imax); i < imax; i++) {
+            Node* u = res->fast_out(i);
+            if (u->is_AddP()) {
+              const TypePtr* addp_t = igvn->type(u)->isa_ptr();
+              if (addp_t != nullptr && (addp_t->offset() == Type::OffsetBot || addp_t->offset() == Type::OffsetTop)) {
+                has_off_bot = true;
+              }
+              for (DUIterator_Fast jmax, j = u->fast_outs(jmax); j < jmax; j++) {
+                Node* uu = u->fast_out(j);
+                if (uu->is_Mem() && uu->as_Mem()->is_mismatched_access()) {
+                  has_mismatch = true;
+                }
+              }
+            } else if (u->is_ArrayCopy()) {
+              has_ac = true;
+            } else if (u->is_Phi()) {
+              has_phi = true;
+            }
+          }
+          if (has_off_bot) arr_reason = "offset_bot";
+          else if (has_ac) arr_reason = "arraycopy";
+          else if (has_phi) arr_reason = "phi";
+          else if (has_mismatch) arr_reason = "mismatched";
+          else arr_reason = "other";
+        }
+      } else if (res != nullptr) {
+        bool has_loop_phi = false;
+        bool has_reg_phi = false;
+        for (DUIterator_Fast imax, i = res->fast_outs(imax); i < imax; i++) {
+          Node* u = res->fast_out(i);
+          if (u->is_Phi()) {
+            if (u->req() > 0 && u->in(0) != nullptr && u->in(0)->is_Loop()) {
+              has_loop_phi = true;
+            } else {
+              has_reg_phi = true;
+              for (DUIterator_Fast jmax, j = u->fast_outs(jmax); j < jmax; j++) {
+                Node* uu = u->fast_out(j);
+                if (!uu->is_Load() && !uu->is_SafePoint() && !uu->is_AddP() && phi_op < 0) {
+                  phi_op = uu->Opcode();
+                }
+              }
+            }
+          } else if (!u->is_AddP() && !u->is_SafePoint() && res_op < 0) {
+            res_op = u->Opcode();
+          }
+        }
+        if (has_loop_phi) {
+          reason = "phi_loop";
+        } else if (has_reg_phi) {
+          reason = "phi_region";
+        }
+      }
+      if (is_arr && !dyn_len) {
+        log_debug(aot, compilation)("AOTDeepPEA census NSR_NoEscape method=%s klass=%s arr=1 reason=%s len=%d arr_reason=%s phi_op=%d res_op=%d",
+                                    meth, kname, reason, arr_len, arr_reason, phi_op, res_op);
+      } else {
+        log_debug(aot, compilation)("AOTDeepPEA census NSR_NoEscape method=%s klass=%s arr=%d reason=%s phi_op=%d res_op=%d",
+                                    meth, kname, is_arr ? 1 : 0, reason, phi_op, res_op);
+      }
+    } else if (es == PointsToNode::ArgEscape) {
+      const char* callee = "indirect/unknown";
+      const char* callee_holder = "";
+      if (res != nullptr) {
+        Unique_Node_List<Node> hop;
+        hop.push(res);
+        for (uint hi = 0; hi < hop.size() && hi < 24; hi++) {
+          Node* cur = hop.at(hi);
+          for (DUIterator_Fast imax, i = cur->fast_outs(imax); i < imax; i++) {
+            Node* u = cur->fast_out(i);
+            if (u->is_CallJava()) {
+              CallJavaNode* cj = u->as_CallJava();
+              if (cj->has_non_debug_use(cur) && cj->method() != nullptr) {
+                callee = cj->method()->name()->as_utf8();
+                callee_holder = cj->method()->holder()->name()->as_utf8();
+                hi = 24;
+                break;
+              }
+            } else if (hi == 0 && (u->is_AddP() || u->is_Phi() || u->is_ConstraintCast() || u->is_EncodeP())) {
+              hop.push(u);
+            }
+          }
+        }
+      }
+      log_debug(aot, compilation)("AOTDeepPEA census ArgEscape method=%s klass=%s arr=%d callee=%s::%s",
+                                  meth, kname, is_arr ? 1 : 0, callee_holder, callee);
+    } else {
+      int has_ret = 0, has_st = 0, has_call = 0, has_phi = 0;
+      if (res != nullptr) {
+        for (DUIterator_Fast imax, i = res->fast_outs(imax); i < imax; i++) {
+          Node* u = res->fast_out(i);
+          if (u->Opcode() == Op_Return) {
+            has_ret = 1;
+          } else if (u->is_Store()) {
+            has_st = 1;
+          } else if (u->is_Call()) {
+            if (u->as_Call()->has_non_debug_use(res)) has_call = 1;
+          } else if (u->is_Phi()) {
+            has_phi = 1;
+          } else if (u->is_EncodeP()) {
+            for (DUIterator_Fast jmax, j = u->fast_outs(jmax); j < jmax; j++) {
+              Node* eu = u->fast_out(j);
+              if (eu->is_Store()) has_st = 1;
+              else if (eu->Opcode() == Op_Return) has_ret = 1;
+              else if (eu->is_Call() && eu->as_Call()->has_non_debug_use(u)) has_call = 1;
+              else if (eu->is_Phi()) has_phi = 1;
+            }
+          }
+        }
+      }
+      log_debug(aot, compilation)("AOTDeepPEA census GlobalEscape method=%s klass=%s arr=%d ret=%d st=%d call=%d phi=%d",
+                                  meth, kname, is_arr ? 1 : 0, has_ret, has_st, has_call, has_phi);
+    }
+  }
 }
 
 bool ConnectionGraph::compute_escape() {
@@ -325,6 +487,21 @@ bool ConnectionGraph::compute_escape() {
     // GlobalEscape states remain valid even if complete_connection_graph bails out. Check monotonicity.
     DEBUG_ONLY(verify_global_escape_states(java_objects_worklist);)
     _collecting = false;
+    if (_compile->is_aot_deep_pea() && _invocation < 3 && !C->failing() &&
+        non_escaped_allocs_worklist.length() == 0) {
+      record_escape_states(java_objects_worklist);
+      if (_invocation == 0) {
+        pea_log_census(C, _igvn, java_objects_worklist, phantom_obj, null_obj);
+      }
+      bool delay = _igvn->delay_transform();
+      _igvn->set_delay_transform(true);
+      bool sunk = sink_partial_escape_allocs(java_objects_worklist);
+      _igvn->set_delay_transform(delay);
+      if (sunk) {
+        NOT_PRODUCT(escape_state_statistics(java_objects_worklist);)
+        return true;
+      }
+    }
     NOT_PRODUCT(escape_state_statistics(java_objects_worklist);)
     return false;
   }
@@ -355,6 +532,12 @@ bool ConnectionGraph::compute_escape() {
   // Propagate NSR (Not Scalar Replaceable) state.
   if (found_nsr_alloc) {
     find_scalar_replaceable_allocs(jobj_worklist, reducible_merges);
+  }
+
+  // Sort nested allocation-merge Phis inner-first so that LIFO processing in
+  // split_unique_types reduces outer Phis before inner Phis.
+  if (_compile->is_aot_deep_pea() && reducible_merges.size() > 1) {
+    sort_reducible_merges(reducible_merges);
   }
 
   // alloc_worklist will be processed in reverse push order.
@@ -473,15 +656,28 @@ bool ConnectionGraph::compute_escape() {
   for (uint i = 0; i < reducible_merges.size(); i++) {
     PhiNode* n = reducible_merges.at(i);
     if (n->outcnt() > 0) {
-      if (!reduce_phi_on_safepoints(n)) {
+      if (!reduce_phi_on_safepoints(n, reducible_merges)) {
         NOT_PRODUCT(escape_state_statistics(java_objects_worklist);)
         C->record_failure(C2Compiler::retry_no_reduce_allocation_merges());
         return false;
       }
-
+    }
+  }
+  for (uint i = 0; i < reducible_merges.size(); i++) {
+    PhiNode* n = reducible_merges.at(i);
+    if (n->outcnt() > 0) {
       // Now we set the scalar replaceable inputs of ophi to null, which is
       // the last piece that would prevent it from being scalar replaceable.
-      reset_scalar_replaceable_entries(n);
+      reset_scalar_replaceable_entries(n, reducible_merges);
+    }
+  }
+  if (_compile->is_aot_deep_pea() && _invocation < 3) {
+    bool pea_changed = reduce_loop_allocation_clusters(non_escaped_allocs_worklist);
+    if (sink_partial_escape_allocs(java_objects_worklist)) {
+      pea_changed = true;
+    }
+    if (pea_changed) {
+      has_non_escaping_obj = true;
     }
   }
   _igvn->set_delay_transform(delay);
@@ -506,37 +702,99 @@ bool ConnectionGraph::compute_escape() {
 
   _compile->print_method(PHASE_EA_AFTER_REDUCE_PHI_ON_SAFEPOINTS, 4);
 
+  if (_compile->is_aot_deep_pea() && _invocation == 0) {
+    pea_log_census(C, _igvn, java_objects_worklist, phantom_obj, null_obj);
+  }
   NOT_PRODUCT(escape_state_statistics(java_objects_worklist);)
   return has_non_escaping_obj;
 }
 
+Node* ConnectionGraph::unwrap_ram_cast(Node* n) {
+  return (n != nullptr && (n->is_CastPP() || n->is_CheckCastPP())) ? n->in(1) : n;
+}
+
 // Check if it's profitable to reduce the Phi passed as parameter.  Returns true
 // if at least one scalar replaceable allocation participates in the merge.
-bool ConnectionGraph::can_reduce_phi_check_inputs(PhiNode* ophi) const {
+bool ConnectionGraph::can_reduce_phi_check_inputs(PhiNode* ophi, uint depth) const {
   bool found_sr_allocate = false;
 
   for (uint i = 1; i < ophi->req(); i++) {
-    JavaObjectNode* ptn = unique_java_object(ophi->in(i));
+    Node* in = ophi->in(i);
+    JavaObjectNode* ptn = unique_java_object(in);
     if (ptn != nullptr && ptn->scalar_replaceable()) {
       AllocateNode* alloc = ptn->ideal_node()->as_Allocate();
 
-      // Don't handle arrays.
+      // Don't handle arrays unless AOTDeepPEA is active.
       if (alloc->Opcode() != Op_Allocate) {
         assert(alloc->Opcode() == Op_AllocateArray, "Unexpected type of allocation.");
-        continue;
+        if (!_compile->is_aot_deep_pea()) {
+          continue;
+        }
+        Node* res = alloc->result_cast();
+        if (res == nullptr) {
+          continue;
+        }
+        const TypeAryPtr* ary_t = _igvn->type(res)->isa_aryptr();
+        if (ary_t == nullptr || ary_t->is_flat()) {
+          continue;
+        }
+        int len = alloc->in(AllocateNode::ALength)->find_int_con(-1);
+        if (len < 0) {
+          continue;
+        }
       }
 
       if (PhaseMacroExpand::can_eliminate_allocation(_igvn, alloc, nullptr)) {
         found_sr_allocate = true;
       } else {
+        if (_compile->is_aot_deep_pea() && _invocation == 0 && log_is_enabled(Debug, aot, compilation)) {
+          log_debug(aot, compilation)("AOTDeepPEA RAM reject method=%s phi=%d reason=sr_input_cant_elim op=%d",
+                                      _compile->method()->name()->as_utf8(), ophi->_idx, alloc->Opcode());
+        }
         NOT_PRODUCT(if (TraceReduceAllocationMerges) tty->print_cr("%dth input of Phi %d is SR but can't be eliminated.", i, ophi->_idx);)
         ptn->set_scalar_replaceable(false);
+      }
+    } else if (_compile->is_aot_deep_pea() && depth < 3) {
+      Node* u = unwrap_ram_cast(in);
+      if (u != nullptr && u != ophi && u->is_Phi() && Node::is_exact<Op_Region>(u->as_Phi()->region())) {
+        if (can_reduce_phi_check_inputs(u->as_Phi(), depth + 1)) {
+          found_sr_allocate = true;
+        }
       }
     }
   }
 
+  if (depth == 0 && !found_sr_allocate && _compile->is_aot_deep_pea() && _invocation == 0 && log_is_enabled(Debug, aot, compilation)) {
+    log_debug(aot, compilation)("AOTDeepPEA RAM reject method=%s phi=%d reason=no_sr_input op=-1",
+                                _compile->method()->name()->as_utf8(), ophi->_idx);
+  }
   NOT_PRODUCT(if (TraceReduceAllocationMerges && !found_sr_allocate) tty->print_cr("Can NOT reduce Phi %d on invocation %d. No SR Allocate as input.", ophi->_idx, _invocation);)
   return found_sr_allocate;
+}
+
+bool ConnectionGraph::can_split_nested_phi_mem(PhiNode* phi, Node* mem, uint depth) const {
+  if (!_compile->is_aot_deep_pea()) {
+    return true;
+  }
+  for (uint k = 1; k < phi->req(); k++) {
+    Node* u = unwrap_ram_cast(phi->in(k));
+    if (u != nullptr && u != phi && u->is_Phi() && Node::is_exact<Op_Region>(u->as_Phi()->region())) {
+      if (depth >= 3) {
+        return false;
+      }
+      PhiNode* inner = u->as_Phi();
+      Node* mem_k = (mem->is_Phi() && mem->in(0) == phi->in(0)) ? mem->in(k) : mem;
+      if (!mem_k->is_Phi() || mem_k->in(0) != inner->in(0)) {
+        if (!MemNode::all_controls_dominate(mem_k, inner->in(0), _igvn)) {
+          return false;
+        }
+      }
+      if (!can_split_nested_phi_mem(inner, mem_k, depth + 1)) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 // We can reduce the Cmp if it's a comparison between the Phi and a constant.
@@ -578,40 +836,137 @@ bool ConnectionGraph::has_been_reduced(PhiNode* phi, SafePointNode* sfpt) const 
 //  - Phi -> AddP -> Load
 //  - Phi -> CastPP -> SafePoints
 //  - Phi -> CastPP -> AddP -> Load
-bool ConnectionGraph::can_reduce_check_users(Node* n, uint nesting) const {
-  assert((n->is_Phi() && nesting == 0) || (n->is_CastPP() && nesting > 0),
+bool ConnectionGraph::can_reduce_check_users(Node* n, uint nesting, uint phi_depth) const {
+  assert((n->is_Phi() && nesting == 0) ||
+         ((n->is_CastPP() || (_compile->is_aot_deep_pea() && n->is_CheckCastPP())) && nesting > 0),
          "invalid node class %s and nesting %d combination", n->Name(), nesting);
+  const Type* n_type = _igvn->type(n);
+  bool is_ary_base = (n_type != nullptr && n_type->make_ptr() != nullptr && n_type->make_ptr()->is_aryptr());
+  const bool log_rej = _compile->is_aot_deep_pea() && _invocation == 0 && log_is_enabled(Debug, aot, compilation);
+  const char* meth = log_rej ? _compile->method()->name()->as_utf8() : "";
   for (DUIterator_Fast imax, i = n->fast_outs(imax); i < imax; i++) {
     Node* use = n->fast_out(i);
 
     if (use->is_SafePoint()) {
       if (use->is_Call() && use->as_Call()->has_non_debug_use(n)) {
+        if (log_rej) {
+          log_debug(aot, compilation)("AOTDeepPEA RAM reject method=%s phi=%d reason=call_non_debug op=%d",
+                                      meth, n->_idx, use->Opcode());
+        }
         NOT_PRODUCT(if (TraceReduceAllocationMerges) tty->print_cr("Can NOT reduce Phi %d on invocation %d. Call has non_debug_use().", n->_idx, _invocation);)
         return false;
-      } else if (has_been_reduced(n->is_Phi() ? n->as_Phi() : n->as_CastPP()->in(1)->as_Phi(), use->as_SafePoint())) {
+      } else if (has_been_reduced(n->is_Phi() ? n->as_Phi() : n->in(1)->as_Phi(), use->as_SafePoint())) {
+        if (log_rej) {
+          log_debug(aot, compilation)("AOTDeepPEA RAM reject method=%s phi=%d reason=already_reduced op=%d",
+                                      meth, n->_idx, use->Opcode());
+        }
         NOT_PRODUCT(if (TraceReduceAllocationMerges) tty->print_cr("Can NOT reduce Phi %d on invocation %d. It has already been reduced.", n->_idx, _invocation);)
         return false;
       }
     } else if (use->is_AddP()) {
       Node* addp = use;
+      if (is_ary_base &&
+          (addp->in(AddPNode::Base) != n || addp->in(AddPNode::Address) != n ||
+           !addp->in(AddPNode::Offset)->is_Con())) {
+        if (log_rej) {
+          log_debug(aot, compilation)("AOTDeepPEA RAM reject method=%s phi=%d reason=ary_addp_bad op=%d",
+                                      meth, n->_idx, addp->in(AddPNode::Offset)->Opcode());
+        }
+        return false;
+      }
       for (DUIterator_Fast jmax, j = addp->fast_outs(jmax); j < jmax; j++) {
         Node* use_use = addp->fast_out(j);
         const Type* load_type = _igvn->type(use_use);
 
+        if (_compile->is_aot_deep_pea() && nesting == 0 && use_use->is_Store()) {
+          if (!can_reduce_dead_merge_store(n->as_Phi(), addp->as_AddP(), use_use->as_Store())) {
+            log_debug(aot, compilation)("AOTDeepPEA RAM dead-store rejected phi=%d addp=%d st=%d",
+                                        n->_idx, addp->_idx, use_use->_idx);
+            return false;
+          }
+          continue;
+        }
+        if (_compile->is_aot_deep_pea() && nesting == 0 && use_use->is_Load() &&
+            use_use->in(MemNode::Memory) != nullptr && use_use->in(MemNode::Memory)->is_Store()) {
+          StoreNode* mem_st = use_use->in(MemNode::Memory)->as_Store();
+          if (mem_st->in(MemNode::Address) == addp &&
+              can_reduce_dead_merge_store(n->as_Phi(), addp->as_AddP(), mem_st) &&
+              !use_use->as_Load()->is_mismatched_access() &&
+              use_use->as_Load()->memory_size() == mem_st->memory_size()) {
+            continue;
+          }
+        }
         if (!use_use->is_Load() || !use_use->as_Load()->can_split_through_phi_base(_igvn)) {
+          if (log_rej) {
+            log_debug(aot, compilation)("AOTDeepPEA RAM reject method=%s phi=%d reason=addp_not_splittable_load op=%d",
+                                        meth, n->_idx, use_use->Opcode());
+          }
           NOT_PRODUCT(if (TraceReduceAllocationMerges) tty->print_cr("Can NOT reduce Phi %d on invocation %d. AddP user isn't a [splittable] Load(): %s", n->_idx, _invocation, use_use->Name());)
           return false;
         } else if (load_type->is_narrowklass() || load_type->is_klassptr()) {
+          if (log_rej) {
+            log_debug(aot, compilation)("AOTDeepPEA RAM reject method=%s phi=%d reason=klass_load op=%d",
+                                        meth, n->_idx, use_use->Opcode());
+          }
           NOT_PRODUCT(if (TraceReduceAllocationMerges) tty->print_cr("Can NOT reduce Phi %d on invocation %d. [Narrow] Klass Load: %s", n->_idx, _invocation, use_use->Name());)
           return false;
         }
+        if (_compile->is_aot_deep_pea()) {
+          PhiNode* base_phi = n->is_Phi() ? n->as_Phi() : n->in(1)->as_Phi();
+          if (!can_split_nested_phi_mem(base_phi, use_use->in(MemNode::Memory), 0)) {
+            if (log_rej) {
+              log_debug(aot, compilation)("AOTDeepPEA RAM reject method=%s phi=%d reason=nested_mem_dom op=%d",
+                                          meth, n->_idx, use_use->Opcode());
+            }
+            return false;
+          }
+        }
+      }
+    } else if (_compile->is_aot_deep_pea() && use->is_Phi() && nesting <= 1) {
+      if (phi_depth >= 3 || use == n || !Node::is_exact<Op_Region>(use->as_Phi()->region())) {
+        if (log_rej) {
+          log_debug(aot, compilation)("AOTDeepPEA RAM reject method=%s phi=%d reason=nested_phi_limit_or_region op=%d",
+                                      meth, n->_idx, use->Opcode());
+        }
+        return false;
+      }
+      if (nesting > 0 && (_igvn->type(n)->maybe_null() || use == n->in(1))) {
+        if (log_rej) {
+          log_debug(aot, compilation)("AOTDeepPEA RAM reject method=%s phi=%d reason=nested_cast_nullable_or_cycle op=%d",
+                                      meth, n->_idx, use->Opcode());
+        }
+        return false;
+      }
+      const Type* up_t = _igvn->type(use);
+      if (up_t == nullptr || up_t->make_ptr() == nullptr) {
+        return false;
+      }
+      const TypeAryPtr* up_ary = up_t->make_ptr()->isa_aryptr();
+      if (up_ary != nullptr && up_ary->is_flat()) {
+        return false;
+      }
+      if (!can_reduce_check_users(use, /*nesting=*/0, phi_depth + 1)) {
+        return false;
       }
     } else if (nesting > 0) {
+      if (log_rej) {
+        log_debug(aot, compilation)("AOTDeepPEA RAM reject method=%s phi=%d reason=nesting_user op=%d",
+                                    meth, n->_idx, use->Opcode());
+      }
       NOT_PRODUCT(if (TraceReduceAllocationMerges) tty->print_cr("Can NOT reduce Phi %d on invocation %d. Unsupported user %s at nesting level %d.", n->_idx, _invocation, use->Name(), nesting);)
       return false;
-    } else if (use->is_CastPP()) {
+    } else if (use->is_CastPP() || (_compile->is_aot_deep_pea() && use->is_CheckCastPP())) {
       const Type* cast_t = _igvn->type(use);
-      if (cast_t == nullptr || !cast_t->make_ptr()->is_instptr()) {
+      const TypePtr* cast_p = (cast_t != nullptr) ? cast_t->make_ptr() : nullptr;
+      const TypeAryPtr* cast_ary = (cast_p != nullptr) ? cast_p->isa_aryptr() : nullptr;
+      bool cast_ok = (cast_p != nullptr) &&
+                     (cast_p->is_instptr() ||
+                      (_compile->is_aot_deep_pea() && cast_ary != nullptr && !cast_ary->is_flat()));
+      if (!cast_ok) {
+        if (log_rej) {
+          log_debug(aot, compilation)("AOTDeepPEA RAM reject method=%s phi=%d reason=cast_bad_type op=%d",
+                                      meth, n->_idx, use->Opcode());
+        }
 #ifndef PRODUCT
         if (TraceReduceAllocationMerges) {
           tty->print_cr("Can NOT reduce Phi %d on invocation %d. CastPP is not to an instance.", n->_idx, _invocation);
@@ -621,7 +976,11 @@ bool ConnectionGraph::can_reduce_check_users(Node* n, uint nesting) const {
         return false;
       }
 
-      if (!can_reduce_phi_at_castpp(n->as_Phi(), use->as_CastPP())) {
+      if (!can_reduce_phi_at_castpp(n->as_Phi(), use->as_ConstraintCast())) {
+        if (log_rej) {
+          log_debug(aot, compilation)("AOTDeepPEA RAM reject method=%s phi=%d reason=cast_bad_ctrl op=%d",
+                                      meth, n->_idx, use->Opcode());
+        }
 #ifdef ASSERT
         if (TraceReduceAllocationMerges) {
           tty->print_cr("Can NOT reduce Phi %d on invocation %d. CastPP %d doesn't have simple control.", n->_idx, _invocation, use->_idx);
@@ -631,15 +990,24 @@ bool ConnectionGraph::can_reduce_check_users(Node* n, uint nesting) const {
         return false;
       }
 
-      if (!can_reduce_check_users(use, nesting+1)) {
+      if (!can_reduce_check_users(use, nesting+1, phi_depth)) {
         return false;
       }
     } else if (use->Opcode() == Op_CmpP || use->Opcode() == Op_CmpN) {
       if (!can_reduce_cmp(n->as_Phi(), use)) {
+        if (log_rej) {
+          int other_op = (use->in(1) == n) ? use->in(2)->Opcode() : use->in(1)->Opcode();
+          log_debug(aot, compilation)("AOTDeepPEA RAM reject method=%s phi=%d reason=cmp_not_reducible op=%d",
+                                      meth, n->_idx, other_op);
+        }
         NOT_PRODUCT(if (TraceReduceAllocationMerges) tty->print_cr("Can NOT reduce Phi %d on invocation %d. CmpP/N %d isn't reducible.", n->_idx, _invocation, use->_idx);)
         return false;
       }
     } else {
+      if (log_rej) {
+        log_debug(aot, compilation)("AOTDeepPEA RAM reject method=%s phi=%d reason=other_user op=%d",
+                                    meth, n->_idx, use->Opcode());
+      }
       NOT_PRODUCT(if (TraceReduceAllocationMerges) tty->print_cr("Can NOT reduce Phi %d on invocation %d. One of the uses is: %d %s", n->_idx, _invocation, use->_idx, use->Name());)
       return false;
     }
@@ -652,7 +1020,25 @@ bool ConnectionGraph::can_reduce_check_users(Node* n, uint nesting) const {
 //  1) no control,
 //  2) control is the same Region as the Phi, or
 //  3) an IfTrue/IfFalse coming from an CmpP/N between the phi and a constant.
-bool ConnectionGraph::can_reduce_phi_at_castpp(PhiNode* phi, CastPPNode* castpp) const {
+bool ConnectionGraph::can_reduce_phi_at_castpp(PhiNode* phi, ConstraintCastNode* castpp) const {
+  if (castpp->is_CheckCastPP()) {
+    if (!_compile->is_aot_deep_pea()) {
+      return false;
+    }
+    const Type* ct = _igvn->type(castpp);
+    const TypePtr* cp = (ct != nullptr) ? ct->make_ptr() : nullptr;
+    if (cp == nullptr) {
+      return false;
+    }
+    const Type* target_t = cp->remove_speculative()->meet(TypePtr::NULL_PTR);
+    for (uint i = 1; i < phi->req(); i++) {
+      const Type* bt = _igvn->type(phi->in(i));
+      if (bt == nullptr || !bt->remove_speculative()->higher_equal(target_t)) {
+        return false;
+      }
+    }
+    return true;
+  }
   if (castpp->in(0) == nullptr || castpp->in(0) == phi->in(0)) {
     return true;
   }
@@ -684,14 +1070,23 @@ bool ConnectionGraph::can_reduce_phi(PhiNode* ophi) const {
   // method we might have disabled the compilation and be retrying with RAM
   // disabled.
   if (!_compile->do_reduce_allocation_merges() || !Node::is_exact<Op_Region>(ophi->region())) {
+    if (_compile->is_aot_deep_pea() && _invocation == 0 && log_is_enabled(Debug, aot, compilation)) {
+      log_debug(aot, compilation)("AOTDeepPEA RAM reject method=%s phi=%d reason=non_exact_region op=%d",
+                                  _compile->method()->name()->as_utf8(), ophi->_idx,
+                                  ophi->region() != nullptr ? ophi->region()->Opcode() : -1);
+    }
     return false;
   }
 
   const Type* phi_t = _igvn->type(ophi);
-  if (phi_t == nullptr ||
-      phi_t->make_ptr() == nullptr ||
-      phi_t->make_ptr()->is_aryptr()) {
+  if (phi_t == nullptr || phi_t->make_ptr() == nullptr) {
     return false;
+  }
+  const TypeAryPtr* phi_ary = phi_t->make_ptr()->isa_aryptr();
+  if (phi_ary != nullptr) {
+    if (!_compile->is_aot_deep_pea() || phi_ary->is_flat()) {
+      return false;
+    }
   }
 
   if (!can_reduce_phi_check_inputs(ophi) || !can_reduce_check_users(ophi, /* nesting: */ 0)) {
@@ -716,7 +1111,15 @@ Node* ConnectionGraph::specialize_cmp(Node* base, Node* curr_ctrl) {
   const Type* t = base->bottom_type();
   Node* con = nullptr;
 
-  if (curr_ctrl == nullptr || curr_ctrl->is_Region()) {
+  bool has_cmp_ctrl = false;
+  if (curr_ctrl != nullptr && !curr_ctrl->is_Region() &&
+      curr_ctrl->in(0) != nullptr && curr_ctrl->in(0)->Opcode() == Op_If &&
+      curr_ctrl->in(0)->in(1)->is_Bool() && curr_ctrl->in(0)->in(1)->in(1)->is_Cmp()) {
+    int opc = curr_ctrl->in(0)->in(1)->in(1)->Opcode();
+    has_cmp_ctrl = (opc == Op_CmpP || opc == Op_CmpN);
+  }
+  if (curr_ctrl == nullptr || curr_ctrl->is_Region() ||
+      (_compile->is_aot_deep_pea() && !has_cmp_ctrl)) {
     con = _igvn->zerocon(t->basic_type());
   } else {
     // can_reduce_check_users() verified graph: true/false -> if -> bool -> cmp
@@ -801,7 +1204,7 @@ Node* ConnectionGraph::specialize_castpp(Node* castpp, Node* base, Node* current
   return _igvn->transform(ConstraintCastNode::make_cast_for_type(not_eq_control, base, _igvn->type(castpp), ConstraintCastNode::DependencyType::NonFloatingNonNarrowing, nullptr));
 }
 
-Node* ConnectionGraph::split_castpp_load_through_phi(Node* curr_addp, Node* curr_load, Node* region, GrowableArray<Node*>* bases_for_loads, GrowableArray<Node *>  &alloc_worklist) {
+Node* ConnectionGraph::split_castpp_load_through_phi(Node* curr_addp, Node* curr_load, Node* region, GrowableArray<Node*>* bases_for_loads, GrowableArray<Node *>  &alloc_worklist, const Unique_Node_List<PhiNode>& reducible_merges) {
   const Type* load_type = _igvn->type(curr_load);
   Node* nsr_value = _igvn->zerocon(load_type->basic_type());
   Node* memory = curr_load->in(MemNode::Memory);
@@ -851,7 +1254,7 @@ Node* ConnectionGraph::split_castpp_load_through_phi(Node* curr_addp, Node* curr
 
   // Takes care of updating CG and split_unique_types worklists due
   // to cloned AddP->Load.
-  updates_after_load_split(data_phi, curr_load, alloc_worklist);
+  updates_after_load_split(data_phi, curr_load, alloc_worklist, reducible_merges);
 
   return _igvn->transform(data_phi);
 }
@@ -928,9 +1331,14 @@ Node* ConnectionGraph::split_castpp_load_through_phi(Node* curr_addp, Node* curr
 //                      \|/
 //                      Phi        # "Field" Phi
 //
-void ConnectionGraph::reduce_phi_on_castpp_field_load(CastPPNode* curr_castpp, GrowableArray<Node*> &alloc_worklist) {
+void ConnectionGraph::reduce_phi_on_castpp_field_load(ConstraintCastNode* curr_castpp, GrowableArray<Node*> &alloc_worklist, const Unique_Node_List<PhiNode>& reducible_merges) {
   PhiNode* ophi = curr_castpp->in(1)->as_Phi();
   precond(can_reduce_phi_at_castpp(ophi, curr_castpp));
+  if (_compile->is_aot_deep_pea() && curr_castpp->is_CheckCastPP()) {
+    _compile->set_aot_deep_used_pea(true);
+    log_debug(aot, compilation)("AOTDeepPEA RAM reduced CheckCastPP merge phi=%d cast=%d",
+                                ophi->_idx, curr_castpp->_idx);
+  }
 
   // Identify which base should be used for AddP->Load later when spliting the
   // CastPP->Loads through ophi. Three kind of values may be stored in this
@@ -976,7 +1384,7 @@ void ConnectionGraph::reduce_phi_on_castpp_field_load(CastPPNode* curr_castpp, G
         // 'split_castpp_load_through_phi` method will add an
         // 'If-Then-Else-Region` around nullable bases and only load from them
         // when the input is not null.
-        Node* phi = split_castpp_load_through_phi(use, use_use, ophi->in(0), &bases_for_loads, alloc_worklist);
+        Node* phi = split_castpp_load_through_phi(use, use_use, ophi->in(0), &bases_for_loads, alloc_worklist, reducible_merges);
         _igvn->replace_node(use_use, phi);
 
         --j;
@@ -1040,7 +1448,7 @@ void ConnectionGraph::reduce_phi_on_castpp_field_load(CastPPNode* curr_castpp, G
 //                     CmpI
 //
 //
-void ConnectionGraph::reduce_phi_on_cmp(Node* cmp) {
+void ConnectionGraph::reduce_phi_on_cmp(Node* cmp, const Unique_Node_List<PhiNode>& reducible_merges) {
   Node* ophi = cmp->in(1)->is_Con() ? cmp->in(2) : cmp->in(1);
   assert(ophi->is_Phi(), "Expected this to be a Phi node.");
 
@@ -1065,6 +1473,12 @@ void ConnectionGraph::reduce_phi_on_cmp(Node* cmp) {
         res_phi_input = zero;
       }
     } else {
+      if (_compile->is_aot_deep_pea() &&
+          (ophi_input->is_CastPP() || ophi_input->is_CheckCastPP()) &&
+          ophi_input->in(1)->is_Phi() &&
+          reducible_merges.member(ophi_input->in(1)->as_Phi())) {
+        ophi_input = ophi_input->in(1);
+      }
       Node* ncmp = _igvn->transform(cmp->clone());
       ncmp->set_req(1, ophi_input);
       ncmp->set_req(2, other);
@@ -1084,7 +1498,7 @@ void ConnectionGraph::reduce_phi_on_cmp(Node* cmp) {
 // the connection graph. Note that the changes in the CG below
 // won't affect the ES of objects since the new nodes have the
 // same status as the old ones.
-void ConnectionGraph::updates_after_load_split(Node* data_phi, Node* previous_load, GrowableArray<Node *>  &alloc_worklist) {
+void ConnectionGraph::updates_after_load_split(Node* data_phi, Node* previous_load, GrowableArray<Node *>  &alloc_worklist, const Unique_Node_List<PhiNode>& reducible_merges) {
   assert(data_phi != nullptr, "Output of split_through_phi is null.");
   assert(data_phi != previous_load, "Output of split_through_phi is same as input.");
   assert(data_phi->is_Phi(), "Output of split_through_phi isn't a Phi.");
@@ -1145,7 +1559,9 @@ void ConnectionGraph::updates_after_load_split(Node* data_phi, Node* previous_lo
 
       if (base->Opcode() == Op_CastPP) {
         Node* previous_base = get_addp_base(previous_addp);
-        if (previous_base->Opcode() == Op_CastPP && (base->_idx >= nodes_size() || ptnode_adr(base->_idx) == nullptr)) {
+        if ((previous_base->Opcode() == Op_CastPP ||
+             (_compile->is_aot_deep_pea() && previous_base->Opcode() == Op_CheckCastPP)) &&
+            (base->_idx >= nodes_size() || ptnode_adr(base->_idx) == nullptr)) {
           assert(previous_base != base, "Should have been pushed through Phi");
           // add the CastPP to the connection graph
           _nodes.at_grow(base->_idx, nullptr);
@@ -1165,6 +1581,21 @@ void ConnectionGraph::updates_after_load_split(Node* data_phi, Node* previous_lo
       // type for. If that's the case we are done with that input.
       PointsToNode* jobj_ptn = unique_java_object(base);
       if (jobj_ptn == nullptr || !jobj_ptn->scalar_replaceable()) {
+        if (_compile->is_aot_deep_pea()) {
+          Node* ubase = unwrap_ram_cast(base);
+          if (ubase != nullptr && ubase->is_Phi() && reducible_merges.member(ubase->as_Phi()) &&
+              base->_idx < nodes_size() && ptnode_adr(base->_idx) != nullptr) {
+            _nodes.at_grow(new_addp->_idx, nullptr);
+            add_field(new_addp, fn->escape_state(), fn->offset());
+            add_base(ptnode_adr(new_addp->_idx)->as_Field(), ptnode_adr(base->_idx));
+            PointsToNode* curr_load_ptn = ptnode_adr(previous_load->_idx);
+            if (curr_load_ptn != nullptr) {
+              _nodes.at_grow(new_load->_idx, nullptr);
+              add_local_var(new_load, curr_load_ptn->escape_state());
+              add_edge(ptnode_adr(new_load->_idx), ptnode_adr(new_addp->_idx)->as_Field());
+            }
+          }
+        }
         continue;
       }
 
@@ -1188,7 +1619,7 @@ void ConnectionGraph::updates_after_load_split(Node* data_phi, Node* previous_lo
   }
 }
 
-void ConnectionGraph::reduce_phi_on_field_access(Node* previous_addp, GrowableArray<Node *>  &alloc_worklist) {
+void ConnectionGraph::reduce_phi_on_field_access(Node* previous_addp, GrowableArray<Node *>  &alloc_worklist, const Unique_Node_List<PhiNode>& reducible_merges) {
   // We'll pass this to 'split_through_phi' so that it'll do the split even
   // though the load doesn't have an unique instance type.
   bool ignore_missing_instance_id = true;
@@ -1196,17 +1627,58 @@ void ConnectionGraph::reduce_phi_on_field_access(Node* previous_addp, GrowableAr
   // All AddPs are present in the connection graph
   FieldNode* fn = ptnode_adr(previous_addp->_idx)->as_Field();
 
+  // Phase 4 (AOTDeepPEA): eliminate dead stores on non-escaping instance merges
+  // after forwarding any matching loads directly to the stored value.
+  if (_compile->is_aot_deep_pea()) {
+    Unique_Node_List<StoreNode> dead_stores;
+    for (DUIterator_Fast imax, i = previous_addp->fast_outs(imax); i < imax; i++) {
+      Node* u = previous_addp->fast_out(i);
+      if (u->is_Store()) {
+        dead_stores.push(u->as_Store());
+      }
+    }
+    for (uint s = 0; s < dead_stores.size(); s++) {
+      StoreNode* st = dead_stores.at(s);
+      Node* st_val = st->in(MemNode::ValueIn);
+      Node* st_mem = st->in(MemNode::Memory);
+      // Forward any loads reading directly from this store on previous_addp.
+      for (int j = st->outcnt() - 1; j >= 0; ) {
+        Node* su = st->raw_out(j);
+        if (su->is_Load() && su->in(MemNode::Memory) == st && su->in(MemNode::Address) == previous_addp) {
+          _igvn->replace_node(su, st_val);
+        }
+        --j;
+        j = MIN2(j, (int)st->outcnt() - 1);
+      }
+      // Unlink the dead store from the memory chain.
+      _igvn->replace_node(st, st_mem);
+      _compile->set_aot_deep_used_pea(true);
+      log_debug(aot, compilation)("AOTDeepPEA RAM eliminated dead post-merge store %d on addp %d",
+                                  st->_idx, previous_addp->_idx);
+    }
+  }
+
   // Iterate over AddP looking for a Load
   for (int k = previous_addp->outcnt()-1; k >= 0;) {
     Node* previous_load = previous_addp->raw_out(k);
     if (previous_load->is_Load()) {
       Node* data_phi = previous_load->as_Load()->split_through_phi(_igvn, ignore_missing_instance_id);
 
-      // Takes care of updating CG and split_unique_types worklists due to cloned
-      // AddP->Load.
-      updates_after_load_split(data_phi, previous_load, alloc_worklist);
+      if (data_phi == nullptr) {
+        Node* id = _igvn->apply_identity(previous_load);
+        if (id != previous_load) {
+          _igvn->replace_node(previous_load, id);
+        } else {
+          _compile->record_failure(C2Compiler::retry_no_reduce_allocation_merges());
+          return;
+        }
+      } else {
+        // Takes care of updating CG and split_unique_types worklists due to cloned
+        // AddP->Load.
+        updates_after_load_split(data_phi, previous_load, alloc_worklist, reducible_merges);
 
-      _igvn->replace_node(previous_load, data_phi);
+        _igvn->replace_node(previous_load, data_phi);
+      }
     }
     --k;
     k = MIN2(k, (int)previous_addp->outcnt()-1);
@@ -1217,23 +1689,44 @@ void ConnectionGraph::reduce_phi_on_field_access(Node* previous_addp, GrowableAr
   alloc_worklist.remove_if_existing(previous_addp);
 }
 
+void ConnectionGraph::collect_sr_allocs_for_phi(PhiNode* ophi, const Unique_Node_List<PhiNode>& reducible_merges, GrowableArray<AllocateNode*>& sr_allocs, uint depth) const {
+  for (uint i = 1; i < ophi->req(); i++) {
+    Node* base = ophi->in(i);
+    JavaObjectNode* ptn = unique_java_object(base);
+    if (ptn != nullptr && ptn->scalar_replaceable()) {
+      sr_allocs.append_if_missing(ptn->ideal_node()->as_Allocate());
+    } else if (_compile->is_aot_deep_pea() && depth < 4) {
+      Node* u = unwrap_ram_cast(base);
+      if (u != nullptr && u != ophi && u->is_Phi() && reducible_merges.member(u->as_Phi())) {
+        collect_sr_allocs_for_phi(u->as_Phi(), reducible_merges, sr_allocs, depth + 1);
+      }
+    }
+  }
+}
+
 // Create a 'selector' Phi based on the inputs of 'ophi'. If index 'i' of the
 // selector is:
 //    -> a '-1' constant, the i'th input of the original Phi is NSR.
 //    -> a 'x' constant >=0, the i'th input of of original Phi will be SR and
 //       the info about the scalarized object will be at index x of ObjectMergeValue::possible_objects
-PhiNode* ConnectionGraph::create_selector(PhiNode* ophi) const {
+PhiNode* ConnectionGraph::create_selector(PhiNode* ophi, const GrowableArray<AllocateNode*>& sr_allocs, const Unique_Node_List<PhiNode>& reducible_merges, uint depth) const {
   Node* minus_one = _igvn->register_new_node_with_optimizer(ConINode::make(-1));
   Node* selector  = _igvn->register_new_node_with_optimizer(PhiNode::make(ophi->region(), minus_one, TypeInt::INT));
-  uint number_of_sr_objects = 0;
   for (uint i = 1; i < ophi->req(); i++) {
     Node* base = ophi->in(i);
     JavaObjectNode* ptn = unique_java_object(base);
 
     if (ptn != nullptr && ptn->scalar_replaceable()) {
-      Node* sr_obj_idx = _igvn->register_new_node_with_optimizer(ConINode::make(number_of_sr_objects));
+      int idx = sr_allocs.find(ptn->ideal_node()->as_Allocate());
+      assert(idx >= 0, "SR allocation must be in sr_allocs");
+      Node* sr_obj_idx = _igvn->register_new_node_with_optimizer(ConINode::make(idx));
       selector->set_req(i, sr_obj_idx);
-      number_of_sr_objects++;
+    } else if (_compile->is_aot_deep_pea() && depth < 4) {
+      Node* u = unwrap_ram_cast(base);
+      if (u != nullptr && u != ophi && u->is_Phi() && reducible_merges.member(u->as_Phi())) {
+        PhiNode* sub_sel = create_selector(u->as_Phi(), sr_allocs, reducible_merges, depth + 1);
+        selector->set_req(i, sub_sel);
+      }
     }
   }
 
@@ -1278,10 +1771,14 @@ bool ConnectionGraph::has_reducible_merge_base(AddPNode* n, Unique_Node_List<Phi
 // safepoint. If we process CastPP's safepoints before Phi's safepoints the
 // algorithm that process Phi's safepoints will think that the added Phi
 // reference is a regular reference.
-bool ConnectionGraph::reduce_phi_on_safepoints(PhiNode* ophi) {
-  PhiNode* selector = create_selector(ophi);
+bool ConnectionGraph::reduce_phi_on_safepoints(PhiNode* ophi, const Unique_Node_List<PhiNode>& reducible_merges) {
+  GrowableArray<AllocateNode*> sr_allocs;
+  collect_sr_allocs_for_phi(ophi, reducible_merges, sr_allocs);
+  if (sr_allocs.is_empty()) {
+    return true;
+  }
   Unique_Node_List<SafePointNode> safepoints;
-  Unique_Node_List<CastPPNode> casts;
+  Unique_Node_List<ConstraintCastNode> casts;
 
   // Just collect the users of the Phis for later processing
   // in the needed order.
@@ -1289,33 +1786,53 @@ bool ConnectionGraph::reduce_phi_on_safepoints(PhiNode* ophi) {
     Node* use = ophi->raw_out(i);
     if (use->is_SafePoint()) {
       safepoints.push(use->as_SafePoint());
-    } else if (use->is_CastPP()) {
-      casts.push(use->as_CastPP());
+    } else if (use->is_CastPP() || (_compile->is_aot_deep_pea() && use->is_CheckCastPP())) {
+      casts.push(use->as_ConstraintCast());
+    } else if (_compile->is_aot_deep_pea() && use->is_Phi() && reducible_merges.member(use->as_Phi())) {
+      continue;
     } else {
       assert(use->outcnt() == 0, "Only CastPP & SafePoint users should be left.");
     }
   }
 
+  bool need_selector = (safepoints.size() > 0);
+  for (uint i = 0; !need_selector && i < casts.size(); i++) {
+    ConstraintCastNode* cast = casts.at(i);
+    for (DUIterator_Fast jmax, j = cast->fast_outs(jmax); j < jmax; j++) {
+      if (cast->fast_out(j)->is_SafePoint()) {
+        need_selector = true;
+        break;
+      }
+    }
+  }
+  if (!need_selector) {
+    return true;
+  }
+
+  PhiNode* selector = create_selector(ophi, sr_allocs, reducible_merges);
+
   // Need to process safepoints using the Phi first
-  if (!reduce_phi_on_safepoints_helper(ophi, nullptr, selector, safepoints)) {
+  if (!reduce_phi_on_safepoints_helper(ophi, nullptr, selector, sr_allocs, safepoints)) {
     return false;
   }
 
   // Now process CastPP->safepoints
   for (uint i = 0; i < casts.size(); i++) {
-    CastPPNode* cast = casts.at(i);
+    ConstraintCastNode* cast = casts.at(i);
     Unique_Node_List<SafePointNode> cast_sfpts;
 
     for (DUIterator_Fast jmax, j = cast->fast_outs(jmax); j < jmax; j++) {
       Node* use_use = cast->fast_out(j);
       if (use_use->is_SafePoint()) {
         cast_sfpts.push(use_use->as_SafePoint());
+      } else if (_compile->is_aot_deep_pea() && use_use->is_Phi() && reducible_merges.member(use_use->as_Phi())) {
+        continue;
       } else {
         assert(use_use->outcnt() == 0, "Only SafePoint users should be left.");
       }
     }
 
-    if (!reduce_phi_on_safepoints_helper(ophi, cast, selector, cast_sfpts)) {
+    if (!reduce_phi_on_safepoints_helper(ophi, cast, selector, sr_allocs, cast_sfpts)) {
       return false;
     }
   }
@@ -1328,7 +1845,10 @@ bool ConnectionGraph::reduce_phi_on_safepoints(PhiNode* ophi) {
 // SafePointScalarObjectNode for each scalar replaceable input. Each
 // SafePointScalarMergeNode may describe multiple scalar replaced objects -
 // check detailed description in SafePointScalarMergeNode class header.
-bool ConnectionGraph::reduce_phi_on_safepoints_helper(Node* ophi, Node* cast, Node* selector, const Unique_Node_List<SafePointNode>& safepoints) const {
+bool ConnectionGraph::reduce_phi_on_safepoints_helper(Node* ophi, Node* cast, Node* selector, const GrowableArray<AllocateNode*>& sr_allocs, const Unique_Node_List<SafePointNode>& safepoints) const {
+  if (safepoints.size() == 0) {
+    return true;
+  }
   PhaseMacroExpand mexp(*_igvn);
   Node* original_sfpt_parent =  cast != nullptr ? cast : ophi;
   const TypeOopPtr* merge_t = _igvn->type(original_sfpt_parent)->make_oopptr();
@@ -1336,7 +1856,10 @@ bool ConnectionGraph::reduce_phi_on_safepoints_helper(Node* ophi, Node* cast, No
   Node* nsr_merge_pointer = ophi;
   if (cast != nullptr) {
     const Type* new_t = merge_t->meet(TypePtr::NULL_PTR);
-    nsr_merge_pointer = _igvn->transform(ConstraintCastNode::make_cast_for_type(cast->in(0), cast->in(1), new_t, ConstraintCastNode::DependencyType::FloatingNarrowing, nullptr));
+    Node* nsr_cast = cast->is_CheckCastPP()
+      ? (Node*) new CheckCastPPNode(cast->in(0), cast->in(1), new_t, ConstraintCastNode::DependencyType::FloatingNarrowing, nullptr)
+      : ConstraintCastNode::make_cast_for_type(cast->in(0), cast->in(1), new_t, ConstraintCastNode::DependencyType::FloatingNarrowing, nullptr);
+    nsr_merge_pointer = _igvn->transform(nsr_cast);
   }
 
   for (uint spi = 0; spi < safepoints.size(); spi++) {
@@ -1369,17 +1892,8 @@ bool ConnectionGraph::reduce_phi_on_safepoints_helper(Node* ophi, Node* cast, No
     sfpt->add_req(selector);
     sfpt->jvms()->set_endoff(sfpt->req());
 
-    for (uint i = 1; i < ophi->req(); i++) {
-      Node* base = ophi->in(i);
-      JavaObjectNode* ptn = unique_java_object(base);
-
-      // If the base is not scalar replaceable we don't need to register information about
-      // it at this time.
-      if (ptn == nullptr || !ptn->scalar_replaceable()) {
-        continue;
-      }
-
-      AllocateNode* alloc = ptn->ideal_node()->as_Allocate();
+    for (int k = 0; k < sr_allocs.length(); k++) {
+      AllocateNode* alloc = sr_allocs.at(k);
       Unique_Node_List<ValueTypeNode> value_worklist;
 #ifdef ASSERT
       const Type* res_type = alloc->result_cast()->bottom_type();
@@ -1433,27 +1947,65 @@ bool ConnectionGraph::reduce_phi_on_safepoints_helper(Node* ophi, Node* cast, No
   return true;
 }
 
-void ConnectionGraph::reduce_phi(PhiNode* ophi, GrowableArray<Node*> &alloc_worklist) {
+void ConnectionGraph::reduce_phi(PhiNode* ophi, GrowableArray<Node*> &alloc_worklist, const Unique_Node_List<PhiNode>& reducible_merges) {
   bool delay = _igvn->delay_transform();
   _igvn->set_delay_transform(true);
   _igvn->hash_delete(ophi);
 
+  const Type* ophi_t = _igvn->type(ophi);
+  if (_compile->is_aot_deep_pea() && ophi_t != nullptr &&
+      ophi_t->make_ptr() != nullptr && ophi_t->make_ptr()->is_aryptr()) {
+    _compile->set_aot_deep_used_pea(true);
+    log_debug(aot, compilation)("AOTDeepPEA RAM reduced array merge phi=%d", ophi->_idx);
+  }
+
+  bool is_nested_merge = false;
+  if (_compile->is_aot_deep_pea()) {
+    for (uint i = 1; i < ophi->req(); i++) {
+      Node* u = unwrap_ram_cast(ophi->in(i));
+      if (u != nullptr && u != ophi && u->is_Phi() && reducible_merges.member(u->as_Phi())) {
+        is_nested_merge = true;
+        break;
+      }
+    }
+  }
+
   // Copying all users first because some will be removed and others won't.
   // Ophi also may acquire some new users as part of Cast reduction.
   // CastPPs also need to be processed before CmpPs.
-  Unique_Node_List<CastPPNode> castpps;
+  Unique_Node_List<ConstraintCastNode> castpps;
   Unique_Node_List<Node> others;
   for (DUIterator_Fast imax, i = ophi->fast_outs(imax); i < imax; i++) {
     Node* use = ophi->fast_out(i);
 
-    if (use->is_CastPP()) {
-      castpps.push(use->as_CastPP());
+    if (use->is_CastPP() || (_compile->is_aot_deep_pea() && use->is_CheckCastPP())) {
+      castpps.push(use->as_ConstraintCast());
+      if (use->is_CheckCastPP()) {
+        _compile->set_aot_deep_used_pea(true);
+      }
+      if (_compile->is_aot_deep_pea()) {
+        for (DUIterator_Fast jmax, j = use->fast_outs(jmax); j < jmax; j++) {
+          Node* uu = use->fast_out(j);
+          if (uu->is_Phi() && reducible_merges.member(uu->as_Phi())) {
+            is_nested_merge = true;
+            break;
+          }
+        }
+      }
     } else if (use->is_AddP() || use->is_Cmp()) {
       others.push(use);
+    } else if (_compile->is_aot_deep_pea() && use->is_Phi() && reducible_merges.member(use->as_Phi())) {
+      is_nested_merge = true;
     } else {
       // Safepoints to be processed later; other users aren't expected here
       assert(use->is_SafePoint(), "Unexpected user of reducible Phi %d -> %d:%s:%d", ophi->_idx, use->_idx, use->Name(), use->outcnt());
     }
+  }
+
+  if (is_nested_merge) {
+    _compile->set_aot_deep_used_pea(true);
+    log_debug(aot, compilation)("AOTDeepPEA RAM reduced nested phi=%d method=%s",
+                                ophi->_idx, _compile->method()->name()->as_utf8());
   }
 
   _compile->print_method(PHASE_EA_BEFORE_PHI_REDUCTION, 5, ophi);
@@ -1462,7 +2014,7 @@ void ConnectionGraph::reduce_phi(PhiNode* ophi, GrowableArray<Node*> &alloc_work
   // splitting CastPPs we make reference to the inputs of the Cmp that is used
   // by the If controlling the CastPP.
   for (uint i = 0; i < castpps.size(); i++) {
-    reduce_phi_on_castpp_field_load(castpps.at(i), alloc_worklist);
+    reduce_phi_on_castpp_field_load(castpps.at(i), alloc_worklist, reducible_merges);
     _compile->print_method(PHASE_EA_AFTER_PHI_CASTPP_REDUCTION, 6, castpps.at(i));
   }
 
@@ -1470,10 +2022,10 @@ void ConnectionGraph::reduce_phi(PhiNode* ophi, GrowableArray<Node*> &alloc_work
     Node* use = others.at(i);
 
     if (use->is_AddP()) {
-      reduce_phi_on_field_access(use, alloc_worklist);
+      reduce_phi_on_field_access(use, alloc_worklist, reducible_merges);
       _compile->print_method(PHASE_EA_AFTER_PHI_ADDP_REDUCTION, 6, use);
     } else if(use->is_Cmp()) {
-      reduce_phi_on_cmp(use);
+      reduce_phi_on_cmp(use, reducible_merges);
       _compile->print_method(PHASE_EA_AFTER_PHI_CMP_REDUCTION, 6, use);
     }
   }
@@ -1481,7 +2033,1246 @@ void ConnectionGraph::reduce_phi(PhiNode* ophi, GrowableArray<Node*> &alloc_work
   _igvn->set_delay_transform(delay);
 }
 
-void ConnectionGraph::reset_scalar_replaceable_entries(PhiNode* ophi) {
+// Phase 4 (AOTDeepPEA) helper: check whether a Store on a non-escaping instance
+// merge Phi can be eliminated (forwarding any matching direct Loads).
+bool ConnectionGraph::can_reduce_dead_merge_store(PhiNode* ophi, AddPNode* addp, StoreNode* st) const {
+  if (!_compile->is_aot_deep_pea() || ophi == nullptr || addp == nullptr || st == nullptr) {
+    return false;
+  }
+  const Type* phi_t = _igvn->type(ophi);
+  if (phi_t == nullptr || phi_t->make_ptr() == nullptr || !phi_t->make_ptr()->is_instptr()) {
+    return false;
+  }
+  if (st->is_mismatched_access() || !st->is_unordered() ||
+      st->in(MemNode::Address) != addp || st->in(MemNode::Memory) == nullptr) {
+    return false;
+  }
+  if (addp->in(AddPNode::Base) != ophi || addp->in(AddPNode::Address) != ophi ||
+      !addp->in(AddPNode::Offset)->is_Con()) {
+    return false;
+  }
+  intptr_t target_off = -1;
+  const Type* ot = _igvn->type(addp->in(AddPNode::Offset));
+  if (const TypeLong* tl = ot->isa_long(); tl != nullptr && tl->singleton()) {
+    target_off = (intptr_t)tl->get_con();
+  } else if (const TypeInt* ti = ot->isa_int(); ti != nullptr && ti->singleton()) {
+    target_off = (intptr_t)ti->get_con();
+  } else {
+    return false;
+  }
+
+  // Every input of ophi must be a NoEscape SR Op_Allocate instance.
+  if (ophi->req() < 2) {
+    return false;
+  }
+  for (uint i = 1; i < ophi->req(); i++) {
+    JavaObjectNode* ptn = unique_java_object(ophi->in(i));
+    if (ptn == nullptr || ptn->escape_state() != PointsToNode::NoEscape || !ptn->scalar_replaceable()) {
+      return false;
+    }
+    Node* ideal = ptn->ideal_node();
+    if (ideal == nullptr || ideal->Opcode() != Op_Allocate) {
+      return false;
+    }
+  }
+
+  // Zero SafePoint users on ophi or any CastPP of ophi (deopt cannot see stale pre-store fields).
+  for (DUIterator_Fast imax, i = ophi->fast_outs(imax); i < imax; i++) {
+    Node* u = ophi->fast_out(i);
+    if (u->is_SafePoint()) {
+      return false;
+    }
+    if (u->is_CastPP()) {
+      for (DUIterator_Fast jmax, j = u->fast_outs(jmax); j < jmax; j++) {
+        if (u->fast_out(j)->is_SafePoint()) {
+          return false;
+        }
+      }
+    }
+    if (u->is_AddP() && u != addp) {
+      const Type* uot = _igvn->type(u->in(AddPNode::Offset));
+      if (const TypeLong* utl = uot->isa_long(); utl != nullptr && utl->singleton() && (intptr_t)utl->get_con() == target_off) {
+        return false;
+      }
+      if (const TypeInt* uti = uot->isa_int(); uti != nullptr && uti->singleton() && (intptr_t)uti->get_con() == target_off) {
+        return false;
+      }
+    }
+  }
+
+  // At most 1 StoreNode user on addp.
+  int store_cnt = 0;
+  for (DUIterator_Fast imax, i = addp->fast_outs(imax); i < imax; i++) {
+    if (addp->fast_out(i)->is_Store()) {
+      store_cnt++;
+    }
+  }
+  if (store_cnt != 1) {
+    return false;
+  }
+
+  // Every direct Load output of st must read the exact same (addp, matching size).
+  for (DUIterator_Fast imax, i = st->fast_outs(imax); i < imax; i++) {
+    Node* su = st->fast_out(i);
+    if (su->is_Load()) {
+      LoadNode* ld = su->as_Load();
+      if (ld->in(MemNode::Address) != addp || ld->in(MemNode::Memory) != st ||
+          ld->is_mismatched_access() || ld->memory_size() != st->memory_size()) {
+        return false;
+      }
+    } else if (!(su->is_MergeMem() || su->is_Phi() || su->is_MemBar() ||
+                 su->is_Store() || su->is_Call() || su->Opcode() == Op_Return || su->is_SafePoint())) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+// Helper for Phase 4 (AOTDeepPEA): extract a constant offset from an AddP offset node.
+static bool pea_const_offset(Node* off_node, PhaseIterGVN* igvn, intptr_t& out_off) {
+  if (off_node == nullptr || !off_node->is_Con()) {
+    return false;
+  }
+  const Type* ot = igvn->type(off_node);
+  if (const TypeLong* tl = ot->isa_long(); tl != nullptr && tl->singleton()) {
+    out_off = (intptr_t)tl->get_con();
+    return true;
+  }
+  if (const TypeInt* ti = ot->isa_int(); ti != nullptr && ti->singleton()) {
+    out_off = (intptr_t)ti->get_con();
+    return true;
+  }
+  return false;
+}
+
+// Helper for Phase 4 (AOTDeepPEA): validate concrete instance klass for scalarization.
+static bool pea_valid_instance_klass(ciInstanceKlass* iklass, Compile* C) {
+  if (iklass == nullptr || !iklass->is_loaded() || !iklass->can_be_instantiated() ||
+      iklass->has_finalizer() ||
+      iklass->is_subclass_of(C->env()->Thread_klass()) ||
+      iklass->is_subclass_of(C->env()->Reference_klass())) {
+    return false;
+  }
+  int nfields = iklass->nof_nonstatic_fields();
+  if (nfields < 1 || nfields > EliminateAllocationFieldsLimit) {
+    return false;
+  }
+  for (int f = 0; f < nfields; f++) {
+    ciField* field = iklass->nonstatic_field_at(f);
+    if (field == nullptr || field->is_flat()) {
+      return false;
+    }
+    BasicType bt = field->layout_type();
+    if (!is_java_primitive(bt) && bt != T_OBJECT && bt != T_ARRAY) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Helper for Phase 4 (AOTDeepPEA): extract field values directly from InitializeNode.
+static bool pea_extract_init_values(AllocateNode* alloc, ciInstanceKlass* iklass,
+                                    PhaseIterGVN* igvn, GrowableArray<Node*>& out_vals,
+                                    bool decode_narrow_oop) {
+  InitializeNode* init = alloc->initialization();
+  if (init == nullptr) {
+    return false;
+  }
+  out_vals.clear();
+  int nfields = iklass->nof_nonstatic_fields();
+  for (int f = 0; f < nfields; f++) {
+    ciField* field = iklass->nonstatic_field_at(f);
+    BasicType bt = field->layout_type();
+    int offset = field->offset_in_bytes();
+    Node* cap = init->find_captured_store(offset, type2aelembytes(bt), igvn);
+    if (cap == nullptr) {
+      return false;
+    }
+    Node* val = nullptr;
+    if (cap->is_Store()) {
+      val = cap->in(MemNode::ValueIn);
+      if (is_subword_type(bt)) {
+        val = Compile::narrow_value(bt, val, TypeInt::INT, igvn, true);
+      } else if (decode_narrow_oop && UseCompressedOops && is_reference_type(bt) &&
+                 val->bottom_type()->is_narrowoop()) {
+        if (val->is_EncodeP()) {
+          val = val->in(1);
+        } else {
+          val = igvn->transform(new DecodeNNode(val, val->get_ptr_type()));
+        }
+      }
+    } else if (cap->is_Proj() && cap->in(0) == alloc) {
+      BasicType zbt = is_reference_type(bt) ? T_OBJECT : bt;
+      val = igvn->zerocon(zbt);
+    } else {
+      return false;
+    }
+    if (val == nullptr) {
+      return false;
+    }
+    out_vals.append(val);
+  }
+  return true;
+}
+
+// Helper: find nonstatic field index matching byte offset.
+static int pea_field_index_for_offset(ciInstanceKlass* iklass, intptr_t off) {
+  int nfields = iklass->nof_nonstatic_fields();
+  for (int f = 0; f < nfields; f++) {
+    if (iklass->nonstatic_field_at(f)->offset_in_bytes() == (int)off) {
+      return f;
+    }
+  }
+  return -1;
+}
+
+// Phase 4 (AOTDeepPEA, 2C): scalarize closed loop-carried clusters of non-escaping
+// immutable allocations (e.g., B6_loopRetainBest).
+bool ConnectionGraph::reduce_loop_allocation_clusters(GrowableArray<JavaObjectNode*>& non_escaped_allocs_worklist) {
+  if (!_compile->is_aot_deep_pea()) {
+    return false;
+  }
+  bool any_changed = false;
+  Unique_Node_List<PhiNode> visited_seeds;
+
+  for (int ai = 0; ai < non_escaped_allocs_worklist.length(); ai++) {
+    JavaObjectNode* seed_jobj = non_escaped_allocs_worklist.at(ai);
+    if (seed_jobj == nullptr || seed_jobj->escape_state() != PointsToNode::NoEscape ||
+        seed_jobj->scalar_replaceable()) {
+      continue;
+    }
+    Node* seed_ideal = seed_jobj->ideal_node();
+    if (seed_ideal == nullptr || seed_ideal->Opcode() != Op_Allocate) {
+      continue;
+    }
+    AllocateNode* seed_alloc = seed_ideal->as_Allocate();
+    Node* seed_res = seed_alloc->result_cast();
+    if (seed_res == nullptr || seed_res->outcnt() == 0) {
+      continue;
+    }
+
+    // Find a Phi consuming seed_res.
+    PhiNode* seed_phi = nullptr;
+    for (DUIterator_Fast imax, i = seed_res->fast_outs(imax); i < imax; i++) {
+      Node* u = seed_res->fast_out(i);
+      if (u->is_Phi() && !visited_seeds.member(u->as_Phi())) {
+        seed_phi = u->as_Phi();
+        break;
+      }
+    }
+    if (seed_phi == nullptr) {
+      continue;
+    }
+    visited_seeds.push(seed_phi);
+
+    const TypeInstPtr* seed_inst_t = _igvn->type(seed_res)->isa_instptr();
+    if (seed_inst_t == nullptr || !seed_inst_t->klass_is_exact()) {
+      continue;
+    }
+    ciInstanceKlass* iklass = seed_inst_t->instance_klass();
+    if (!pea_valid_instance_klass(iklass, _compile)) {
+      continue;
+    }
+    int nfields = iklass->nof_nonstatic_fields();
+
+    // BFS closed cluster of Phis and Allocate nodes.
+    Unique_Node_List<PhiNode> cluster_phis;
+    Unique_Node_List<Node> cluster_allocs;
+    GrowableArray<Node*> cluster_res_nodes;
+    cluster_phis.push(seed_phi);
+    bool ok = true;
+    bool has_loop_phi = false;
+    const uint kMaxCluster = 64;
+
+    for (uint pi = 0; pi < cluster_phis.size() && ok; pi++) {
+      PhiNode* phi = cluster_phis.at(pi);
+      if (phi->in(0) == nullptr || !phi->in(0)->is_Region() || phi->req() < 2) {
+        ok = false; break;
+      }
+      if (phi->in(0)->is_Loop()) {
+        has_loop_phi = true;
+      }
+      // Check inputs.
+      for (uint r = 1; r < phi->req(); r++) {
+        Node* in = phi->in(r);
+        if (in == nullptr) {
+          ok = false; break;
+        }
+        if (in->is_Phi()) {
+          if (cluster_phis.size() >= kMaxCluster && !cluster_phis.member(in->as_Phi())) {
+            ok = false; break;
+          }
+          cluster_phis.push(in->as_Phi());
+        } else {
+          AllocateNode* in_alloc = AllocateNode::Ideal_allocation(in);
+          if (in_alloc == nullptr || in_alloc->Opcode() != Op_Allocate ||
+              in_alloc->result_cast() != in) {
+            ok = false; break;
+          }
+          PointsToNode* in_ptn = ptnode_adr(in_alloc->_idx);
+          if (in_ptn == nullptr || in_ptn->escape_state() != PointsToNode::NoEscape) {
+            ok = false; break;
+          }
+          const TypeInstPtr* in_t = _igvn->type(in)->isa_instptr();
+          if (in_t == nullptr || !in_t->klass_is_exact() || in_t->instance_klass() != iklass) {
+            ok = false; break;
+          }
+          if (!cluster_allocs.member(in_alloc)) {
+            if (cluster_allocs.size() >= kMaxCluster) {
+              ok = false; break;
+            }
+            cluster_allocs.push(in_alloc);
+            cluster_res_nodes.append(in);
+          }
+        }
+      }
+      if (!ok) {
+        break;
+      }
+      // Check outputs.
+      for (DUIterator_Fast imax, i = phi->fast_outs(imax); i < imax; i++) {
+        Node* u = phi->fast_out(i);
+        if (u->is_Phi()) {
+          if (cluster_phis.size() >= kMaxCluster && !cluster_phis.member(u->as_Phi())) {
+            ok = false; break;
+          }
+          cluster_phis.push(u->as_Phi());
+        } else if (u->is_AddP()) {
+          intptr_t off = -1;
+          if (u->in(AddPNode::Base) != phi || u->in(AddPNode::Address) != phi ||
+              !pea_const_offset(u->in(AddPNode::Offset), _igvn, off)) {
+            ok = false; break;
+          }
+          int fi = pea_field_index_for_offset(iklass, off);
+          if (fi < 0) {
+            ok = false; break;
+          }
+          BasicType fbt = iklass->nonstatic_field_at(fi)->layout_type();
+          for (DUIterator_Fast jmax, j = u->fast_outs(jmax); j < jmax; j++) {
+            Node* uu = u->fast_out(j);
+            if (!uu->is_Load()) {
+              ok = false; break;
+            }
+            LoadNode* ld = uu->as_Load();
+            if (ld->is_mismatched_access() || !ld->is_unordered() ||
+                ld->in(MemNode::Address) != u) {
+              ok = false; break;
+            }
+            const Type* lt = ld->bottom_type();
+            if (lt->is_narrowklass() || lt->is_klassptr()) {
+              ok = false; break;
+            }
+            if (is_reference_type(fbt)) {
+              if (!lt->is_oopptr() && !lt->is_narrowoop()) {
+                ok = false; break;
+              }
+            }
+          }
+          if (!ok) {
+            break;
+          }
+        } else if (u->is_SafePoint()) {
+          SafePointNode* sfpt = u->as_SafePoint();
+          if (sfpt->is_Call() && sfpt->as_Call()->has_non_debug_use(phi)) {
+            ok = false; break;
+          }
+          if (sfpt->jvms() == nullptr || sfpt->jvms()->endoff() != sfpt->req()) {
+            ok = false; break;
+          }
+        } else {
+          ok = false; break;
+        }
+      }
+    }
+
+    if (!ok || !has_loop_phi || cluster_allocs.size() == 0) {
+      if (seed_phi->in(0) != nullptr && seed_phi->in(0)->is_Loop()) {
+        log_debug(aot, compilation)("AOTDeepPEA loop-cluster rejected seed_phi=%d (ok=%d has_loop=%d allocs=%u)",
+                                    seed_phi->_idx, ok ? 1 : 0, has_loop_phi ? 1 : 0, cluster_allocs.size());
+      }
+      continue;
+    }
+
+    // Collect safepoints and check aliasing (<= 1 distinct cluster node per safepoint).
+    Unique_Node_List<SafePointNode> cluster_sfpts;
+    for (uint pi = 0; pi < cluster_phis.size(); pi++) {
+      PhiNode* phi = cluster_phis.at(pi);
+      for (DUIterator_Fast imax, i = phi->fast_outs(imax); i < imax; i++) {
+        Node* u = phi->fast_out(i);
+        if (u->is_SafePoint()) {
+          cluster_sfpts.push(u->as_SafePoint());
+        }
+      }
+    }
+    for (uint si = 0; si < cluster_sfpts.size() && ok; si++) {
+      SafePointNode* sfpt = cluster_sfpts.at(si);
+      JVMState* jvms = sfpt->jvms();
+      Node* seen = nullptr;
+      for (uint di = jvms->debug_start(); di < jvms->debug_end(); di++) {
+        Node* d = sfpt->in(di);
+        bool in_cluster = (d->is_Phi() && cluster_phis.member(d->as_Phi()));
+        if (!in_cluster) {
+          for (int ri = 0; ri < cluster_res_nodes.length(); ri++) {
+            if (cluster_res_nodes.at(ri) == d) {
+              in_cluster = true; break;
+            }
+          }
+        }
+        if (in_cluster) {
+          if (seen == nullptr) {
+            seen = d;
+          } else if (seen != d) {
+            ok = false; break;
+          }
+        }
+      }
+    }
+    if (!ok) {
+      log_debug(aot, compilation)("AOTDeepPEA loop-cluster rejected seed_phi=%d: safepoint aliasing", seed_phi->_idx);
+      continue;
+    }
+
+    // Verify all cluster allocs are immutable (no post-init Store) and extract field values.
+    int n_phis = (int)cluster_phis.size();
+    int n_allocs = (int)cluster_allocs.size();
+    GrowableArray<GrowableArray<Node*>*> alloc_vals(n_allocs);
+    for (int a = 0; a < n_allocs && ok; a++) {
+      AllocateNode* al = cluster_allocs.at(a)->as_Allocate();
+      Node* res = al->result_cast();
+      for (DUIterator_Fast imax, i = res->fast_outs(imax); i < imax; i++) {
+        Node* u = res->fast_out(i);
+        if (u->is_AddP()) {
+          for (DUIterator_Fast jmax, j = u->fast_outs(jmax); j < jmax; j++) {
+            Node* uu = u->fast_out(j);
+            if (uu->is_Store() || uu->is_LoadStore()) {
+              ok = false; break;
+            }
+          }
+        }
+        if (!ok) break;
+      }
+      if (!ok) break;
+      GrowableArray<Node*>* vals = new GrowableArray<Node*>(nfields);
+      if (!pea_extract_init_values(al, iklass, _igvn, *vals, /*decode_narrow_oop=*/true)) {
+        ok = false; break;
+      }
+      alloc_vals.append(vals);
+    }
+    if (!ok) {
+      log_debug(aot, compilation)("AOTDeepPEA loop-cluster rejected seed_phi=%d: mutable/unextractable init", seed_phi->_idx);
+      continue;
+    }
+
+    // Build field Phis for every Phi in cluster_phis.
+    GrowableArray<PhiNode*> field_phis(n_phis * nfields);
+    for (int p = 0; p < n_phis; p++) {
+      PhiNode* orig_phi = cluster_phis.at(p);
+      for (int f = 0; f < nfields; f++) {
+        ciField* field = iklass->nonstatic_field_at(f);
+        BasicType bt = field->layout_type();
+        const Type* ft = nullptr;
+        if (is_java_primitive(bt)) {
+          ft = Type::get_const_basic_type(bt);
+        } else {
+          ft = TypeOopPtr::BOTTOM;
+        }
+        PhiNode* fphi = PhiNode::make(orig_phi->in(0), _compile->top(), ft);
+        field_phis.append(fphi);
+      }
+    }
+
+    // Wire all field Phi inputs.
+    for (int p = 0; p < n_phis; p++) {
+      PhiNode* orig_phi = cluster_phis.at(p);
+      for (uint r = 1; r < orig_phi->req(); r++) {
+        Node* in = orig_phi->in(r);
+        if (in->is_Phi()) {
+          int target_p = -1;
+          for (int q = 0; q < n_phis; q++) {
+            if (cluster_phis.at(q) == in->as_Phi()) {
+              target_p = q; break;
+            }
+          }
+          assert(target_p >= 0, "cluster phi must exist");
+          for (int f = 0; f < nfields; f++) {
+            field_phis.at(p * nfields + f)->set_req(r, field_phis.at(target_p * nfields + f));
+          }
+        } else {
+          int target_a = -1;
+          for (int a = 0; a < n_allocs; a++) {
+            if (cluster_allocs.at(a)->as_Allocate()->result_cast() == in) {
+              target_a = a; break;
+            }
+          }
+          assert(target_a >= 0, "cluster alloc must exist");
+          for (int f = 0; f < nfields; f++) {
+            field_phis.at(p * nfields + f)->set_req(r, alloc_vals.at(target_a)->at(f));
+          }
+        }
+      }
+    }
+    for (int i = 0; i < field_phis.length(); i++) {
+      _igvn->register_new_node_with_optimizer(field_phis.at(i));
+    }
+
+    // Replace all AddP -> Load uses of cluster_phis with field_phis.
+    for (int p = 0; p < n_phis; p++) {
+      PhiNode* orig_phi = cluster_phis.at(p);
+      for (int i = orig_phi->outcnt() - 1; i >= 0; ) {
+        Node* u = orig_phi->raw_out(i);
+        if (u->is_AddP()) {
+          intptr_t off = -1;
+          bool has_off = pea_const_offset(u->in(AddPNode::Offset), _igvn, off);
+          assert(has_off, "offset checked above");
+          int fi = pea_field_index_for_offset(iklass, off);
+          assert(fi >= 0, "field checked above");
+          Node* repl = field_phis.at(p * nfields + fi);
+          for (int j = u->outcnt() - 1; j >= 0; ) {
+            Node* uu = u->raw_out(j);
+            if (uu->is_Load()) {
+              Node* ld_repl = repl;
+              if (UseCompressedOops && uu->bottom_type()->is_narrowoop() &&
+                  !ld_repl->bottom_type()->is_narrowoop()) {
+                ld_repl = _igvn->transform(new EncodePNode(ld_repl, uu->bottom_type()));
+              }
+              _igvn->replace_node(uu, ld_repl);
+            }
+            --j;
+            j = MIN2(j, (int)u->outcnt() - 1);
+          }
+          if (u->outcnt() == 0) {
+            _igvn->remove_dead_node(u, PhaseIterGVN::NodeOrigin::Graph);
+          }
+        }
+        --i;
+        i = MIN2(i, (int)orig_phi->outcnt() - 1);
+      }
+    }
+
+    // Rewrite SafePoint debug uses to SafePointScalarObjectNode.
+    const TypeOopPtr* exact_inst_t = seed_inst_t->cast_to_instance_id(TypeOopPtr::InstanceBot);
+    for (int p = 0; p < n_phis; p++) {
+      PhiNode* orig_phi = cluster_phis.at(p);
+      Unique_Node_List<SafePointNode> phi_sfpts;
+      for (DUIterator_Fast imax, i = orig_phi->fast_outs(imax); i < imax; i++) {
+        Node* u = orig_phi->fast_out(i);
+        if (u->is_SafePoint()) {
+          phi_sfpts.push(u->as_SafePoint());
+        }
+      }
+      for (uint si = 0; si < phi_sfpts.size(); si++) {
+        SafePointNode* sfpt = phi_sfpts.at(si);
+        SafePointNode::NodeEdgeTempStorage non_debug_edges_worklist(*_igvn);
+        sfpt->remove_non_debug_edges(non_debug_edges_worklist);
+        JVMState* jvms = sfpt->jvms();
+        uint first_ind = sfpt->req() - jvms->scloff();
+        SafePointScalarObjectNode* sobj = new SafePointScalarObjectNode(
+            exact_inst_t, cluster_allocs.at(0), first_ind, jvms->depth(), nfields);
+        sobj->init_req(0, _compile->root());
+        _igvn->register_new_node_with_optimizer(sobj);
+        for (int f = 0; f < nfields; f++) {
+          sfpt->add_req(field_phis.at(p * nfields + f));
+        }
+        jvms->set_endoff(sfpt->req());
+        sfpt->replace_edges_in_range(orig_phi, sobj, jvms->debug_start(), jvms->debug_end(), _igvn);
+        non_debug_edges_worklist.remove_edge_if_present(orig_phi);
+        sfpt->restore_non_debug_edges(non_debug_edges_worklist);
+        _igvn->_worklist.push(sfpt);
+      }
+      visited_seeds.push(orig_phi);
+    }
+
+    // Explicitly break the dead cluster_phis cycle so orig_phis detach from Region/Loop/Allocates.
+    for (int p = 0; p < n_phis; p++) {
+      PhiNode* orig_phi = cluster_phis.at(p);
+      _igvn->replace_node(orig_phi, _compile->top());
+    }
+
+    for (int i = 0; i < field_phis.length(); i++) {
+      _igvn->_worklist.push(field_phis.at(i));
+    }
+    _compile->set_aot_deep_used_pea(true);
+    _compile->set_aot_pea_progress(true);
+    any_changed = true;
+    log_debug(aot, compilation)("AOTDeepPEA loop-cluster scalarized %d phis, %d allocs (%s)",
+                                n_phis, n_allocs, iklass->name()->as_utf8());
+  }
+  return any_changed;
+}
+
+// Helper for Phase 4 (AOTDeepPEA, 2D): bounded DFS checking if root depends on any of target nodes.
+static bool pea_depends_on(Node* root, Node* a1, Node* a2, Node* a3) {
+  if (root == nullptr) {
+    return false;
+  }
+  GrowableArray<Node*> stack;
+  Unique_Node_List<Node> seen;
+  stack.push(root);
+  seen.push(root);
+  int steps = 0;
+  while (stack.length() > 0) {
+    if (++steps > 64) {
+      return true; // Conservative bailout
+    }
+    Node* cur = stack.pop();
+    if (cur == a1 || cur == a2 || cur == a3) {
+      return true;
+    }
+    if (cur->is_CFG() || cur->is_Root() || cur->is_Start() || cur->is_Con()) {
+      continue;
+    }
+    for (uint i = 0; i < cur->req(); i++) {
+      Node* in = cur->in(i);
+      if (in != nullptr && !seen.member(in)) {
+        seen.push(in);
+        stack.push(in);
+      }
+    }
+  }
+  return false;
+}
+
+// Phase 4 (AOTDeepPEA, 2D): sink an escaping allocation into a cold branch of a
+// clean 2-way diamond (e.g., B1_rareEscapeBranch).
+bool ConnectionGraph::sink_partial_escape_allocs(GrowableArray<JavaObjectNode*>& java_objects_worklist) {
+  if (!_compile->is_aot_deep_pea()) {
+    return false;
+  }
+  bool any_changed = false;
+
+  for (int ji = 0; ji < java_objects_worklist.length(); ji++) {
+    JavaObjectNode* jobj = java_objects_worklist.at(ji);
+    if (jobj == nullptr || jobj->escape_state() == PointsToNode::NoEscape) {
+      continue;
+    }
+    Node* ideal = jobj->ideal_node();
+    if (ideal == nullptr || ideal->Opcode() != Op_Allocate) {
+      continue;
+    }
+    AllocateNode* alloc = ideal->as_Allocate();
+    Node* res = alloc->result_cast();
+    if (res == nullptr || !res->is_CheckCastPP()) {
+      continue;
+    }
+    const TypeInstPtr* inst_t = _igvn->type(res)->isa_instptr();
+    if (inst_t == nullptr || !inst_t->klass_is_exact()) {
+      continue;
+    }
+    ciInstanceKlass* iklass = inst_t->instance_klass();
+    if (!pea_valid_instance_klass(iklass, _compile)) {
+      continue;
+    }
+    InitializeNode* init = alloc->initialization();
+    if (init == nullptr) {
+      continue;
+    }
+    CallProjections* projs = alloc->extract_projections(/*separate_io_proj=*/true, /*do_asserts=*/false);
+    Node* ctrl_before = alloc->in(TypeFunc::Control);
+    Node* io_before   = alloc->in(TypeFunc::I_O);
+    Node* mem_before  = alloc->in(TypeFunc::Memory);
+    Node* alloc_ctrl  = projs->fallthrough_proj;
+    Node* alloc_io    = projs->fallthrough_ioproj;    // normal fallthrough I_O only (may be null)
+    Node* alloc_mem   = projs->fallthrough_memproj;   // normal fallthrough Memory only
+    Node* fallthrough = projs->fallthrough_catchproj;
+    Node* catch_ex    = projs->catchall_catchproj;
+    Node* init_ctrl   = init->proj_out_or_null(TypeFunc::Control);
+    Node* init_mem    = init->proj_out_or_null(TypeFunc::Memory);
+    if (ctrl_before == nullptr || io_before == nullptr || mem_before == nullptr ||
+        alloc_ctrl == nullptr || alloc_mem == nullptr || fallthrough == nullptr ||
+        init_ctrl == nullptr || init_mem == nullptr) {
+      log_debug(aot, compilation)("AOTDeepPEA sink skipped %s alloc=%d (%s): missing proj",
+                                  _compile->method()->name()->as_utf8(), alloc->_idx, iklass->name()->as_utf8());
+      continue;
+    }
+
+    // Collect all Memory projections of init (AliasIdxRaw + every NarrowMemProjNode).
+    Unique_Node_List<Node> init_mem_projs;
+    for (DUIterator_Fast imax, i = init->fast_outs(imax); i < imax; i++) {
+      Node* p = init->fast_out(i);
+      if (p->is_Proj() && p->as_Proj()->_con == TypeFunc::Memory) {
+        init_mem_projs.push(p);
+      }
+    }
+
+    // Verify CatchNode / fallthrough shape after alloc.
+    Node* after_alloc = alloc_ctrl->unique_ctrl_out_or_null();
+    if (after_alloc == nullptr || !after_alloc->is_Catch() ||
+        init->in(TypeFunc::Control) != fallthrough) {
+      log_debug(aot, compilation)("AOTDeepPEA sink skipped %s alloc=%d (%s): bad Catch/fallthrough/init ctrl",
+                                  _compile->method()->name()->as_utf8(), alloc->_idx, iklass->name()->as_utf8());
+      continue;
+    }
+
+    // Optionally step past a constructor MemBarStoreStore or MemBarRelease barrier
+    // emitted for final-field classes (e.g., String, HashMap$Node, Record).
+    MemBarNode* ctor_mb = nullptr;
+    Node* tail_ctrl = init_ctrl;
+    Node* ctor_mb_mem = nullptr;
+    Node* after_init = init_ctrl->unique_ctrl_out_or_null();
+    Node* raw_addr = alloc->proj_out_or_null(AllocateNode::RawAddress);
+    if (after_init != nullptr &&
+        (after_init->Opcode() == Op_MemBarStoreStore ||
+         (after_init->Opcode() == Op_MemBarRelease &&
+          after_init->req() > MemBarNode::Precedent &&
+          (after_init->in(MemBarNode::Precedent) == res ||
+           (raw_addr != nullptr && after_init->in(MemBarNode::Precedent) == raw_addr))))) {
+      MemBarNode* mb = after_init->as_MemBar();
+      Node* mb_ctrl = mb->proj_out_or_null(TypeFunc::Control);
+      Node* mb_mem = mb->proj_out_or_null(TypeFunc::Memory);
+      if (mb_ctrl != nullptr && mb_mem != nullptr) {
+        ctor_mb = mb;
+        tail_ctrl = mb_ctrl;
+        ctor_mb_mem = mb_mem;
+        init_mem_projs.push(ctor_mb_mem);
+      }
+    }
+
+    // Require tail_ctrl directly feeds an exact IfNode with a cold branch.
+    Node* iff_node = tail_ctrl->unique_ctrl_out_or_null();
+    if (iff_node == nullptr || iff_node->Opcode() != Op_If) {
+      log_debug(aot, compilation)("AOTDeepPEA sink skipped %s alloc=%d (%s): init_ctrl feeds op=%d",
+                                  _compile->method()->name()->as_utf8(), alloc->_idx, iklass->name()->as_utf8(),
+                                  iff_node != nullptr ? iff_node->Opcode() : -1);
+      continue;
+    }
+    IfNode* iff = iff_node->as_If();
+    Node* cold_proj = nullptr;
+    Node* hot_proj = nullptr;
+    if (iff->_prob <= 0.10f) {
+      cold_proj = iff->proj_out_or_null(1); // IfTrue
+      hot_proj  = iff->proj_out_or_null(0); // IfFalse
+    } else if (iff->_prob >= 0.90f) {
+      cold_proj = iff->proj_out_or_null(0); // IfFalse
+      hot_proj  = iff->proj_out_or_null(1); // IfTrue
+    } else {
+      log_debug(aot, compilation)("AOTDeepPEA sink skipped %s alloc=%d (%s): prob=%.5f not cold",
+                                  _compile->method()->name()->as_utf8(), alloc->_idx, iklass->name()->as_utf8(), iff->_prob);
+      continue;
+    }
+    if (cold_proj == nullptr || hot_proj == nullptr) {
+      continue;
+    }
+
+    // Require hot_proj goes directly to a 2-input exact RegionNode.
+    Node* merge_node = hot_proj->unique_ctrl_out_or_null();
+    if (merge_node == nullptr || !Node::is_exact<Op_Region>(merge_node) || merge_node->req() != 3) {
+      log_debug(aot, compilation)("AOTDeepPEA sink skipped %s alloc=%d (%s): hot_proj feeds op=%d (req=%u, prob=%.5f)",
+                                  _compile->method()->name()->as_utf8(), alloc->_idx, iklass->name()->as_utf8(),
+                                  merge_node != nullptr ? merge_node->Opcode() : -1,
+                                  merge_node != nullptr ? merge_node->req() : 0, iff->_prob);
+      continue;
+    }
+    RegionNode* merge_region = merge_node->as_Region();
+    uint hot_idx = (merge_region->in(1) == hot_proj) ? 1 : ((merge_region->in(2) == hot_proj) ? 2 : 0);
+    if (hot_idx == 0) {
+      continue;
+    }
+    uint cold_idx = 3 - hot_idx;
+
+    // Walk straight-line CFG from cold_proj to merge_region->in(cold_idx).
+    Unique_Node_List<Node> cold_path_ctrls;
+    Node* cur = cold_proj;
+    bool reached_merge = false;
+    for (int step = 0; step < 16; step++) {
+      cold_path_ctrls.push(cur);
+      if (cur == merge_region->in(cold_idx)) {
+        reached_merge = true;
+        break;
+      }
+      Node* next = cur->unique_ctrl_out_or_null();
+      if (next == nullptr || next->is_Region() || next->is_If() || next->is_Call()) {
+        break;
+      }
+      if (!(next->is_MemBar() || next->is_Proj() || next->is_Mach())) {
+        break;
+      }
+      cur = next;
+    }
+    if (!reached_merge) {
+      log_debug(aot, compilation)("AOTDeepPEA sink skipped %s alloc=%d (%s): cold path not straight-line to merge",
+                                  _compile->method()->name()->as_utf8(), alloc->_idx, iklass->name()->as_utf8());
+      continue;
+    }
+    Node* cold_first = cold_proj->unique_ctrl_out_or_null();
+    if (cold_first == nullptr || cold_first == alloc) {
+      continue;
+    }
+
+    // Condition must not depend on alloc / res / init.
+    if (pea_depends_on(iff->in(1), alloc, res, init)) {
+      log_debug(aot, compilation)("AOTDeepPEA sink skipped %s alloc=%d (%s): iff cond depends on alloc/res/init",
+                                  _compile->method()->name()->as_utf8(), alloc->_idx, iklass->name()->as_utf8());
+      continue;
+    }
+
+    // Extract field values from InitializeNode.
+    GrowableArray<Node*> init_vals;
+    if (!pea_extract_init_values(alloc, iklass, _igvn, init_vals, /*decode_narrow_oop=*/true)) {
+      log_debug(aot, compilation)("AOTDeepPEA sink skipped alloc=%d: cannot extract init values", alloc->_idx);
+      continue;
+    }
+
+    // Validate all users of res (and EncodeP(res)).
+    Unique_Node_List<Node> post_merge_loads;
+    Unique_Node_List<Node> escape_store_nodes;
+    bool users_ok = true;
+    int escape_stores = 0;
+    for (DUIterator_Fast imax, i = res->fast_outs(imax); i < imax && users_ok; i++) {
+      Node* u = res->fast_out(i);
+      if (u->is_AddP()) {
+        intptr_t off = -1;
+        if (u->in(AddPNode::Base) != res || u->in(AddPNode::Address) != res ||
+            !pea_const_offset(u->in(AddPNode::Offset), _igvn, off)) {
+          users_ok = false; break;
+        }
+        if (pea_field_index_for_offset(iklass, off) < 0) {
+          users_ok = false; break;
+        }
+        for (DUIterator_Fast jmax, j = u->fast_outs(jmax); j < jmax; j++) {
+          Node* uu = u->fast_out(j);
+          if (!uu->is_Load()) {
+            users_ok = false; break;
+          }
+          LoadNode* ld = uu->as_Load();
+          if (ld->is_mismatched_access() || !ld->is_unordered()) {
+            users_ok = false; break;
+          }
+          Node* lc = ld->in(0);
+          if (lc != nullptr && cold_path_ctrls.member(lc)) {
+            continue; // Read inside cold branch stays as-is
+          }
+          post_merge_loads.push(ld);
+        }
+      } else if (u->is_Store() || u->is_EncodeP()) {
+        // Escaping store (directly or via EncodeP) must execute on cold_path_ctrls.
+        if (u->is_Store()) {
+          StoreNode* st = u->as_Store();
+          bool in_cold = (st->in(0) != nullptr && cold_path_ctrls.member(st->in(0)));
+          if (!in_cold) {
+            Node* m = st->in(MemNode::Memory);
+            for (int h = 0; h < 4 && m != nullptr && !in_cold; h++) {
+              if (m->is_Proj() && m->in(0) != nullptr && cold_path_ctrls.member(m->in(0))) {
+                in_cold = true;
+              } else if (m->is_Mem()) {
+                m = m->in(MemNode::Memory);
+              } else {
+                break;
+              }
+            }
+          }
+          if (!in_cold || pea_depends_on(st->in(MemNode::Address), alloc, res, init)) {
+            users_ok = false; break;
+          }
+          escape_store_nodes.push(st);
+          escape_stores++;
+        } else {
+          // EncodeP: all its uses must be cold-path escaping stores.
+          for (DUIterator_Fast jmax, j = u->fast_outs(jmax); j < jmax; j++) {
+            Node* eu = u->fast_out(j);
+            if (!eu->is_Store()) {
+              users_ok = false; break;
+            }
+            StoreNode* st = eu->as_Store();
+            bool in_cold = (st->in(0) != nullptr && cold_path_ctrls.member(st->in(0)));
+            if (!in_cold) {
+              Node* m = st->in(MemNode::Memory);
+              for (int h = 0; h < 4 && m != nullptr && !in_cold; h++) {
+                if (m->is_Proj() && m->in(0) != nullptr && cold_path_ctrls.member(m->in(0))) {
+                  in_cold = true;
+                } else if (m->is_Mem()) {
+                  m = m->in(MemNode::Memory);
+                } else {
+                  break;
+                }
+              }
+            }
+            if (!in_cold || pea_depends_on(st->in(MemNode::Address), alloc, res, init)) {
+              users_ok = false; break;
+            }
+            escape_store_nodes.push(st);
+            escape_stores++;
+          }
+        }
+      } else if (u->is_SafePoint()) {
+        if (u->in(0) == nullptr || !cold_path_ctrls.member(u->in(0))) {
+          users_ok = false; break;
+        }
+      } else if (ctor_mb != nullptr && u == ctor_mb) {
+        continue; // Constructor barrier moves into cold branch with init
+      } else {
+        users_ok = false; break;
+      }
+    }
+    if (!users_ok || escape_stores == 0) {
+      log_debug(aot, compilation)("AOTDeepPEA sink skipped %s alloc=%d (%s): users_ok=%d escape_stores=%d",
+                                  _compile->method()->name()->as_utf8(), alloc->_idx, iklass->name()->as_utf8(),
+                                  users_ok ? 1 : 0, escape_stores);
+      continue;
+    }
+
+    // Pre-mutation validation: no stray pinned outputs on init_ctrl (and tail_ctrl if ctor_mb present).
+    bool ctrl_outs_ok = true;
+    for (DUIterator_Fast imax, i = init_ctrl->fast_outs(imax); i < imax; i++) {
+      Node* u = init_ctrl->fast_out(i);
+      Node* expected_ctrl = (ctor_mb != nullptr) ? (Node*)ctor_mb : iff_node;
+      if (u != expected_ctrl && u != res) {
+        log_debug(aot, compilation)("AOTDeepPEA sink skipped %s alloc=%d (%s): stray init_ctrl out op=%d",
+                                    _compile->method()->name()->as_utf8(), alloc->_idx, iklass->name()->as_utf8(),
+                                    u->Opcode());
+        ctrl_outs_ok = false;
+        break;
+      }
+    }
+    if (ctrl_outs_ok && ctor_mb != nullptr) {
+      for (DUIterator_Fast imax, i = tail_ctrl->fast_outs(imax); i < imax; i++) {
+        Node* u = tail_ctrl->fast_out(i);
+        if (u != iff_node && u != res) {
+          log_debug(aot, compilation)("AOTDeepPEA sink skipped %s alloc=%d (%s): stray tail_ctrl out op=%d",
+                                      _compile->method()->name()->as_utf8(), alloc->_idx, iklass->name()->as_utf8(),
+                                      u->Opcode());
+          ctrl_outs_ok = false;
+          break;
+        }
+      }
+    }
+    if (!ctrl_outs_ok) {
+      continue;
+    }
+
+    // Pre-mutation validation: no stray pinned outputs on fallthrough.
+    for (DUIterator_Fast imax, i = fallthrough->fast_outs(imax); i < imax; i++) {
+      Node* u = fallthrough->fast_out(i);
+      bool ok_ft = (u == init || u == res ||
+                    (u->is_AddP() && u->in(AddPNode::Base) == res && u->in(AddPNode::Address) == res) ||
+                    (u->is_Store() && init->find_edge(u) >= 0));
+      if (!ok_ft) {
+        log_debug(aot, compilation)("AOTDeepPEA sink skipped %s alloc=%d (%s): stray fallthrough out op=%d",
+                                    _compile->method()->name()->as_utf8(), alloc->_idx, iklass->name()->as_utf8(),
+                                    u->Opcode());
+        ctrl_outs_ok = false;
+        break;
+      }
+    }
+    if (!ctrl_outs_ok) {
+      continue;
+    }
+
+    // Collect MergeMem nodes wrapping any projection in init_mem_projs (including ctor_mb_mem).
+    Unique_Node_List<Node> mm_afters;
+    for (uint mpi = 0; mpi < init_mem_projs.size(); mpi++) {
+      Node* mp = init_mem_projs.at(mpi);
+      for (DUIterator_Fast imax, i = mp->fast_outs(imax); i < imax; i++) {
+        Node* u = mp->fast_out(i);
+        if (u->is_MergeMem()) {
+          mm_afters.push(u);
+        }
+      }
+    }
+
+    // Pre-mutation validation of post_merge_loads.
+    bool loads_ok = true;
+    for (uint li = 0; li < post_merge_loads.size(); li++) {
+      LoadNode* ld = post_merge_loads.at(li)->as_Load();
+      Node* addp = ld->in(MemNode::Address);
+      if (addp->in(0) != nullptr && !cold_path_ctrls.member(addp->in(0))) {
+        log_debug(aot, compilation)("AOTDeepPEA sink skipped %s alloc=%d (%s): post_merge_load addp ctrl op=%d",
+                                    _compile->method()->name()->as_utf8(), alloc->_idx, iklass->name()->as_utf8(),
+                                    addp->in(0)->Opcode());
+        loads_ok = false;
+        break;
+      }
+      Node* ld_mem = ld->in(MemNode::Memory);
+      bool mem_ok = (init_mem_projs.member(ld_mem) || ld_mem == alloc_mem ||
+                     mm_afters.member(ld_mem) ||
+                     ld_mem == mem_before ||
+                     (ld_mem->is_Phi() && ld_mem->in(0) == merge_region));
+      if (!mem_ok && mem_before->is_MergeMem()) {
+        const TypePtr* adr_t = _igvn->type(addp)->isa_ptr();
+        if (adr_t != nullptr) {
+          int alias_idx = _compile->get_alias_index(adr_t);
+          if (ld_mem == mem_before->as_MergeMem()->memory_at(alias_idx)) {
+            mem_ok = true;
+          }
+        }
+      }
+      if (!mem_ok) {
+        log_debug(aot, compilation)("AOTDeepPEA sink skipped %s alloc=%d (%s): post_merge_load unexpected mem op=%d",
+                                    _compile->method()->name()->as_utf8(), alloc->_idx, iklass->name()->as_utf8(),
+                                    ld_mem != nullptr ? ld_mem->Opcode() : -1);
+        loads_ok = false;
+        break;
+      }
+    }
+    if (!loads_ok) {
+      continue;
+    }
+
+    // Pre-mutation validation of memory users of alloc_mem, mm_afters, and all init_mem_projs.
+    Node* ex_region = (catch_ex != nullptr) ? catch_ex->unique_ctrl_out_or_null() : nullptr;
+    auto is_ex_user = [&](Node* u) -> bool {
+      return u == catch_ex ||
+             (catch_ex != nullptr && u->req() > 0 && u->in(0) == catch_ex) ||
+             (ex_region != nullptr && (u == ex_region || (u->req() > 0 && u->in(0) == ex_region)));
+    };
+    auto is_cold_mem_user = [&](Node* u) -> bool {
+      return cold_path_ctrls.member(u) ||
+             (u->req() > 0 && u->in(0) != nullptr && cold_path_ctrls.member(u->in(0))) ||
+             escape_store_nodes.member(u);
+    };
+    bool mem_users_ok = true;
+    for (DUIterator_Fast imax, i = alloc_mem->fast_outs(imax); i < imax; i++) {
+      Node* u = alloc_mem->fast_out(i);
+      bool ok_u = (u == init || (ctor_mb != nullptr && u == ctor_mb) || mm_afters.member(u) ||
+                   (u->is_Store() && init->find_edge(u) >= 0) ||
+                   post_merge_loads.member(u) || is_cold_mem_user(u) || is_ex_user(u) ||
+                   (u->is_Phi() && u->bottom_type() == Type::MEMORY && u->in(0) == merge_region));
+      if (!ok_u && u->is_MergeMem()) {
+        bool mm_ex_cold = true;
+        for (DUIterator_Fast jmax, j = u->fast_outs(jmax); j < jmax; j++) {
+          Node* mu = u->fast_out(j);
+          if (mu != init && (ctor_mb == nullptr || mu != ctor_mb) && !is_ex_user(mu) && !is_cold_mem_user(mu)) {
+            log_debug(aot, compilation)("AOTDeepPEA sink skipped %s alloc=%d (%s): alloc_mem MergeMem user op=%d",
+                                        _compile->method()->name()->as_utf8(), alloc->_idx, iklass->name()->as_utf8(),
+                                        mu->Opcode());
+            mm_ex_cold = false;
+            break;
+          }
+        }
+        ok_u = mm_ex_cold;
+      }
+      if (!ok_u) {
+        log_debug(aot, compilation)("AOTDeepPEA sink skipped %s alloc=%d (%s): stray alloc_mem user op=%d",
+                                    _compile->method()->name()->as_utf8(), alloc->_idx, iklass->name()->as_utf8(),
+                                    u->Opcode());
+        mem_users_ok = false;
+        break;
+      }
+    }
+    if (!mem_users_ok) {
+      continue;
+    }
+    for (uint mmi = 0; mmi < mm_afters.size() && mem_users_ok; mmi++) {
+      Node* mm = mm_afters.at(mmi);
+      for (DUIterator_Fast imax, i = mm->fast_outs(imax); i < imax; i++) {
+        Node* u = mm->fast_out(i);
+        bool ok_u = ((ctor_mb != nullptr && u == ctor_mb) || post_merge_loads.member(u) ||
+                     is_cold_mem_user(u) ||
+                     (u->is_Phi() && u->bottom_type() == Type::MEMORY && u->in(0) == merge_region));
+        if (!ok_u) {
+          log_debug(aot, compilation)("AOTDeepPEA sink skipped %s alloc=%d (%s): stray mm_after user op=%d",
+                                      _compile->method()->name()->as_utf8(), alloc->_idx, iklass->name()->as_utf8(),
+                                      u->Opcode());
+          mem_users_ok = false;
+          break;
+        }
+      }
+    }
+    if (!mem_users_ok) {
+      continue;
+    }
+    GrowableArray<Node*> loop_bypass_mems;
+    GrowableArray<PhiNode*> loop_bypass_phis;
+    for (uint mpi = 0; mpi < init_mem_projs.size() && mem_users_ok; mpi++) {
+      Node* mp = init_mem_projs.at(mpi);
+      for (DUIterator_Fast imax, i = mp->fast_outs(imax); i < imax; i++) {
+        Node* u = mp->fast_out(i);
+        if ((ctor_mb != nullptr && u == ctor_mb) || mm_afters.member(u) ||
+            post_merge_loads.member(u) || is_cold_mem_user(u) ||
+            (u->is_Phi() && u->bottom_type() == Type::MEMORY && u->in(0) == merge_region)) {
+          continue;
+        }
+        if (u->is_Phi() && u->bottom_type() == Type::MEMORY && u->in(0) != nullptr && u->in(0)->is_Loop()) {
+          loop_bypass_mems.append(mp);
+          loop_bypass_phis.append(u->as_Phi());
+          continue;
+        }
+        log_debug(aot, compilation)("AOTDeepPEA sink skipped %s alloc=%d (%s): stray init_mem_proj user op=%d (mp=%d)",
+                                    _compile->method()->name()->as_utf8(), alloc->_idx, iklass->name()->as_utf8(),
+                                    u->Opcode(), mp->_idx);
+        mem_users_ok = false;
+        break;
+      }
+    }
+    if (!mem_users_ok) {
+      continue;
+    }
+
+    // Pre-mutation validation of alloc_io users (preserve exception-path dominance).
+    auto is_ex_or_cold_io_user = [&](Node* u) -> bool {
+      return is_ex_user(u) || u == init ||
+             cold_path_ctrls.member(u) ||
+             (u->req() > 0 && u->in(0) != nullptr && cold_path_ctrls.member(u->in(0)));
+    };
+    bool need_io_phi = false;
+    if (alloc_io != nullptr) {
+      bool io_ok = true;
+      for (DUIterator_Fast imax, i = alloc_io->fast_outs(imax); i < imax; i++) {
+        Node* u = alloc_io->fast_out(i);
+        if (is_ex_or_cold_io_user(u)) {
+          continue;
+        }
+        if (u->is_Phi() && u->in(0) == merge_region) {
+          continue;
+        }
+        bool is_loop_backedge_phi = (u->is_Phi() && u->in(0) != nullptr && u->in(0)->is_Loop() &&
+                                     (u->req() < 2 || u->in(1) != alloc_io));
+        if (!is_loop_backedge_phi &&
+            u->req() > 0 && (u->in(0) == hot_proj || u->in(0) == ctrl_before || u->in(0) == iff)) {
+          log_debug(aot, compilation)("AOTDeepPEA sink skipped %s alloc=%d (%s): alloc_io user op=%d pinned before merge",
+                                      _compile->method()->name()->as_utf8(), alloc->_idx, iklass->name()->as_utf8(),
+                                      u->Opcode());
+          io_ok = false;
+          break;
+        }
+        need_io_phi = true;
+      }
+      if (!io_ok) {
+        continue;
+      }
+    }
+
+    // Perform the CFG splice:
+    //   ctrl_before -> iff -> (hot_proj -> merge_region, cold_proj -> alloc -> catch -> fallthrough -> init -> [ctor_mb] -> tail_ctrl -> cold_first -> ... -> merge_region)
+    _igvn->replace_input_of(iff, 0, ctrl_before);
+    _igvn->replace_input_of(alloc, TypeFunc::Control, cold_proj);
+    for (int i = cold_proj->outcnt() - 1; i >= 0; ) {
+      Node* u = cold_proj->raw_out(i);
+      if (u != alloc) {
+        if (u == merge_region) {
+          _igvn->replace_input_of(merge_region, cold_idx, tail_ctrl);
+        } else {
+          u->replace_edge(cold_proj, tail_ctrl, _igvn);
+        }
+      }
+      --i;
+      i = MIN2(i, (int)cold_proj->outcnt() - 1);
+    }
+
+    // I_O Phi rewiring at merge_region (preserving exception-path users of alloc_io).
+    if (alloc_io != nullptr) {
+      for (int i = alloc_io->outcnt() - 1; i >= 0; ) {
+        Node* u = alloc_io->raw_out(i);
+        if (u->is_Phi() && u->in(0) == merge_region && u->in(hot_idx) == alloc_io) {
+          _igvn->replace_input_of(u, hot_idx, io_before);
+        }
+        --i;
+        i = MIN2(i, (int)alloc_io->outcnt() - 1);
+      }
+      if (need_io_phi) {
+        PhiNode* io_phi = PhiNode::make(merge_region, io_before, Type::ABIO);
+        io_phi->set_req(cold_idx, alloc_io);
+        io_phi->set_req(hot_idx, io_before);
+        _igvn->register_new_node_with_optimizer(io_phi);
+        for (int i = alloc_io->outcnt() - 1; i >= 0; ) {
+          Node* u = alloc_io->raw_out(i);
+          if (u != io_phi && !is_ex_or_cold_io_user(u) &&
+              !(u->is_Phi() && u->in(0) == merge_region)) {
+            u->replace_edge(alloc_io, io_phi, _igvn);
+          }
+          --i;
+          i = MIN2(i, (int)alloc_io->outcnt() - 1);
+        }
+      }
+    }
+
+    // Memory Phi rewiring on hot_idx of merge_region.
+    int mphis_rewired = 0;
+    for (DUIterator_Fast imax, i = merge_region->fast_outs(imax); i < imax; i++) {
+      Node* u = merge_region->fast_out(i);
+      if (u->is_Phi() && u->bottom_type() == Type::MEMORY) {
+        PhiNode* mphi = u->as_Phi();
+        Node* hot_mem = mphi->in(hot_idx);
+        if (hot_mem == alloc_mem || init_mem_projs.member(hot_mem) ||
+            mm_afters.member(hot_mem)) {
+          int alias_idx = _compile->get_alias_index(mphi->out_adr_type());
+          Node* orig_slice = mem_before->is_MergeMem()
+              ? mem_before->as_MergeMem()->memory_at(alias_idx)
+              : mem_before;
+          _igvn->replace_input_of(mphi, hot_idx, orig_slice);
+          mphis_rewired++;
+        }
+      }
+    }
+
+    // If any init memory projection bypassed merge_region into a Loop memory Phi, splice a Phi at merge_region.
+    Unique_Node_List<Node> handled_bypass_mems;
+    for (int bi = 0; bi < loop_bypass_mems.length(); bi++) {
+      Node* mp = loop_bypass_mems.at(bi);
+      if (handled_bypass_mems.member(mp)) {
+        continue;
+      }
+      handled_bypass_mems.push(mp);
+      const TypePtr* adr_t = mp->out_adr_type();
+      if (adr_t == nullptr) {
+        adr_t = TypeRawPtr::BOTTOM;
+      }
+      int alias_idx = _compile->get_alias_index(adr_t);
+      Node* orig_slice = mem_before->is_MergeMem()
+          ? mem_before->as_MergeMem()->memory_at(alias_idx)
+          : mem_before;
+      PhiNode* bypass_phi = PhiNode::make(merge_region, orig_slice, Type::MEMORY, adr_t);
+      bypass_phi->set_req(hot_idx, orig_slice);
+      bypass_phi->set_req(cold_idx, mp);
+      _igvn->register_new_node_with_optimizer(bypass_phi);
+      for (int bj = bi; bj < loop_bypass_mems.length(); bj++) {
+        if (loop_bypass_mems.at(bj) == mp) {
+          loop_bypass_phis.at(bj)->replace_edge(mp, bypass_phi, _igvn);
+        }
+      }
+    }
+
+    // Rewrite post_merge_loads to either Phi(merge_region, hot: init_vals[f], cold: cloned cold_ld) or hot_val.
+    int cold_lds = 0;
+    int hot_vals = 0;
+    for (uint li = 0; li < post_merge_loads.size(); li++) {
+      LoadNode* ld = post_merge_loads.at(li)->as_Load();
+      Node* addp = ld->in(MemNode::Address);
+      intptr_t off = -1;
+      bool has_off = pea_const_offset(addp->in(AddPNode::Offset), _igvn, off);
+      assert(has_off, "checked above");
+      int fi = pea_field_index_for_offset(iklass, off);
+      assert(fi >= 0, "checked above");
+      Node* hot_val = init_vals.at(fi);
+      if (UseCompressedOops && ld->bottom_type()->is_narrowoop() &&
+          !hot_val->bottom_type()->is_narrowoop()) {
+        hot_val = _igvn->transform(new EncodePNode(hot_val, ld->bottom_type()));
+      }
+      Node* ld_mem = ld->in(MemNode::Memory);
+      if (ld_mem->is_Phi() && ld_mem->in(0) == merge_region) {
+        Node* cold_ld = ld->clone();
+        cold_ld->set_req(0, merge_region->in(cold_idx));
+        cold_ld->set_req(MemNode::Memory, ld_mem->in(cold_idx));
+        Node* cold_val = _igvn->transform(cold_ld);
+        PhiNode* val_phi = PhiNode::make(merge_region, hot_val, ld->bottom_type());
+        val_phi->set_req(cold_idx, cold_val);
+        val_phi->set_req(hot_idx, hot_val);
+        _igvn->replace_node(ld, _igvn->transform(val_phi));
+        cold_lds++;
+      } else {
+        // Load read pre-escape memory; hot and cold both equal init_vals[fi].
+        _igvn->replace_node(ld, hot_val);
+        hot_vals++;
+      }
+    }
+
+    _igvn->_worklist.push(iff);
+    _igvn->_worklist.push(alloc);
+    _igvn->_worklist.push(merge_region);
+    _compile->set_aot_deep_used_pea(true);
+    _compile->set_aot_pea_progress(true);
+    any_changed = true;
+    log_debug(aot, compilation)("AOTDeepPEA sunk alloc=%d (%s) into cold branch (prob=%.5f, loads=%u, io_phi=%d, bypass_phis=%u, init_mprojs=%u, mphis=%d, cold_lds=%d, hot_vals=%d)",
+                                alloc->_idx, iklass->name()->as_utf8(), iff->_prob, post_merge_loads.size(),
+                                need_io_phi ? 1 : 0, handled_bypass_mems.size(), init_mem_projs.size(),
+                                mphis_rewired, cold_lds, hot_vals);
+    // One sink per EA iteration keeps CFG/memory graph updates clean; iterative EA catches more.
+    break;
+  }
+  return any_changed;
+}
+
+void ConnectionGraph::reset_scalar_replaceable_entries(PhiNode* ophi, const Unique_Node_List<PhiNode>& reducible_merges) {
   Node* null_ptr            = _igvn->makecon(TypePtr::NULL_PTR);
   const TypeOopPtr* merge_t = _igvn->type(ophi)->make_oopptr();
   const Type* new_t         = merge_t->meet(TypePtr::NULL_PTR);
@@ -1508,14 +3299,17 @@ void ConnectionGraph::reset_scalar_replaceable_entries(PhiNode* ophi) {
 
       for (int j = out->outcnt()-1; change && j >= 0; --j) {
         Node* out2 = out->raw_out(j);
-        if (!out2->is_SafePoint()) {
+        if (!out2->is_SafePoint() &&
+            !(_compile->is_aot_deep_pea() && out2->is_Phi() && reducible_merges.member(out2->as_Phi()))) {
           change = false;
           break;
         }
       }
 
       if (change) {
-        Node* new_cast = ConstraintCastNode::make_cast_for_type(out->in(0), out->in(1), out_new_t, ConstraintCastNode::DependencyType::NonFloatingNarrowing, nullptr);
+        Node* new_cast = out->is_CheckCastPP()
+          ? (Node*) new CheckCastPPNode(out->in(0), out->in(1), out_new_t, ConstraintCastNode::DependencyType::NonFloatingNarrowing, nullptr)
+          : ConstraintCastNode::make_cast_for_type(out->in(0), out->in(1), out_new_t, ConstraintCastNode::DependencyType::NonFloatingNarrowing, nullptr);
         _igvn->replace_node(out, new_cast);
         _igvn->register_new_node_with_optimizer(new_cast);
       }
@@ -2430,10 +4224,12 @@ void ConnectionGraph::add_call_node(CallNode* call) {
           // Not scalar replaceable if the length is not constant.
           scalar_replaceable = false;
           NOT_PRODUCT(nsr_reason = "has a non-constant length");
-        } else if (length > EliminateAllocationArraySizeLimit) {
+        } else if (length > _compile->eliminate_allocation_array_size_limit()) {
           // Not scalar replaceable if the length is too big.
           scalar_replaceable = false;
           NOT_PRODUCT(nsr_reason = "has a length that is too big");
+        } else if (length > EliminateAllocationArraySizeLimit) {
+          _compile->set_aot_deep_used_large_array_ea(true);
         }
       }
     } else {  // Allocate instance
@@ -3571,37 +5367,98 @@ bool ConnectionGraph::has_non_reducible_merge(const FieldNode* field, const Uniq
   return false;
 }
 
+bool ConnectionGraph::has_sr_input_recursive(PhiNode* phi, const Unique_Node_List<PhiNode>& reducible_merges, uint depth) const {
+  for (uint j = 1; j < phi->req(); j++) {
+    Node* in = phi->in(j);
+    JavaObjectNode* phi_in_obj = unique_java_object(in);
+    if (phi_in_obj != nullptr && phi_in_obj->scalar_replaceable()) {
+      return true;
+    }
+    if (_compile->is_aot_deep_pea() && depth < 4) {
+      Node* u = unwrap_ram_cast(in);
+      if (u != nullptr && u != phi && u->is_Phi() && reducible_merges.member(u->as_Phi())) {
+        if (has_sr_input_recursive(u->as_Phi(), reducible_merges, depth + 1)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+void ConnectionGraph::sort_reducible_merges(Unique_Node_List<PhiNode>& reducible_merges) const {
+  uint n = reducible_merges.size();
+  if (n <= 1) {
+    return;
+  }
+  GrowableArray<PhiNode*> sorted(n);
+  Unique_Node_List<PhiNode> visiting;
+  Unique_Node_List<PhiNode> done;
+  // Iterative DFS post-order: inner Phis are appended before outer Phis.
+  struct Frame { PhiNode* phi; uint idx; };
+  GrowableArray<Frame> stack;
+  for (uint i = 0; i < n; i++) {
+    PhiNode* start = reducible_merges.at(i);
+    if (done.member(start)) {
+      continue;
+    }
+    visiting.push(start);
+    Frame f0 = { start, 1 };
+    stack.push(f0);
+    while (stack.length() > 0) {
+      Frame& top = stack.adr_at(stack.length() - 1)[0];
+      PhiNode* cur = top.phi;
+      bool pushed = false;
+      while (top.idx < cur->req()) {
+        Node* u = unwrap_ram_cast(cur->in(top.idx));
+        top.idx++;
+        if (u != nullptr && u != cur && u->is_Phi()) {
+          PhiNode* inner = u->as_Phi();
+          if (reducible_merges.member(inner) && !done.member(inner) && !visiting.member(inner)) {
+            visiting.push(inner);
+            Frame fn = { inner, 1 };
+            stack.push(fn);
+            pushed = true;
+            break;
+          }
+        }
+      }
+      if (!pushed) {
+        stack.pop();
+        done.push(cur);
+        sorted.append(cur);
+      }
+    }
+  }
+  reducible_merges.clear();
+  for (int i = 0; i < sorted.length(); i++) {
+    reducible_merges.push(sorted.at(i));
+  }
+}
+
 void ConnectionGraph::revisit_reducible_phi_status(JavaObjectNode* jobj, Unique_Node_List<PhiNode>& reducible_merges) const {
   assert(jobj != nullptr && !jobj->scalar_replaceable(), "jobj should be set as NSR before calling this function.");
 
   // Look for 'phis' that refer to 'jobj' as the last
-  // remaining scalar replaceable input.
-  uint reducible_merges_cnt = reducible_merges.size();
-  for (uint i = 0; i < reducible_merges_cnt; i++) {
-    Node* phi = reducible_merges.at(i);
+  // remaining scalar replaceable input (repeating to fixpoint for nested Phis).
+  bool removed = true;
+  while (removed) {
+    removed = false;
+    uint reducible_merges_cnt = reducible_merges.size();
+    for (uint i = 0; i < reducible_merges_cnt; i++) {
+      PhiNode* phi = reducible_merges.at(i);
 
-    // This 'Phi' will be a 'good' if it still points to
-    // at least one scalar replaceable object. Note that 'obj'
-    // was/should be marked as NSR before calling this function.
-    bool good_phi = false;
+      // This 'Phi' will be 'good' if it still points (directly or via a nested
+      // reducible Phi) to at least one scalar replaceable object.
+      bool good_phi = has_sr_input_recursive(phi, reducible_merges);
 
-    for (uint j = 1; j < phi->req(); j++) {
-      JavaObjectNode* phi_in_obj = unique_java_object(phi->in(j));
-      if (phi_in_obj != nullptr && phi_in_obj->scalar_replaceable()) {
-        good_phi = true;
-        break;
+      if (!good_phi) {
+        NOT_PRODUCT(if (TraceReduceAllocationMerges) tty->print_cr("Phi %d became non-reducible after node %d became NSR.", phi->_idx, jobj->ideal_node()->_idx);)
+        reducible_merges.remove(i);
+        i--;
+        reducible_merges_cnt--;
+        removed = true;
       }
-    }
-
-    if (!good_phi) {
-      NOT_PRODUCT(if (TraceReduceAllocationMerges) tty->print_cr("Phi %d became non-reducible after node %d became NSR.", phi->_idx, jobj->ideal_node()->_idx);)
-      reducible_merges.remove(i);
-
-      // Decrement the index because the 'remove' call above actually
-      // moves the last entry of the list to position 'i'.
-      i--;
-
-      reducible_merges_cnt--;
     }
   }
 }
@@ -4995,7 +6852,9 @@ void ConnectionGraph::verify_ram_after_reduce_phi(const Unique_Node_List<PhiNode
       // At this point reducible Phis shouldn't have AddP users anymore; only SafePoints or Casts.
       for (DUIterator_Fast jmax, j = phi->fast_outs(jmax); j < jmax; j++) {
         Node* use = phi->fast_out(j);
-        if (!use->is_SafePoint() && !use->is_CastPP()) {
+        if (!use->is_SafePoint() && !use->is_CastPP() &&
+            !(_compile->is_aot_deep_pea() && use->is_CheckCastPP()) &&
+            !(_compile->is_aot_deep_pea() && use->is_Phi() && reducible_merges.member(use->as_Phi()))) {
           phi->dump(2);
           phi->dump(-2);
           assert(false, "Unexpected user of reducible Phi -> %d:%s:%d", use->_idx, use->Name(), use->outcnt());
@@ -5304,7 +7163,7 @@ void ConnectionGraph::split_unique_types(GrowableArray<Node*>& alloc_worklist,
       // finishes. For now we just try to split out the SR inputs of the merge.
       Node* parent = n->in(1);
       if (PhiNode* phi = n->isa_Phi(); phi != nullptr && reducible_merges.member(phi)) {
-        reduce_phi(phi, alloc_worklist);
+        reduce_phi(phi, alloc_worklist, reducible_merges);
 #ifdef ASSERT
         if (VerifyReduceAllocationMerges) {
           reduced_merges.push(phi);

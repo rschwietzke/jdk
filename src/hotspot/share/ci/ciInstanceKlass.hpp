@@ -338,6 +338,7 @@ public:
     return _has_trusted_loader;
   }
   GrowableArray<ciInstanceKlass*>* transitive_interfaces() const;
+  void find_archived_implementors(GrowableArray<ciInstanceKlass*>& out, int max_count);
 
   // Replay support
 

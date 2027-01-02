@@ -113,7 +113,8 @@ private:
           _has_oop_maps:1,
           _has_vectors:1,         // nmethod uses Vector API
           _loaded:1,              // Code was loaded for use
-          _load_fail:1;           // Failed to load while restoring or validating the entry
+          _load_fail:1,           // Failed to load while restoring or validating the entry
+          _is_deep_aot:1;         // Compiled with AOT-Deep C2/EA budgets (keep unless deoptimized)
   // Note: Both _loaded and _load_fail are written only by a compiler thread which owns
   // this AOTCodeEntry.  The other bitfields are constants (set at AOT dump).  Still,
   // consider refactoring this loose cluster of booleans.
@@ -149,6 +150,7 @@ public:
     _has_vectors  = false; // will be set later
     _loaded       = false;
     _load_fail    = false;
+    _is_deep_aot  = false;
     _not_entrant  = false;
     _verified     = false;
 
@@ -200,6 +202,9 @@ public:
 
   bool has_vectors()  const { return _has_vectors; }
   void set_has_vectors(bool val) { _has_vectors = val; }
+
+  bool is_deep_aot()  const { return _is_deep_aot; }
+  void set_is_deep_aot(bool val) { _is_deep_aot = val; }
 
   uint num_inlined_bytecodes() const { return _num_inlined_bytecodes; }
   void set_inlined_bytecodes(int bytes) { _num_inlined_bytecodes = bytes; }

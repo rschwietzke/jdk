@@ -23,6 +23,8 @@
  */
 
 #include "cds/aotCacheAccess.hpp"
+#include "cds/archiveBuilder.hpp"
+#include "cds/cds_globals.hpp"
 #include "cds/cdsConfig.hpp"
 #include "code/aotCodeCache.hpp"
 #include "compiler/aotCompileBroker.hpp"
@@ -30,11 +32,18 @@
 #include "compiler/compileBroker.hpp"
 #include "compiler/compiler_globals.hpp"
 #include "compiler/compilerDefinitions.hpp"
+#include "interpreter/bytecodeStream.hpp"
+#include "logging/log.hpp"
 #include "logging/logStream.hpp"
 #include "memory/allocation.hpp"
+#include "oops/instanceKlass.hpp"
 #include "oops/method.inline.hpp"
 #include "oops/trainingData.hpp"
+#include "runtime/atomicAccess.hpp"
 #include "runtime/handles.inline.hpp"
+#include "utilities/quickSort.hpp"
+
+#include <cstdlib>
 
 class AOTCompileIterator : StackObj {
 private:
@@ -179,6 +188,256 @@ public:
   }
 };
 
+static Method** _deep_aot_methods = nullptr;
+static int      _deep_aot_method_count = 0;
+
+static volatile int _deep_a4_total = 0;
+static volatile int _deep_a4_locked = 0;
+static volatile int _deep_a4_locked_extra_inline = 0;
+static volatile int _deep_a4_locked_poly = 0;
+static volatile int _deep_a4_locked_large_arr = 0;
+static volatile int _deep_a4_locked_pea = 0;
+static volatile int _deep_a4_elim_allocs_total = 0;
+
+void AOTCompileBroker::record_deep_aot_decision(bool locked, bool extra_inline, bool poly, bool large_arr, bool pea, int elim_allocs) {
+  AtomicAccess::inc(&_deep_a4_total);
+  if (locked) {
+    AtomicAccess::inc(&_deep_a4_locked);
+    if (extra_inline) {
+      AtomicAccess::inc(&_deep_a4_locked_extra_inline);
+    }
+    if (poly) {
+      AtomicAccess::inc(&_deep_a4_locked_poly);
+    }
+    if (large_arr) {
+      AtomicAccess::inc(&_deep_a4_locked_large_arr);
+    }
+    if (pea) {
+      AtomicAccess::inc(&_deep_a4_locked_pea);
+    }
+    if (elim_allocs > 0) {
+      AtomicAccess::add(&_deep_a4_elim_allocs_total, elim_allocs);
+    }
+  }
+}
+
+struct DeepAOTCandidate {
+  Method*  method;
+  uint64_t heat;
+};
+
+static int compare_deep_candidates_desc(DeepAOTCandidate* a, DeepAOTCandidate* b) {
+  if (a->heat > b->heat) return -1;
+  if (a->heat < b->heat) return +1;
+  return 0;
+}
+
+static int compare_method_ptrs(const void* a, const void* b) {
+  uintptr_t pa = p2u(*(Method* const*)a);
+  uintptr_t pb = p2u(*(Method* const*)b);
+  if (pa < pb) return -1;
+  if (pa > pb) return +1;
+  return 0;
+}
+
+bool AOTCompileBroker::is_deep_aot_method(Method* m) {
+  Method** table = _deep_aot_methods;
+  int count = _deep_aot_method_count;
+  if (table == nullptr || count <= 0 || m == nullptr) {
+    return false;
+  }
+  uintptr_t key = p2u(m);
+  int lo = 0;
+  int hi = count - 1;
+  while (lo <= hi) {
+    int mid = lo + (hi - lo) / 2;
+    uintptr_t val = p2u(table[mid]);
+    if (key < val) {
+      hi = mid - 1;
+    } else if (key > val) {
+      lo = mid + 1;
+    } else {
+      return true;
+    }
+  }
+  return false;
+}
+
+void AOTCompileBroker::find_archived_implementors(Klass* holder, GrowableArray<InstanceKlass*>& out, int max_count) {
+  out.clear();
+  if (holder == nullptr || max_count <= 0 || !ArchiveBuilder::is_active()) {
+    return;
+  }
+  GrowableArray<Klass*>* klasses = ArchiveBuilder::current()->klasses();
+  if (klasses == nullptr) {
+    return;
+  }
+  for (int i = 0; i < klasses->length(); i++) {
+    Klass* k = klasses->at(i);
+    if (!k->is_instance_klass()) {
+      continue;
+    }
+    InstanceKlass* ik = InstanceKlass::cast(k);
+    if (ik->is_interface() || ik->is_abstract() || !ik->is_linked()) {
+      continue;
+    }
+    if (!ik->is_subtype_of(holder)) {
+      continue;
+    }
+    if (out.length() >= max_count) {
+      out.clear();
+      return;
+    }
+    out.append(ik);
+  }
+}
+
+static void init_deep_aot_methods(Thread* thread) {
+  if (!AOTDeepOptimize || !TrainingData::have_data()) {
+    return;
+  }
+  GrowableArray<DeepAOTCandidate> candidates;
+  int alloc_methods = 0;
+  int poly_methods = 0;
+  TrainingData::iterate([&](TrainingData* td) {
+    if (!td->is_MethodTrainingData()) {
+      return;
+    }
+    MethodTrainingData* mtd = td->as_MethodTrainingData();
+    if (!mtd->has_holder()) {
+      return;
+    }
+    Method* m = mtd->holder();
+    if (m->is_native() || m->is_abstract() || !m->method_holder()->is_linked()) {
+      return;
+    }
+    if (mtd->highest_top_level() != CompLevel_full_optimization) {
+      return;
+    }
+    bool has_alloc = false;
+    bool has_poly = false;
+    if (m->code_size() > 0) {
+      methodHandle mh(thread, m);
+      BytecodeStream bcs(mh);
+      Bytecodes::Code bc;
+      while ((bc = bcs.next()) >= 0) {
+        if (bc == Bytecodes::_new || bc == Bytecodes::_newarray ||
+            bc == Bytecodes::_anewarray || bc == Bytecodes::_multianewarray) {
+          has_alloc = true;
+        } else if (bc == Bytecodes::_invokeinterface || bc == Bytecodes::_invokevirtual) {
+          has_poly = true;
+        }
+        if (has_alloc && has_poly) {
+          break;
+        }
+      }
+    }
+    if (has_alloc) alloc_methods++;
+    if (has_poly) poly_methods++;
+    uint64_t heat = (uint64_t)mtd->invocation_count() + (uint64_t)mtd->backedge_count() + 1;
+    uint64_t mult = (has_alloc ? 4 : 1) * (has_poly ? 2 : 1);
+    heat = (heat > UINT64_MAX / mult) ? UINT64_MAX : (heat * mult);
+    DeepAOTCandidate c = { m, heat };
+    candidates.append(c);
+  });
+  if (candidates.length() == 0) {
+    return;
+  }
+  candidates.sort(&compare_deep_candidates_desc);
+  int count = (int)(((uint64_t)candidates.length() * (uint64_t)AOTDeepC2HotPercent + 99) / 100);
+  count = MAX2(1, MIN2(count, candidates.length()));
+  Method** table = NEW_C_HEAP_ARRAY(Method*, count, mtCompiler);
+  for (int i = 0; i < count; i++) {
+    table[i] = candidates.at(i).method;
+  }
+  std::qsort(table, (size_t)count, sizeof(Method*), compare_method_ptrs);
+  _deep_aot_method_count = count;
+  _deep_aot_methods = table;
+  log_info(aot, compilation)("AOTDeepOptimize selected %d of %d trained C2 methods (top %u%%, alloc=%d, poly=%d)",
+                             count, candidates.length(), AOTDeepC2HotPercent, alloc_methods, poly_methods);
+}
+
+static void clear_deep_aot_methods() {
+  Method** table = _deep_aot_methods;
+  _deep_aot_methods = nullptr;
+  _deep_aot_method_count = 0;
+  if (table != nullptr) {
+    FREE_C_HEAP_ARRAY(table);
+  }
+}
+
+static void compile_unseen_tier2(TRAPS) {
+  if (!AOTCompileUnseenTier2 || AOTUnseenMaxMethods == 0 ||
+      CompileBroker::compiler(CompLevel_limited_profile) == nullptr ||
+      AOTCodeCache::skip_aot_code(CompLevel_limited_profile) ||
+      !ArchiveBuilder::is_active()) {
+    return;
+  }
+  GrowableArray<Klass*>* klasses = ArchiveBuilder::current()->klasses();
+  if (klasses == nullptr) {
+    return;
+  }
+  GrowableArray<Method*> unseen;
+  int max_methods = (int)AOTUnseenMaxMethods;
+  for (int i = 0; i < klasses->length() && unseen.length() < max_methods; i++) {
+    Klass* k = klasses->at(i);
+    if (!k->is_instance_klass()) {
+      continue;
+    }
+    InstanceKlass* ik = InstanceKlass::cast(k);
+    if (!ik->is_linked() || ik->is_interface() || !AOTCacheAccess::can_generate_aot_code_for(ik)) {
+      continue;
+    }
+    if (AOTUnseenAppClassesOnly && ik->class_loader_data()->is_boot_class_loader_data()) {
+      continue;
+    }
+    Array<Method*>* methods = ik->methods();
+    for (int j = 0; j < methods->length() && unseen.length() < max_methods; j++) {
+      Method* m = methods->at(j);
+      if (m->is_native() || m->is_abstract() || m->is_class_initializer() ||
+          m->is_method_handle_intrinsic() || m->code_size() < 10 || m->code_size() > 8000) {
+        continue;
+      }
+      if (!AOTCacheAccess::can_generate_aot_code(m)) {
+        continue;
+      }
+      methodHandle mh(THREAD, m);
+      if (TrainingData::have_data() && MethodTrainingData::find(mh) != nullptr) {
+        continue;
+      }
+      CompilerDirectiveMatcher matcher(mh, CompLevel_limited_profile);
+      if (matcher.directive_set()->DontAOTCompileOption) {
+        continue;
+      }
+      unseen.append(m);
+    }
+  }
+  if (unseen.length() == 0) {
+    return;
+  }
+  uint aot_nmethod_cnt = AOTCodeCache::store_nmethod_cnt();
+  for (int i = 0; i < unseen.length(); i++) {
+    if (!AOTCodeCache::is_dumping_code()) {
+      break;
+    }
+    methodHandle mh(THREAD, unseen.at(i));
+    CompileBroker::compile_method(mh, InvocationEntryBci, CompLevel_limited_profile,
+                                  0, nullptr /* AOTCodeEntry* */,
+                                  CompileTask::Reason_AOTCompile,
+                                  THREAD);
+    if (HAS_PENDING_EXCEPTION) {
+      CLEAR_PENDING_EXCEPTION;
+    }
+  }
+  CompileBroker::wait_for_no_active_tasks();
+  uint success_count = AOTCodeCache::store_nmethod_cnt() - aot_nmethod_cnt;
+  LogStreamHandle(Info, aot, compilation) logi;
+  if (logi.is_enabled()) {
+    logi.print_cr("AOT Compilation for unseen methods (A2) finished (%u successful out of %d total)",
+                  success_count, unseen.length());
+  }
+}
+
 // Top level driver for AOT code compilation.  Runs after metadata and
 // Java object heap have been added to the AOT cache.  Inside this pass,
 // the scope function CDSConfig::is_dumping_aot_code returns true.
@@ -195,6 +454,15 @@ void AOTCompileBroker::compile_aot_code(TRAPS) {
     CompileBroker::wait_for_no_active_tasks();
 
     ResourceMark rm;
+    _deep_a4_total = 0;
+    _deep_a4_locked = 0;
+    _deep_a4_locked_extra_inline = 0;
+    _deep_a4_locked_poly = 0;
+    _deep_a4_locked_large_arr = 0;
+    _deep_a4_locked_pea = 0;
+    _deep_a4_elim_allocs_total = 0;
+    init_deep_aot_methods(THREAD);
+
     CompLevel highest_level = CompilationPolicy::highest_compile_level();
     if (highest_level >= CompLevel_full_optimization && ClassInitBarrierMode > 0 &&
         !AOTCodeCache::skip_aot_code(CompLevel_preload_optimization)) {
@@ -214,5 +482,15 @@ void AOTCompileBroker::compile_aot_code(TRAPS) {
         aci.compile(THREAD);
       }
     }
+
+    compile_unseen_tier2(THREAD);
+    if (AOTDeepOptimize || AOTDeepEA || AOTDeepPEA) {
+      log_info(aot, compilation)("AOTDeepSelectiveLock (%s): locked %d of %d A4 methods (extra_inline=%d, poly=%d, large_arr=%d, pea=%d, elim_allocs=%d)",
+                                 AOTDeepSelectiveLock ? "selective" : "all",
+                                 _deep_a4_locked, _deep_a4_total,
+                                 _deep_a4_locked_extra_inline, _deep_a4_locked_poly,
+                                 _deep_a4_locked_large_arr, _deep_a4_locked_pea, _deep_a4_elim_allocs_total);
+    }
+    clear_deep_aot_methods();
   }
 }

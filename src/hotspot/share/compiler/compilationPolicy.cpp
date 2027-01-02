@@ -96,6 +96,35 @@ AOTCodeEntry* find_aot_code_entry(const methodHandle& method, int comp_level,
   return nullptr;
 }
 
+#if INCLUDE_CDS
+static void maybe_upgrade_deep_aot_preload(const methodHandle& mh, TRAPS) {
+  if (!AOTCodeCache::is_using_code() || !TrainingData::have_data() ||
+      CompileBroker::compilation_is_in_queue(mh)) {
+    return;
+  }
+  nmethod* cur_nm = mh->code();
+  if (cur_nm == nullptr || !cur_nm->is_aot() || !cur_nm->aot_preloaded()) {
+    return;
+  }
+  MethodTrainingData* mtd = MethodTrainingData::find_fast(mh);
+  if (mtd == nullptr) {
+    return;
+  }
+  CompileTrainingData* ctd = mtd->compile_data_for_aot_code(CompLevel_full_optimization);
+  if (ctd == nullptr || ctd->init_deps_left_acquire() > 0) {
+    return;
+  }
+  AOTCodeEntry* entry = find_aot_code_entry(mh, CompLevel_full_optimization, CompileTask::Reason_AOTLoad);
+  if (entry != nullptr && !entry->for_preload() && entry->is_deep_aot()) {
+    CompileBroker::compile_method(mh, InvocationEntryBci, CompLevel_full_optimization, 0,
+                                  entry, CompileTask::Reason_AOTLoad, THREAD);
+    if (HAS_PENDING_EXCEPTION) {
+      CLEAR_PENDING_EXCEPTION;
+    }
+  }
+}
+#endif
+
 void CompilationPolicy::maybe_compile_early(const methodHandle& m, MethodTrainingData* mtd, TRAPS) {
   if (m->method_holder()->is_not_initialized()) {
     // 'is_not_initialized' means not only '!is_initialized', but also that
@@ -1549,6 +1578,7 @@ void CompilationPolicy::method_invocation_event(const methodHandle& mh, const me
   if (should_create_mdo(mh, level)) {
     create_mdo(mh, THREAD);
   }
+  CDS_ONLY(maybe_upgrade_deep_aot_preload(mh, THREAD);)
   CompLevel next_level = call_event(mh, level, THREAD);
   if (next_level != level) {
     if (is_compilation_enabled() && !CompileBroker::compilation_is_in_queue(mh)) {
@@ -1570,6 +1600,7 @@ void CompilationPolicy::method_back_branch_event(const methodHandle& mh, const m
   }
 
   if (is_compilation_enabled()) {
+    CDS_ONLY(maybe_upgrade_deep_aot_preload(mh, THREAD);)
     CompLevel next_osr_level = loop_event(imh, level, THREAD);
     CompLevel max_osr_level = (CompLevel)imh->highest_osr_comp_level();
 

@@ -623,11 +623,15 @@ private:
 
   // -------------------------------------------
   // Methods related to Reduce Allocation Merges
+  static Node* unwrap_ram_cast(Node* n);
   static bool has_non_reducible_merge(const FieldNode* field, const Unique_Node_List<PhiNode>& reducible_merges);
-  PhiNode* create_selector(PhiNode* ophi) const;
-  void updates_after_load_split(Node* data_phi, Node* previous_load, GrowableArray<Node *>  &alloc_worklist);
-  Node* split_castpp_load_through_phi(Node* curr_addp, Node* curr_load, Node* region, GrowableArray<Node*>* bases_for_loads, GrowableArray<Node *>  &alloc_worklist);
-  void reset_scalar_replaceable_entries(PhiNode* ophi);
+  bool has_sr_input_recursive(PhiNode* ophi, const Unique_Node_List<PhiNode>& reducible_merges, uint depth = 0) const;
+  void sort_reducible_merges(Unique_Node_List<PhiNode>& reducible_merges) const;
+  void collect_sr_allocs_for_phi(PhiNode* ophi, const Unique_Node_List<PhiNode>& reducible_merges, GrowableArray<AllocateNode*>& sr_allocs, uint depth = 0) const;
+  PhiNode* create_selector(PhiNode* ophi, const GrowableArray<AllocateNode*>& sr_allocs, const Unique_Node_List<PhiNode>& reducible_merges, uint depth = 0) const;
+  void updates_after_load_split(Node* data_phi, Node* previous_load, GrowableArray<Node *>  &alloc_worklist, const Unique_Node_List<PhiNode>& reducible_merges);
+  Node* split_castpp_load_through_phi(Node* curr_addp, Node* curr_load, Node* region, GrowableArray<Node*>* bases_for_loads, GrowableArray<Node *>  &alloc_worklist, const Unique_Node_List<PhiNode>& reducible_merges);
+  void reset_scalar_replaceable_entries(PhiNode* ophi, const Unique_Node_List<PhiNode>& reducible_merges);
   bool has_reducible_merge_base(AddPNode* n, Unique_Node_List<PhiNode>& reducible_merges) const;
   Node* specialize_cmp(Node* base, Node* curr_ctrl);
   Node* specialize_castpp(Node* castpp, Node* base, Node* current_control);
@@ -635,16 +639,20 @@ private:
   bool can_reduce_cmp(PhiNode* n, Node* cmp) const;
   bool has_been_reduced(PhiNode* n, SafePointNode* sfpt) const;
   bool can_reduce_phi(PhiNode* ophi) const;
-  bool can_reduce_check_users(Node* n, uint nesting) const;
-  bool can_reduce_phi_check_inputs(PhiNode* ophi) const;
-  bool can_reduce_phi_at_castpp(PhiNode* phi, CastPPNode* castpp) const;
+  bool can_reduce_check_users(Node* n, uint nesting, uint phi_depth = 0) const;
+  bool can_split_nested_phi_mem(PhiNode* phi, Node* mem, uint depth) const;
+  bool can_reduce_phi_check_inputs(PhiNode* ophi, uint depth = 0) const;
+  bool can_reduce_phi_at_castpp(PhiNode* phi, ConstraintCastNode* castpp) const;
 
-  void reduce_phi_on_field_access(Node* previous_addp, GrowableArray<Node *>  &alloc_worklist);
-  void reduce_phi_on_castpp_field_load(CastPPNode* castpp, GrowableArray<Node*> &alloc_worklist);
-  void reduce_phi_on_cmp(Node* cmp);
-  bool reduce_phi_on_safepoints(PhiNode* ophi);
-  bool reduce_phi_on_safepoints_helper(Node* ophi, Node* cast, Node* selector, const Unique_Node_List<SafePointNode>& safepoints) const;
-  void reduce_phi(PhiNode* ophi, GrowableArray<Node*> &alloc_worklist);
+  void reduce_phi_on_field_access(Node* previous_addp, GrowableArray<Node *>  &alloc_worklist, const Unique_Node_List<PhiNode>& reducible_merges);
+  void reduce_phi_on_castpp_field_load(ConstraintCastNode* castpp, GrowableArray<Node*> &alloc_worklist, const Unique_Node_List<PhiNode>& reducible_merges);
+  void reduce_phi_on_cmp(Node* cmp, const Unique_Node_List<PhiNode>& reducible_merges);
+  bool reduce_phi_on_safepoints(PhiNode* ophi, const Unique_Node_List<PhiNode>& reducible_merges);
+  bool reduce_phi_on_safepoints_helper(Node* ophi, Node* cast, Node* selector, const GrowableArray<AllocateNode*>& sr_allocs, const Unique_Node_List<SafePointNode>& safepoints) const;
+  void reduce_phi(PhiNode* ophi, GrowableArray<Node*> &alloc_worklist, const Unique_Node_List<PhiNode>& reducible_merges);
+  bool can_reduce_dead_merge_store(PhiNode* ophi, AddPNode* addp, StoreNode* st) const;
+  bool reduce_loop_allocation_clusters(GrowableArray<JavaObjectNode*>& non_escaped_allocs_worklist);
+  bool sink_partial_escape_allocs(GrowableArray<JavaObjectNode*>& java_objects_worklist);
 #ifdef ASSERT
   void verify_ram_after_reduce_phi(const Unique_Node_List<PhiNode>& reducible_merges, const Unique_Node_List<const PhiNode>& reduced_merges);
 #endif

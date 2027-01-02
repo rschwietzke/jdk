@@ -22,6 +22,7 @@
  *
  */
 
+#include "cds/cds_globals.hpp"
 #include "ci/ciReplay.hpp"
 #include "classfile/vmSymbols.hpp"
 #include "compiler/compilationPolicy.hpp"
@@ -154,7 +155,12 @@ bool InlineTree::should_inline(ciMethod* callee_method, ciMethod* caller_method,
   }
 
   int default_max_inline_size = C->max_inline_size();
-  int inline_small_code_size  = InlineSmallCode / 4;
+  int inline_small_code_base  = C->inline_small_code();
+  bool alloc_arg_boost = C->is_aot_deep_ea() && C->inlining_alloc_arg();
+  if (alloc_arg_boost) {
+    inline_small_code_base = MAX2(inline_small_code_base, (int)AOTDeepInlineSmallCode);
+  }
+  int inline_small_code_size  = inline_small_code_base / 4;
   int max_inline_size         = default_max_inline_size;
 
   int call_site_count  = caller_method->scale_count(profile.count());
@@ -166,9 +172,13 @@ bool InlineTree::should_inline(ciMethod* callee_method, ciMethod* caller_method,
   // bump the max size if the call is frequent
   if ((freq >= InlineFrequencyRatio) ||
       is_unboxing_method(callee_method, C) ||
-      is_init_with_ea(callee_method, caller_method, C)) {
+      is_init_with_ea(callee_method, caller_method, C) ||
+      alloc_arg_boost) {
 
     max_inline_size = C->freq_inline_size();
+    if (alloc_arg_boost) {
+      max_inline_size = MAX2(max_inline_size, (int)AOTDeepFreqInlineSize);
+    }
     if (size <= max_inline_size && TraceFrequencyInlining) {
       outputStream* stream = C->inline_printer()->record(callee_method, caller_jvms, InliningResult::SUCCESS);
       stream->print("Inlined frequent method (freq=%lf):", freq);
@@ -271,8 +281,12 @@ bool InlineTree::should_not_inline(ciMethod* callee_method, ciMethod* caller_met
     return false;
   }
 
+  int inline_small_code = C->inline_small_code();
+  if (C->is_aot_deep_ea() && C->inlining_alloc_arg()) {
+    inline_small_code = MAX2(inline_small_code, (int)AOTDeepInlineSmallCode);
+  }
   if (callee_method->has_compiled_code() &&
-      callee_method->inline_instructions_size() > InlineSmallCode) {
+      callee_method->inline_instructions_size() > inline_small_code) {
     set_msg("already compiled into a big method");
     return true;
   }
@@ -427,11 +441,18 @@ bool InlineTree::try_to_inline(ciMethod* callee_method, ciMethod* caller_method,
 
   // Limit inlining depth in case inlining is forced or
   // _max_inline_level was increased to compensate for lambda forms.
-  if (inline_level() > MaxForceInlineLevel) {
+  int effective_max_level = _max_inline_level;
+  if (C->is_aot_deep_ea() && C->inlining_alloc_arg()) {
+    effective_max_level = MAX2(effective_max_level, (int)AOTDeepMaxInlineLevel);
+  }
+  int effective_force_level = (C->is_aot_deep() || (C->is_aot_deep_ea() && C->inlining_alloc_arg()))
+      ? MAX2((int)MaxForceInlineLevel, effective_max_level)
+      : (int)MaxForceInlineLevel;
+  if (inline_level() > effective_force_level) {
     set_msg("MaxForceInlineLevel");
     return false;
   }
-  if (inline_level() > _max_inline_level) {
+  if (inline_level() > effective_max_level) {
     if (!callee_method->force_inline() || !IncrementalInline) {
       set_msg("inlining too deep");
       return false;
@@ -483,6 +504,25 @@ bool InlineTree::try_to_inline(ciMethod* callee_method, ciMethod* caller_method,
       return false;
     } else if (!C->inlining_incrementally()) {
       should_delay = true;
+    }
+  }
+
+  if ((C->is_aot_deep() || C->is_aot_deep_ea()) && !forced_inline() &&
+      !C->directive()->should_inline(callee_method) && !callee_method->force_inline()) {
+    int base_max_level = _max_inline_level - (C->max_inline_level() - (int)MaxInlineLevel);
+    bool exceeded_level = inline_level() > base_max_level;
+    int call_site_count = caller_method->scale_count(profile.count());
+    int invoke_count    = caller_method->interpreter_invocation_count();
+    double freq = (invoke_count > 0) ? ((double)call_site_count / (double)invoke_count) : 0.0;
+    bool normal_freq_ok = (freq >= InlineFrequencyRatio) ||
+                          is_unboxing_method(callee_method, C) ||
+                          is_init_with_ea(callee_method, caller_method, C);
+    bool exceeded_size = (size > (int)FreqInlineSize) || (!normal_freq_ok && size > (int)MaxInlineSize);
+    bool exceeded_small_code = callee_method->has_compiled_code() &&
+        (callee_method->inline_instructions_size() > (int)InlineSmallCode ||
+         (!normal_freq_ok && callee_method->inline_instructions_size() > (int)(InlineSmallCode / 4)));
+    if (exceeded_level || exceeded_size || exceeded_small_code) {
+      C->set_aot_deep_used_extra_inline(true);
     }
   }
 
@@ -667,7 +707,7 @@ InlineTree *InlineTree::build_inline_tree_root() {
   Compile* C = Compile::current();
 
   // Root of inline tree
-  InlineTree* ilt = new InlineTree(C, nullptr, C->method(), nullptr, -1, MaxInlineLevel);
+  InlineTree* ilt = new InlineTree(C, nullptr, C->method(), nullptr, -1, C->max_inline_level());
 
   return ilt;
 }

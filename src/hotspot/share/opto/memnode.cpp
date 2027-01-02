@@ -1871,7 +1871,7 @@ bool LoadNode::can_split_through_phi_base(PhaseGVN* phase) {
     return false;
   }
 
-  if (base->is_CastPP()) {
+  if (base->is_CastPP() || (phase->C->is_aot_deep_pea() && base->is_CheckCastPP())) {
     base = base->in(1);
   }
 

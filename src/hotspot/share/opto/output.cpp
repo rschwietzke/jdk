@@ -3400,6 +3400,12 @@ void PhaseOutput::install_code(ciMethod*         target,
       _code_offsets.set_value(CodeOffsets::OSR_Entry, 0);
     }
 
+    C->env()->set_aot_deep_stats(C->aot_deep_benefited(),
+                                 C->aot_deep_used_extra_inline(),
+                                 C->aot_deep_used_poly_inline(),
+                                 C->aot_deep_used_large_array_ea(),
+                                 C->aot_deep_used_pea(),
+                                 C->aot_deep_eliminated_allocs());
     C->env()->register_method(target,
                               entry_bci,
                               &_code_offsets,

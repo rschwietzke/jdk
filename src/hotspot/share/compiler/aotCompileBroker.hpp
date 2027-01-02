@@ -28,9 +28,18 @@
 #include "memory/allStatic.hpp"
 #include "utilities/exceptions.hpp"
 
+template<typename E>
+class GrowableArray;
+class InstanceKlass;
+class Klass;
+class Method;
+
 class AOTCompileBroker : AllStatic  {
 public:
   static void compile_aot_code(TRAPS) NOT_CDS_RETURN;
+  static bool is_deep_aot_method(Method* m) NOT_CDS_RETURN_(false);
+  static void find_archived_implementors(Klass* holder, GrowableArray<InstanceKlass*>& out, int max_count) NOT_CDS_RETURN;
+  static void record_deep_aot_decision(bool locked, bool extra_inline, bool poly, bool large_arr, bool pea, int elim_allocs) NOT_CDS_RETURN;
 };
 
 #endif // SHARE_COMPILER_AOTCOMPILEBROKER_HPP

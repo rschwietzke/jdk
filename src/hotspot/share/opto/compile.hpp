@@ -334,6 +334,19 @@ class Compile : public Phase {
   // Control of this compilation.
   int                   _max_inline_size;       // Max inline size for this compilation
   int                   _freq_inline_size;      // Max hot method inline size for this compilation
+  int                   _max_inline_level;      // Max inline depth for this compilation
+  int                   _inline_small_code;     // InlineSmallCode for this compilation
+  int                   _eliminate_allocation_array_size_limit; // Max array length for SR
+  bool                  _is_aot_deep;           // Hot method selected for AOT-Deep budgets
+  bool                  _is_aot_deep_ea;        // AOT-Deep EA optimizations active
+  bool                  _inlining_alloc_arg;    // Current call receives a fresh allocation arg
+  bool                  _aot_deep_used_extra_inline;  // Accepted inline beyond default C2 limits
+  bool                  _aot_deep_used_poly_inline;   // Phase 3b polymorphic/CHA guarded inline fired
+  bool                  _aot_deep_used_large_array_ea;// Scalar-replaced candidate array > default limit
+  bool                  _is_aot_deep_pea;       // Offline PEA / wider RAM active
+  bool                  _aot_deep_used_pea;     // Offline PEA / wider RAM fired
+  bool                  _aot_pea_progress;      // Trigger another iterative EA pass
+  int                   _aot_deep_eliminated_allocs;  // Allocations/boxes eliminated in macro expand
   int                   _fixed_slots;           // count of frame slots not allocated by the register
                                                 // allocator i.e. locks, original deopt pc, etc.
   uintx                 _max_node_limit;        // Max unique node count during a single compilation.
@@ -655,6 +668,42 @@ public:
   void          set_freq_inline_size(int n)     { _freq_inline_size = n; }
   int               freq_inline_size() const    { return _freq_inline_size; }
   void          set_max_inline_size(int n)      { _max_inline_size = n; }
+  int               max_inline_level() const    { return _max_inline_level; }
+  void          set_max_inline_level(int n)     { _max_inline_level = n; }
+  int               inline_small_code() const   { return _inline_small_code; }
+  void          set_inline_small_code(int n)    { _inline_small_code = n; }
+  int               eliminate_allocation_array_size_limit() const { return _eliminate_allocation_array_size_limit; }
+  void          set_eliminate_allocation_array_size_limit(int n)  { _eliminate_allocation_array_size_limit = n; }
+  bool              is_aot_deep() const         { return _is_aot_deep; }
+  bool              is_aot_deep_ea() const      { return _is_aot_deep_ea; }
+  bool              inlining_alloc_arg() const  { return _inlining_alloc_arg; }
+  void          set_inlining_alloc_arg(bool z)  { _inlining_alloc_arg = z; }
+  bool              aot_deep_used_extra_inline() const   { return _aot_deep_used_extra_inline; }
+  void          set_aot_deep_used_extra_inline(bool z)   { _aot_deep_used_extra_inline = z; }
+  bool              aot_deep_used_poly_inline() const    { return _aot_deep_used_poly_inline; }
+  void          set_aot_deep_used_poly_inline(bool z)    { _aot_deep_used_poly_inline = z; }
+  bool              aot_deep_used_large_array_ea() const { return _aot_deep_used_large_array_ea; }
+  void          set_aot_deep_used_large_array_ea(bool z) { _aot_deep_used_large_array_ea = z; }
+  bool              is_aot_deep_pea() const              { return _is_aot_deep_pea; }
+  bool              aot_deep_used_pea() const            { return _aot_deep_used_pea; }
+  void          set_aot_deep_used_pea(bool z)            { _aot_deep_used_pea = z; }
+  bool              aot_pea_progress() const             { return _aot_pea_progress; }
+  void          set_aot_pea_progress(bool z)             { _aot_pea_progress = z; }
+  int               aot_deep_eliminated_allocs() const   { return _aot_deep_eliminated_allocs; }
+  void          inc_aot_deep_eliminated_allocs()         { _aot_deep_eliminated_allocs++; }
+  bool              aot_deep_benefited() const {
+    if (!is_aot_compile() || for_aot_preload()) {
+      return false;
+    }
+    if (_aot_deep_used_pea) {
+      return true;
+    }
+    bool extra_opt = _aot_deep_used_extra_inline ||
+                     _aot_deep_used_poly_inline ||
+                     _aot_deep_used_large_array_ea ||
+                     (unique() > (uint)MaxNodeLimit);
+    return (_aot_deep_eliminated_allocs > 0) && extra_opt;
+  }
   bool              has_loops() const           { return _has_loops; }
   void          set_has_loops(bool z)           { _has_loops = z; }
   bool              has_split_ifs() const       { return _has_split_ifs; }

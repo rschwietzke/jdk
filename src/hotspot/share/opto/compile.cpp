@@ -28,9 +28,11 @@
 #include "ci/ciReplay.hpp"
 #include "ci/ciValueKlass.hpp"
 #include "classfile/javaClasses.hpp"
+#include "cds/cds_globals.hpp"
 #include "code/aotCodeCache.hpp"
 #include "code/exceptionHandlerTable.hpp"
 #include "code/nmethod.hpp"
+#include "compiler/aotCompileBroker.hpp"
 #include "compiler/compilationFailureInfo.hpp"
 #include "compiler/compilationMemoryStatistic.hpp"
 #include "compiler/compileBroker.hpp"
@@ -686,6 +688,19 @@ Compile::Compile(ciEnv* ci_env, ciMethod* target, int osr_bci,
       _stub_name(nullptr),
       _stub_id(StubId::NO_STUBID),
       _stub_entry_point(nullptr),
+      _max_inline_level(MaxInlineLevel),
+      _inline_small_code(InlineSmallCode),
+      _eliminate_allocation_array_size_limit(EliminateAllocationArraySizeLimit),
+      _is_aot_deep(false),
+      _is_aot_deep_ea(false),
+      _inlining_alloc_arg(false),
+      _aot_deep_used_extra_inline(false),
+      _aot_deep_used_poly_inline(false),
+      _aot_deep_used_large_array_ea(false),
+      _is_aot_deep_pea(false),
+      _aot_deep_used_pea(false),
+      _aot_pea_progress(false),
+      _aot_deep_eliminated_allocs(0),
       _max_node_limit(MaxNodeLimit),
       _node_count_inlining_cutoff(NodeCountInliningCutoff),
       _post_loop_opts_phase(false),
@@ -1002,6 +1017,19 @@ Compile::Compile(ciEnv* ci_env,
       _stub_name(stub_name),
       _stub_id(stub_id),
       _stub_entry_point(nullptr),
+      _max_inline_level(MaxInlineLevel),
+      _inline_small_code(InlineSmallCode),
+      _eliminate_allocation_array_size_limit(EliminateAllocationArraySizeLimit),
+      _is_aot_deep(false),
+      _is_aot_deep_ea(false),
+      _inlining_alloc_arg(false),
+      _aot_deep_used_extra_inline(false),
+      _aot_deep_used_poly_inline(false),
+      _aot_deep_used_large_array_ea(false),
+      _is_aot_deep_pea(false),
+      _aot_deep_used_pea(false),
+      _aot_pea_progress(false),
+      _aot_deep_eliminated_allocs(0),
       _max_node_limit(MaxNodeLimit),
       _node_count_inlining_cutoff(NodeCountInliningCutoff),
       _post_loop_opts_phase(false),
@@ -1194,6 +1222,28 @@ void Compile::Init(bool aliasing) {
   NOT_PRODUCT(if (use_cmove() && Verbose && has_method()) {tty->print("Compile::Init: use CMove without profitability tests for method %s\n",  method()->name()->as_quoted_ascii());})
 
   _max_node_limit = _directive->MaxNodeLimitOption;
+
+  if (is_aot_compile() && has_method() && method()->get_Method() != nullptr) {
+    if (AOTDeepOptimize && AOTCompileBroker::is_deep_aot_method(method()->get_Method())) {
+      _is_aot_deep = true;
+      set_max_inline_size(MAX2(max_inline_size(), (int)AOTDeepMaxInlineSize));
+      set_freq_inline_size(MAX2(freq_inline_size(), (int)AOTDeepFreqInlineSize));
+      _max_inline_level = MAX2(_max_inline_level, (int)AOTDeepMaxInlineLevel);
+      _inline_small_code = MAX2(_inline_small_code, (int)AOTDeepInlineSmallCode);
+      _eliminate_allocation_array_size_limit = MAX2(_eliminate_allocation_array_size_limit, (int)AOTDeepArrayScalarLimit);
+      _max_node_limit = MAX2(_max_node_limit, (uintx)AOTDeepMaxNodeLimit);
+      _loop_opts_cnt = LoopOptsCount * 2;
+    }
+    if (AOTDeepEA) {
+      _is_aot_deep_ea = true;
+      _eliminate_allocation_array_size_limit = MAX2(_eliminate_allocation_array_size_limit, (int)AOTDeepArrayScalarLimit);
+      _max_node_limit = MAX2(_max_node_limit, (uintx)AOTDeepMaxNodeLimit);
+    }
+    if (AOTDeepPEA && !for_aot_preload()) {
+      _is_aot_deep_pea = true;
+      _max_node_limit = MAX2(_max_node_limit, (uintx)AOTDeepMaxNodeLimit);
+    }
+  }
 
   if (VM_Version::supports_fast_class_init_checks() && has_method() && !is_osr_compilation() &&
       (method()->needs_clinit_barrier() || (do_clinit_barriers() && method()->is_static()))) {
@@ -3245,6 +3295,7 @@ void Compile::Optimize() {
 
     bool progress;
     do {
+      set_aot_pea_progress(false);
       ConnectionGraph::do_analysis(this, &igvn);
 
       if (failing())  return;
@@ -3274,7 +3325,7 @@ void Compile::Optimize() {
       if (failing())  return;
 
       progress = do_iterative_escape_analysis() &&
-                 (macro_count() < mcount) &&
+                 ((macro_count() < mcount) || aot_pea_progress()) &&
                  ConnectionGraph::has_candidates(this);
       // Try again if candidates exist and made progress
       // by removing some allocations and/or locks.

@@ -185,6 +185,66 @@
   product(bool, UseAOTCacheCpuFeaturesOnly, false,                          \
           "Enable only the cpu features recorded in the AOTCache if the "   \
           "runtime cpu features are a super set of the cached features")    \
+                                                                            \
+  /* AOT-Deep C1/C2 assembly optimization flags (assembly phase only) */    \
+                                                                            \
+  product(bool, AOTDeepOptimize, false, DIAGNOSTIC,                         \
+          "Use larger offline C2 budgets for the hottest trained methods "  \
+          "during AOT assembly")                                            \
+                                                                            \
+  product(uint, AOTDeepC2HotPercent, 25, DIAGNOSTIC,                        \
+          "Percentage of hottest trained C2 methods given deep budgets")    \
+          range(1, 100)                                                     \
+                                                                            \
+  product(intx, AOTDeepMaxInlineLevel, 45, DIAGNOSTIC,                      \
+          "MaxInlineLevel for AOT-Deep C2 compilations")                    \
+          range(1, 100)                                                     \
+                                                                            \
+  product(intx, AOTDeepMaxInlineSize, 120, DIAGNOSTIC,                      \
+          "MaxInlineSize for AOT-Deep C2 compilations")                     \
+          range(1, 1000)                                                    \
+                                                                            \
+  product(intx, AOTDeepFreqInlineSize, 1200, DIAGNOSTIC,                    \
+          "FreqInlineSize for AOT-Deep C2 compilations")                    \
+          range(1, 10000)                                                   \
+                                                                            \
+  product(intx, AOTDeepInlineSmallCode, 12000, DIAGNOSTIC,                  \
+          "InlineSmallCode for AOT-Deep C2 compilations")                   \
+          range(100, 100000)                                                \
+                                                                            \
+  product(intx, AOTDeepArrayScalarLimit, 256, DIAGNOSTIC,                   \
+          "EliminateAllocationArraySizeLimit for AOT-Deep C2")              \
+          range(1, 4096)                                                    \
+                                                                            \
+  product(intx, AOTDeepMaxNodeLimit, 200000, DIAGNOSTIC,                    \
+          "Per-compile MaxNodeLimit for AOT-Deep C2")                       \
+          range(80000, 500000)                                              \
+                                                                            \
+  product(bool, AOTCompileUnseenTier2, false, DIAGNOSTIC,                   \
+          "Compile unseen archived methods at A2 (C1 limited profile)")     \
+                                                                            \
+  product(uint, AOTUnseenMaxMethods, 4000, DIAGNOSTIC,                      \
+          "Maximum number of unseen methods compiled at A2")                \
+          range(0, 100000)                                                  \
+                                                                            \
+  product(bool, AOTUnseenAppClassesOnly, true, DIAGNOSTIC,                  \
+          "Restrict unseen A2 compilation to non-boot archived classes")    \
+                                                                            \
+  product(bool, AOTDeepEA, false, DIAGNOSTIC,                               \
+          "Enable allocation-driven inlining and CHA polymorphic guarded "  \
+          "inlining during AOT assembly")                                   \
+                                                                            \
+  product(intx, AOTDeepPolyMaxMorphism, 4, DIAGNOSTIC,                      \
+          "Max concrete receivers for AOT-Deep CHA polymorphic inlining")   \
+          range(2, 8)                                                       \
+                                                                            \
+  product(bool, AOTDeepSelectiveLock, true, DIAGNOSTIC,                     \
+          "Only lock AOT-Deep A4 code against runtime C2 overwrite when "   \
+          "offline deep budgets/EA/CHA actually eliminated an allocation")  \
+                                                                            \
+  product(bool, AOTDeepPEA, false, DIAGNOSTIC,                              \
+          "Enable offline Partial Escape Analysis and wider "               \
+          "ReduceAllocationMerges during AOT assembly")
 
 
 // end of CDS_FLAGS

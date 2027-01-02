@@ -51,6 +51,7 @@
 #include "oops/method.inline.hpp"
 #include "oops/methodData.hpp"
 #include "oops/oop.inline.hpp"
+#include "oops/trainingData.hpp"
 #include "prims/jvmtiExport.hpp"
 #include "prims/nativeLookup.hpp"
 #include "prims/whitebox.hpp"
@@ -1528,6 +1529,14 @@ bool CompileBroker::compilation_is_complete(const methodHandle&        method,
         // Note that CompilationPolicy::find_aot_code_entry also checks AOT-loading,
         // but tentatively, not under the lock.
         if (aot_code_entry == nullptr) {
+#if INCLUDE_CDS
+          if (!result->aot_preloaded() &&
+              result->aot_code_entry()->is_deep_aot() &&
+              !result->is_not_entrant() &&
+              comp_level <= result->comp_level()) {
+            return true; // Preserve deeper offline A4 code unless deoptimized
+          }
+#endif
           return false; // Allow replace AOT code with normal JITed code
         } else if (aot_code_entry == result->aot_code_entry()) {
           return true; // Same code already AOT-loaded.
@@ -1536,6 +1545,16 @@ bool CompileBroker::compilation_is_complete(const methodHandle&        method,
           return (comp_level != result->comp_level());
         }
       }
+#if INCLUDE_CDS
+      if (aot_code_entry != nullptr && !aot_code_entry->for_preload() &&
+          aot_code_entry->is_deep_aot() && !result->is_aot() &&
+          comp_level >= result->comp_level()) {
+        MethodData* mdo = method->method_data();
+        if (mdo == nullptr || mdo->decompile_count() == 0) {
+          return false;
+        }
+      }
+#endif
       return (comp_level == result->comp_level());
     }
   }
@@ -2339,6 +2358,33 @@ void CompileBroker::invoke_compiler_on_method(CompileTask* task) {
   // the point somewhat) our clearing of the bits must be occurring
   // only after the setting of the bits. See also 14012000 above.
   method->clear_queued_for_compilation();
+#if INCLUDE_CDS
+  // If an AOT preload (AP 4) task was in the queue when its class init
+  // dependencies completed, CompilationPolicy::maybe_compile_early() dropped
+  // the A4 upgrade because compilation_is_in_queue() was true. Re-check now
+  // that queued_for_compilation is cleared so deep A4 upgrades deterministically.
+  if (AOTCodeCache::is_using_code() && TrainingData::have_data() &&
+      BackgroundCompilation && !is_osr &&
+      task->aot_code_entry() != nullptr && task->aot_code_entry()->for_preload() &&
+      UseCompiler && CompileBroker::should_compile_new_jobs() &&
+      !method->method_holder()->is_not_initialized()) {
+    MethodTrainingData* mtd = MethodTrainingData::find_fast(method);
+    if (mtd != nullptr) {
+      CompileTrainingData* ctd = mtd->compile_data_for_aot_code(CompLevel_full_optimization);
+      if (ctd != nullptr && ctd->init_deps_left_acquire() == 0) {
+        AOTCodeEntry* a4_entry = AOTCodeCache::find_code_entry(method, CompLevel_full_optimization);
+        if (a4_entry != nullptr && !a4_entry->not_entrant() &&
+            !a4_entry->for_preload() && a4_entry->is_deep_aot()) {
+          CompileBroker::compile_method(method, InvocationEntryBci, CompLevel_full_optimization, 0,
+                                        a4_entry, CompileTask::Reason_AOTLoad, thread);
+          if (thread->has_pending_exception()) {
+            thread->clear_pending_exception();
+          }
+        }
+      }
+    }
+  }
+#endif
 }
 
 /**

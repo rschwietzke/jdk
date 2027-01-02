@@ -43,6 +43,7 @@
 #include "code/aotCodeCache.hpp"
 #include "code/codeCache.hpp"
 #include "code/scopeDesc.hpp"
+#include "compiler/aotCompileBroker.hpp"
 #include "compiler/compilationLog.hpp"
 #include "compiler/compilationPolicy.hpp"
 #include "compiler/compileBroker.hpp"
@@ -126,6 +127,12 @@ ciEnv::ciEnv(CompileTask* task)
   _compilable = MethodCompilable;
   _break_at_compile = false;
   _compiler_data = nullptr;
+  _aot_deep_benefited = false;
+  _aot_deep_used_extra_inline = false;
+  _aot_deep_used_poly_inline = false;
+  _aot_deep_used_large_array_ea = false;
+  _aot_deep_used_pea = false;
+  _aot_deep_eliminated_allocs = 0;
 #ifndef PRODUCT
   assert(!firstEnv, "not initialized properly");
 #endif /* !PRODUCT */
@@ -266,6 +273,12 @@ ciEnv::ciEnv(Arena* arena) : _ciEnv_arena(mtCompiler, Arena::Tag::tag_cienv) {
   _compilable = MethodCompilable_never;
   _break_at_compile = false;
   _compiler_data = nullptr;
+  _aot_deep_benefited = false;
+  _aot_deep_used_extra_inline = false;
+  _aot_deep_used_poly_inline = false;
+  _aot_deep_used_large_array_ea = false;
+  _aot_deep_used_pea = false;
+  _aot_deep_eliminated_allocs = 0;
 #ifndef PRODUCT
   assert(firstEnv, "must be first");
   firstEnv = false;
@@ -1057,6 +1070,16 @@ void ciEnv::make_code_usable(JavaThread* thread, ciMethod* target, bool aot_prel
     if (TieredCompilation || AOTCodeCache::is_using_code()) {
       // If there is an old version we're done with it
       nmethod* old = method->code();
+#if INCLUDE_CDS
+      if (old != nullptr && old->is_aot() && !old->aot_preloaded() &&
+          old->aot_code_entry()->is_deep_aot() &&
+          aot_code_entry == nullptr && !old->is_not_entrant() &&
+          nm->comp_level() <= old->comp_level()) {
+        // Preserve deeper offline A4 code against racing normal JIT C2 replacement.
+        nm->make_not_used();
+        return;
+      }
+#endif
       if (TraceMethodReplacement && old != nullptr) {
         ResourceMark rm;
         char *method_name = method->name_and_sig_as_C_string();
@@ -1281,18 +1304,37 @@ void ciEnv::register_method(ciMethod* target,
         if (aot_code_entry != nullptr) {
           assert(for_aot_preload == aot_code_entry->for_preload(), "sanity");
           aot_code_entry->set_has_vectors(debug_info()->has_vectors());
+          bool deep_aot = false;
+          if (!for_aot_preload && nm->comp_level() == CompLevel_full_optimization) {
+            if (AOTDeepSelectiveLock) {
+              deep_aot = _aot_deep_benefited;
+            } else {
+              deep_aot = (AOTDeepOptimize && AOTCompileBroker::is_deep_aot_method(method())) || AOTDeepEA;
+            }
+            if (AOTDeepOptimize || AOTDeepEA || AOTDeepPEA) {
+              AOTCompileBroker::record_deep_aot_decision(deep_aot,
+                                                         _aot_deep_used_extra_inline,
+                                                         _aot_deep_used_poly_inline,
+                                                         _aot_deep_used_large_array_ea,
+                                                         _aot_deep_used_pea,
+                                                         _aot_deep_eliminated_allocs);
+            }
+          }
+          aot_code_entry->set_is_deep_aot(deep_aot);
           nm->set_aot_code_entry(aot_code_entry);
           aot_code_entry->set_inlined_bytecodes(num_inlined_bytecodes());
-          // Inline size was recorded during training.
+          // Inline size was recorded during training (may be absent for unseen A2 methods).
           CompileTrainingData* ctd = nullptr;
           {
             TrainingData::TrainingDataLocker l;
             MethodTrainingData* mtd = MethodTrainingData::find(method);
-            assert(mtd != nullptr, "AOT compiled method should have MethodTrainingData");
-            ctd = mtd->compile_data_for_aot_code(nm->comp_level());
+            assert(mtd != nullptr || AOTCompileUnseenTier2, "AOT compiled method should have MethodTrainingData");
+            if (mtd != nullptr) {
+              ctd = mtd->compile_data_for_aot_code(nm->comp_level());
+            }
           }
-          assert(ctd != nullptr, "AOT compiled method should have CompileTrainingData");
-          int inline_size = ctd->inline_instructions_size();
+          assert(ctd != nullptr || AOTCompileUnseenTier2, "AOT compiled method should have CompileTrainingData");
+          int inline_size = (ctd != nullptr) ? ctd->inline_instructions_size() : nm->inline_instructions_size();
           aot_code_entry->set_inline_instructions_size(inline_size);
         }
       }

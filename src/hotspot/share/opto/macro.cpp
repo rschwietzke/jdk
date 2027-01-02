@@ -3282,6 +3282,9 @@ void PhaseMacroExpand::eliminate_macro_nodes(bool eliminate_locks) {
       case Node::Class_Allocate:
       case Node::Class_AllocateArray:
         success = eliminate_allocate_node(n->as_Allocate());
+        if (success) {
+          C->inc_aot_deep_eliminated_allocs();
+        }
 #ifndef PRODUCT
         if (success && PrintOptoStatistics) {
           AtomicAccess::inc(&PhaseMacroExpand::_objs_scalar_replaced_counter);
@@ -3292,6 +3295,9 @@ void PhaseMacroExpand::eliminate_macro_nodes(bool eliminate_locks) {
         CallStaticJavaNode* call = n->as_CallStaticJava();
         if (!call->method()->is_method_handle_intrinsic()) {
           success = eliminate_boxing_node(n->as_CallStaticJava());
+          if (success) {
+            C->inc_aot_deep_eliminated_allocs();
+          }
         }
         break;
       }

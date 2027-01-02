@@ -351,6 +351,12 @@ void AOTCodeCache::initialize() {
     // and, as result, can't patch them when loading AOT code.
     FLAG_SET_ERGO(PrintLockStatistics, false);
 #endif
+#ifdef COMPILER2
+    if (AOTDeepOptimize || AOTDeepEA || AOTDeepPEA) {
+      FLAG_SET_ERGO(EscapeAnalysisTimeout, MAX2(EscapeAnalysisTimeout, 120.0));
+      FLAG_SET_ERGO(LiveNodeCountInliningCutoff, MAX2(LiveNodeCountInliningCutoff, (intx)(AOTDeepMaxNodeLimit / 2)));
+    }
+#endif
   }
   FLAG_SET_ERGO(DelayCompilerStubsGeneration, false);
 }

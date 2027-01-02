@@ -70,6 +70,12 @@ private:
   CompileTask*     _task;           // faster access to CompilerThread::task
   CompileLog*      _log;            // faster access to CompilerThread::log
   void*            _compiler_data;  // compiler-specific stuff, if any
+  bool             _aot_deep_benefited;
+  bool             _aot_deep_used_extra_inline;
+  bool             _aot_deep_used_poly_inline;
+  bool             _aot_deep_used_large_array_ea;
+  bool             _aot_deep_used_pea;
+  int              _aot_deep_eliminated_allocs;
 
   char* _name_buffer;
   int   _name_buffer_len;
@@ -332,6 +338,15 @@ public:
 
   OopRecorder* oop_recorder() { return _oop_recorder; }
   void set_oop_recorder(OopRecorder* r) { _oop_recorder = r; }
+
+  void set_aot_deep_stats(bool benefited, bool extra_inline, bool poly_inline, bool large_array_ea, bool pea, int elim_allocs) {
+    _aot_deep_benefited = benefited;
+    _aot_deep_used_extra_inline = extra_inline;
+    _aot_deep_used_poly_inline = poly_inline;
+    _aot_deep_used_large_array_ea = large_array_ea;
+    _aot_deep_used_pea = pea;
+    _aot_deep_eliminated_allocs = elim_allocs;
+  }
 
   DebugInformationRecorder* debug_info() { return _debug_info; }
   void set_debug_info(DebugInformationRecorder* i) { _debug_info = i; }

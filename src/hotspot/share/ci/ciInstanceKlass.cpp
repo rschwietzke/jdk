@@ -30,6 +30,7 @@
 #include "classfile/javaClasses.hpp"
 #include "classfile/systemDictionary.hpp"
 #include "classfile/vmClasses.hpp"
+#include "compiler/aotCompileBroker.hpp"
 #include "memory/allocation.hpp"
 #include "memory/allocation.inline.hpp"
 #include "memory/resourceArea.hpp"
@@ -1087,3 +1088,17 @@ bool ciInstanceKlass::debug_stable_field_at(int offset) {
   return false;
 }
 #endif
+
+void ciInstanceKlass::find_archived_implementors(GrowableArray<ciInstanceKlass*>& out, int max_count) {
+  out.clear();
+  if (!is_loaded() || max_count <= 0) {
+    return;
+  }
+  GUARDED_VM_ENTRY(
+    GrowableArray<InstanceKlass*> raw_impls;
+    AOTCompileBroker::find_archived_implementors(get_Klass(), raw_impls, max_count);
+    for (int k = 0; k < raw_impls.length(); k++) {
+      out.append(CURRENT_ENV->get_instance_klass(raw_impls.at(k)));
+    }
+  );
+}
