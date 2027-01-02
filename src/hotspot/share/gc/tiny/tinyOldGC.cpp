@@ -64,7 +64,6 @@
 #include "utilities/copy.hpp"
 #include "utilities/count_trailing_zeros.hpp"
 #include "utilities/growableArray.hpp"
-#include "utilities/powerOfTwo.hpp"
 #include "utilities/stack.inline.hpp"
 
 #if defined(AMD64) && (defined(__GNUC__) || defined(__clang__))
@@ -82,73 +81,22 @@ static constexpr int TINY_REFARRAY_AVX2_MIN_WIDE    = 8;
 
 class TinyMarkContext {
 public:
-  static constexpr uint     SUBPAGE_SHIFT       = TinyMarkBitMap::SUBPAGE_SHIFT;      // 13 (8 KiB)
-  static constexpr uint     SUBPAGE_WORD_SHIFT  = SUBPAGE_SHIFT - LogHeapWordSize;    // 10 on LP64
-  static constexpr size_t   SUBPAGE_WORDS       = (size_t)1 << SUBPAGE_WORD_SHIFT;    // 1024 on LP64
-  static constexpr size_t   SUBPAGE_WORD_MASK   = SUBPAGE_WORDS - 1;                  // 0x3FF on LP64
-  static constexpr uint16_t SP_QUEUED           = 0x8000u;
-  static constexpr uint16_t SP_MULTI            = 0x4000u;
-  static constexpr uint16_t SP_OFFSET_MASK      = 0x07FFu;
-  static_assert(SUBPAGE_WORD_MASK <= SP_OFFSET_MASK, "sub-page word offset must fit in 11 bits");
-
   TinyHeap*                 _heap;
   TinyMarkBitMap*           _bitmap;
-  TinyMarkBitMap*           _scanned_bitmap;
-  HeapWord*                 _heap_base;
   HeapWord*                 _low_end;
-  uint32_t                  _num_subpages;
-  uint16_t*                 _sp_meta;
-  uint32_t*                 _fifo;
-  uint32_t                  _fifo_head;
-  uint32_t                  _fifo_tail;
-  uint32_t                  _fifo_mask;
-  Stack<oop, mtGC>          _humongous_stack;
+  Stack<oop, mtGC>          _mark_stack;
   Stack<ObjArrayTask, mtGC> _objarray_stack;
 
   explicit TinyMarkContext(TinyHeap* heap)
     : _heap(heap),
       _bitmap(heap->mark_bitmap()),
-      _scanned_bitmap(heap->scanned_bitmap()),
-      _heap_base(heap->heap_base()),
       _low_end(heap->heap_base() + ((size_t)heap->low_frontier() << (heap->region_shift() - LogHeapWordSize))),
-      _num_subpages(heap->low_frontier() << (heap->region_shift() - SUBPAGE_SHIFT)),
-      _sp_meta(nullptr),
-      _fifo(nullptr),
-      _fifo_head(0),
-      _fifo_tail(0),
-      _fifo_mask(0),
-      _humongous_stack(),
-      _objarray_stack() {
-    if (_num_subpages > 0) {
-      _sp_meta = NEW_C_HEAP_ARRAY(uint16_t, _num_subpages, mtGC);
-      memset(_sp_meta, 0, (size_t)_num_subpages * sizeof(uint16_t));
-      size_t fifo_cap = round_up_power_of_2((size_t)_num_subpages + 1);
-      _fifo = NEW_C_HEAP_ARRAY(uint32_t, fifo_cap, mtGC);
-      _fifo_mask = (uint32_t)(fifo_cap - 1);
-    }
-  }
+      _mark_stack(),
+      _objarray_stack() {}
 
   ~TinyMarkContext() {
-    if (_sp_meta != nullptr) {
-      FREE_C_HEAP_ARRAY(_sp_meta);
-    }
-    if (_fifo != nullptr) {
-      FREE_C_HEAP_ARRAY(_fifo);
-    }
-    _humongous_stack.clear(true);
+    _mark_stack.clear(true);
     _objarray_stack.clear(true);
-  }
-
-  inline bool fifo_is_empty() const { return _fifo_head == _fifo_tail; }
-
-  inline uint32_t fifo_pop() {
-    assert(!fifo_is_empty(), "empty FIFO");
-    return _fifo[_fifo_head++ & _fifo_mask];
-  }
-
-  inline uint32_t fifo_peek() const {
-    assert(!fifo_is_empty(), "empty FIFO");
-    return _fifo[_fifo_head & _fifo_mask];
   }
 
   inline void mark_and_enqueue(oop obj) {
@@ -160,29 +108,19 @@ public:
       _heap->region_for(addr)->set_has_marked_noscan(true);
       return;
     }
-    if (addr < _low_end) [[likely]] {
-      size_t word_off = pointer_delta(addr, _heap_base);
-      uint32_t pg = (uint32_t)(word_off >> SUBPAGE_WORD_SHIFT);
-      assert(pg < _num_subpages, "subpage OOB: %u >= %u", pg, _num_subpages);
-      uint16_t meta = _sp_meta[pg];
-      if ((meta & SP_QUEUED) == 0) {
-        _sp_meta[pg] = SP_QUEUED | (uint16_t)(word_off & SUBPAGE_WORD_MASK);
-        assert((uint32_t)(_fifo_tail - _fifo_head) < (_fifo_mask + 1u), "FIFO overflow");
-        _fifo[_fifo_tail++ & _fifo_mask] = pg;
-      } else if ((meta & SP_MULTI) == 0) {
-        _sp_meta[pg] = meta | SP_MULTI;
+    if (addr >= _low_end) [[unlikely]] {
+      // High-end humongous bypass: skip scanning non-objArray mature humongous objects.
+      TinyRegion* r = _heap->region_for(addr);
+      TinyRegion* sr = _heap->region_at(r->humongous_start());
+      sr->set_live_words(1);
+      if (!sr->fresh_humongous() && !sr->is_objarray_humongous()) {
+        return;
       }
-      return;
     }
-    // High-end humongous bypass
-    TinyRegion* r = _heap->region_for(addr);
-    TinyRegion* sr = _heap->region_at(r->humongous_start());
-    sr->set_live_words(1);
-    if (!sr->fresh_humongous() && !sr->is_objarray_humongous()) {
-      return;
-    }
+    // Defer touching obj's header/klass until drain time so DRAM loads
+    // overlap with scanning the remaining fields of the parent object.
     Prefetch::read(cast_from_oop<void*>(obj), 0);
-    _humongous_stack.push(obj);
+    _mark_stack.push(obj);
   }
 
   template <typename T>
@@ -502,66 +440,41 @@ class TinyMarkDrainClosure : public VoidClosure {
   TinyMarkOopClosure*        _mark_cl;
   TinyStackChunkMarkClosure* _chunk_mark_cl;
 
-  NOINLINE uint32_t process_stack_chunk_low(oop obj, Klass* klass) {
+  NOINLINE void process_stack_chunk(oop obj, Klass* klass, TinyHeap* heap, uint32_t high_frontier) {
     ContinuationGCSupport::transform_stack_chunk(obj, klass);
-    uint32_t sz = (uint32_t)obj->size_given_klass(klass);
+    uint32_t idx = heap->region_index_for(obj);
+    if (idx < high_frontier) {
+      heap->region_at(idx)->add_live_words((uint32_t)obj->size_given_klass(klass));
+    } else {
+      TinyRegion* r = heap->region_at(idx);
+      heap->region_at(r->humongous_start())->set_live_words(1);
+    }
     obj->oop_iterate(_chunk_mark_cl);
-    return sz;
   }
 
-  NOINLINE void process_stack_chunk_humongous(oop obj, Klass* klass) {
-    ContinuationGCSupport::transform_stack_chunk(obj, klass);
-    obj->oop_iterate(_chunk_mark_cl);
-  }
-
-  inline uint32_t process_low_object(oop obj) {
+  inline void process_marked_object(oop obj, TinyHeap* heap, uint32_t high_frontier) {
     Klass* klass = obj->klass();
     if (klass->is_stack_chunk_instance_klass()) [[unlikely]] {
-      return process_stack_chunk_low(obj, klass);
+      process_stack_chunk(obj, klass, heap, high_frontier);
+      return;
     }
 
-    uint32_t sz = (uint32_t)obj->size_given_klass(klass);
+    uint32_t idx = heap->region_index_for(obj);
+    if (idx < high_frontier) {
+      heap->region_at(idx)->add_live_words((uint32_t)obj->size_given_klass(klass));
+    }
     if (TinyHeap::is_noscan_klass(klass)) {
-      return sz;
+      return;
     }
     if (klass->is_refArray_klass()) {
       refArrayOop arr = oop_cast<refArrayOop>(obj);
       int len = arr->length();
       if (len > 0) {
-        if (len <= TINY_REFARRAY_INLINE_THRESHOLD) {
+        if (idx < high_frontier && len <= TINY_REFARRAY_INLINE_THRESHOLD) {
           scan_refarray_mark_range(_ctx, arr, 0, len);
         } else {
           _ctx->_objarray_stack.push(ObjArrayTask(arr, 0));
         }
-      }
-      return sz;
-    }
-    if (klass->is_flatArray_klass()) {
-      if (FlatArrayKlass::cast(klass)->contains_oops()) {
-        objArrayOop arr = oop_cast<objArrayOop>(obj);
-        if (arr->length() > 0) {
-          _ctx->_objarray_stack.push(ObjArrayTask(arr, 0));
-        }
-      }
-      return sz;
-    }
-    OopIteratorClosureDispatch::oop_oop_iterate(_mark_cl, obj, klass);
-    return sz;
-  }
-
-  inline void process_humongous_object(oop obj) {
-    Klass* klass = obj->klass();
-    if (klass->is_stack_chunk_instance_klass()) [[unlikely]] {
-      process_stack_chunk_humongous(obj, klass);
-      return;
-    }
-    if (TinyHeap::is_noscan_klass(klass)) {
-      return;
-    }
-    if (klass->is_refArray_klass()) {
-      refArrayOop arr = oop_cast<refArrayOop>(obj);
-      if (arr->length() > 0) {
-        _ctx->_objarray_stack.push(ObjArrayTask(arr, 0));
       }
       return;
     }
@@ -585,85 +498,33 @@ public:
 
   void do_void() override {
     TinyHeap* const heap = _ctx->_heap;
-    TinyMarkBitMap* const mark_bm = _ctx->_bitmap;
-    TinyMarkBitMap* const scan_bm = _ctx->_scanned_bitmap;
-    HeapWord* const heap_base = _ctx->_heap_base;
-    uint16_t* const sp_meta = _ctx->_sp_meta;
-    const uint subpages_per_reg_shift = heap->region_shift() - TinyMarkContext::SUBPAGE_SHIFT;
+    const uint32_t high_frontier = heap->high_frontier();
+
+    // Small 8-slot prefetch ring buffer to hide DRAM latency on pointer-heavy graphs.
+    constexpr uint RING_SIZE = 8;
+    constexpr uint RING_MASK = RING_SIZE - 1;
+    oop ring[RING_SIZE];
+    uint head = 0;
+    uint count = 0;
 
     do {
-      while (!_ctx->fifo_is_empty()) {
-        uint32_t pg = _ctx->fifo_pop();
-
-        // Prefetch next queued sub-page's representative object or bitmap words.
-        if (!_ctx->fifo_is_empty()) {
-          uint32_t next_pg = _ctx->fifo_peek();
-          uint16_t next_meta = sp_meta[next_pg];
-          if ((next_meta & TinyMarkContext::SP_MULTI) == 0) {
-            HeapWord* next_rep = heap_base +
-                                 ((size_t)next_pg << TinyMarkContext::SUBPAGE_WORD_SHIFT) +
-                                 (next_meta & TinyMarkContext::SP_OFFSET_MASK);
-            Prefetch::read(next_rep, 0);
-          } else {
-            Prefetch::read(mark_bm->word_ptr_for_subpage(next_pg), 0);
-            Prefetch::write(scan_bm->word_ptr_for_subpage(next_pg), 0);
-          }
+      while (!_ctx->_mark_stack.is_empty() || count > 0) {
+        while (count < RING_SIZE && !_ctx->_mark_stack.is_empty()) {
+          oop next = _ctx->_mark_stack.pop();
+          Prefetch::read(cast_from_oop<void*>(next), 0);
+          ring[(head + count) & RING_MASK] = next;
+          count++;
         }
-
-        uint16_t meta = sp_meta[pg];
-        // Clear meta BEFORE scanning so self-page marks re-enqueue pg cleanly.
-        sp_meta[pg] = 0;
-
-        TinyRegion* r = heap->region_at(pg >> subpages_per_reg_shift);
-        HeapWord* pg_base = heap_base + ((size_t)pg << TinyMarkContext::SUBPAGE_WORD_SHIFT);
-
-        if ((meta & TinyMarkContext::SP_MULTI) == 0) {
-          // Green Tea representative-object fast path: scan single oop directly.
-          HeapWord* rep = pg_base + (meta & TinyMarkContext::SP_OFFSET_MASK);
-          assert(!scan_bm->is_marked(rep), "rep must not already be scanned");
-          scan_bm->set_bit_at(rep);
-          r->add_live_words(process_low_object(cast_to_oop(rep)));
-        } else {
-          // Dense sub-page path: snapshot gray = mark & ~scanned, commit scanned, scan ascending.
-          BitMap::bm_word_t* mw = mark_bm->word_ptr_for_subpage(pg);
-          BitMap::bm_word_t* sw = scan_bm->word_ptr_for_subpage(pg);
-          BitMap::bm_word_t gray[TinyMarkBitMap::WORDS_PER_SUBPAGE];
-          for (uint w = 0; w < TinyMarkBitMap::WORDS_PER_SUBPAGE; w++) {
-            BitMap::bm_word_t g = mw[w] & ~sw[w];
-            gray[w] = g;
-            sw[w] |= g;
-          }
-
-          uint32_t pg_live = 0;
-          for (uint w = 0; w < TinyMarkBitMap::WORDS_PER_SUBPAGE; w++) {
-            BitMap::bm_word_t g = gray[w];
-            if (g == 0) {
-              continue;
-            }
-            HeapWord* word_base = pg_base + ((size_t)w << LogBitsPerWord);
-            while (g != 0) {
-              unsigned bit = count_trailing_zeros(g);
-              g &= (g - 1);
-              if (g != 0) {
-                Prefetch::read(word_base + count_trailing_zeros(g), 0);
-              }
-              pg_live += process_low_object(cast_to_oop(word_base + bit));
-            }
-          }
-          r->add_live_words(pg_live);
-        }
+        oop obj = ring[head];
+        head = (head + 1) & RING_MASK;
+        count--;
+        process_marked_object(obj, heap, high_frontier);
       }
-
-      while (!_ctx->_humongous_stack.is_empty()) {
-        oop obj = _ctx->_humongous_stack.pop();
-        process_humongous_object(obj);
-      }
-
       if (!_ctx->_objarray_stack.is_empty()) {
         ObjArrayTask task = _ctx->_objarray_stack.pop();
         oop obj = task.obj();
         objArrayOop arr = oop_cast<objArrayOop>(obj);
-        int beg = task.index();
+        int beg = (int)task.index();
         int len = arr->length();
         int stride = MIN2(len - beg, (int)ObjArrayMarkingStride);
         int end = beg + stride;
@@ -676,7 +537,7 @@ public:
           _ctx->_objarray_stack.push(ObjArrayTask(arr, end));
         }
       }
-    } while (!_ctx->fifo_is_empty() || !_ctx->_humongous_stack.is_empty() || !_ctx->_objarray_stack.is_empty());
+    } while (!_ctx->_mark_stack.is_empty() || !_ctx->_objarray_stack.is_empty());
   }
 };
 
@@ -1053,13 +914,11 @@ static inline void adjust_object_pointers(oop obj, Klass* klass, TinyAdjustPoint
 void TinyHeap::mark_live_objects(bool clear_soft_refs) {
   if (_pending_bitmap_release) {
     _mark_bitmap->clear_and_release();
-    _scanned_bitmap->clear_and_release();
     _pending_bitmap_release = false;
   }
   HeapWord* low_end = _reserved.start() + ((size_t)_low_frontier << (_region_shift - LogHeapWordSize));
   HeapWord* high_start = _reserved.start() + ((size_t)_high_frontier << (_region_shift - LogHeapWordSize));
   _mark_bitmap->ensure_committed(low_end, high_start);
-  _scanned_bitmap->ensure_committed_low(low_end);
 
   // Reset live counters & cset flags on active regions only (skip freed/OS-returned gaps).
   auto reset_list = [&](const GrowableArrayCHeap<uint32_t, mtGC>& list) {

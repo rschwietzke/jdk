@@ -188,7 +188,6 @@ TinyHeap::TinyHeap()
     _card_table(nullptr),
     _bot(nullptr),
     _mark_bitmap(nullptr),
-    _scanned_bitmap(nullptr),
     _young_ref_processor(nullptr),
     _full_ref_processor(nullptr),
     _young_manager(new GCMemoryManager("Tiny Young")),
@@ -259,9 +258,6 @@ jint TinyHeap::initialize() {
 
   _mark_bitmap = new TinyMarkBitMap(_reserved);
   _mark_bitmap->initialize();
-
-  _scanned_bitmap = new TinyMarkBitMap(_reserved);
-  _scanned_bitmap->initialize();
 
   FullGCForwarding::initialize(_reserved);
 
@@ -925,7 +921,6 @@ void TinyHeap::drain_pending_os_returns() {
 
   if (release_bitmap) {
     _mark_bitmap->clear_and_release();
-    _scanned_bitmap->clear_and_release();
   }
 
 #ifdef LINUX

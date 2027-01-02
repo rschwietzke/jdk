@@ -160,11 +160,10 @@ private:
   uint32_t _to_survivor_region_limit;
   size_t   _young_promoted_words;
 
-  // Card table, BOT, and lazy mark/scanned bitmaps
+  // Card table, BOT, and lazy mark bitmap
   TinyCardTable*        _card_table;
   TinyBlockOffsetTable* _bot;
   TinyMarkBitMap*       _mark_bitmap;
-  TinyMarkBitMap*       _scanned_bitmap;
 
   // Reference processors (young-only discovery vs full-heap discovery)
   ReferenceProcessor* _young_ref_processor;
@@ -300,7 +299,6 @@ public:
   TinyCardTable* card_table() const { return _card_table; }
   TinyBlockOffsetTable* bot() const { return _bot; }
   TinyMarkBitMap* mark_bitmap() const { return _mark_bitmap; }
-  TinyMarkBitMap* scanned_bitmap() const { return _scanned_bitmap; }
 
   // Zero-extra-thread idle reclamation hooks (called by ServiceThread)
   bool has_idle_reclaim_work();

@@ -25,7 +25,7 @@ package gc.tiny;
 
 /*
  * @test TestTinyGreenTeaAndNoScan
- * @summary Exercise Green Tea 8 KiB sub-page FIFO marking, noscan Old regions, and refArrayOop SIMD/SWAR scanning
+ * @summary Exercise noscan Old regions, high-end humongous bypass, and refArrayOop SIMD/SWAR scanning
  * @requires vm.gc.Tiny
  * @run main/othervm -XX:+UnlockExperimentalVMOptions -XX:+UseTinyGC -XX:+UnlockDiagnosticVMOptions -XX:+VerifyBeforeGC -XX:+VerifyAfterGC -Xmx128m gc.tiny.TestTinyGreenTeaAndNoScan
  * @run main/othervm -XX:+UnlockExperimentalVMOptions -XX:+UseTinyGC -XX:-UseCompressedOops -XX:+UnlockDiagnosticVMOptions -XX:+VerifyBeforeGC -XX:+VerifyAfterGC -Xmx128m gc.tiny.TestTinyGreenTeaAndNoScan
