@@ -1,0 +1,320 @@
+[
+  {
+    "suite": "renaissance",
+    "bench": "mnemonics",
+    "tag": "matched",
+    "config": "Base-JIT",
+    "assembly_s": 0.0,
+    "cache_mb": 0.0,
+    "aot_compiles": [],
+    "lock_summary": "",
+    "iters_ms": [
+      5293.824,
+      4857.669,
+      4900.754,
+      4862.618,
+      4811.498
+    ],
+    "iter1_ms": 5293.8,
+    "steady_ms": 4862.6,
+    "gc_count": 52,
+    "gc_reclaimed_mb": 28220,
+    "gc_ms": 614.55,
+    "deopts": 0,
+    "wall_s": 28.29,
+    "rss_mb": 747.6
+  },
+  {
+    "suite": "renaissance",
+    "bench": "mnemonics",
+    "tag": "matched",
+    "config": "AOT-Default",
+    "assembly_s": 19.58,
+    "cache_mb": 23.39,
+    "aot_compiles": [
+      [
+        "266",
+        "266"
+      ],
+      [
+        "170",
+        "170"
+      ],
+      [
+        "1049",
+        "1049"
+      ],
+      [
+        "266",
+        "266"
+      ]
+    ],
+    "lock_summary": "",
+    "iters_ms": [
+      6091.683,
+      5391.286,
+      5518.07,
+      5396.818,
+      5335.099
+    ],
+    "iter1_ms": 6091.7,
+    "steady_ms": 5396.8,
+    "gc_count": 53,
+    "gc_reclaimed_mb": 29615,
+    "gc_ms": 642.32,
+    "deopts": 0,
+    "wall_s": 30.95,
+    "rss_mb": 750.1
+  },
+  {
+    "suite": "renaissance",
+    "bench": "mnemonics",
+    "tag": "matched",
+    "config": "Phase3-DeepEA",
+    "assembly_s": 20.03,
+    "cache_mb": 24.08,
+    "aot_compiles": [
+      [
+        "265",
+        "265"
+      ],
+      [
+        "170",
+        "170"
+      ],
+      [
+        "1051",
+        "1051"
+      ],
+      [
+        "265",
+        "265"
+      ],
+      [
+        "198",
+        "199"
+      ]
+    ],
+    "lock_summary": "AOTDeepSelectiveLock (selective): locked 1 of 265 A4 methods (extra_inline=1, poly=0, large_arr=0, pea=0, elim_allocs=1)",
+    "iters_ms": [
+      6212.455,
+      5470.687,
+      5433.266,
+      5348.991,
+      5263.375
+    ],
+    "iter1_ms": 6212.5,
+    "steady_ms": 5349.0,
+    "gc_count": 53,
+    "gc_reclaimed_mb": 29628,
+    "gc_ms": 653.51,
+    "deopts": 0,
+    "wall_s": 30.88,
+    "rss_mb": 758.4
+  },
+  {
+    "suite": "renaissance",
+    "bench": "mnemonics",
+    "tag": "matched",
+    "config": "Phase4-DeepPEA",
+    "assembly_s": 19.25,
+    "cache_mb": 23.93,
+    "aot_compiles": [
+      [
+        "254",
+        "254"
+      ],
+      [
+        "170",
+        "170"
+      ],
+      [
+        "1040",
+        "1040"
+      ],
+      [
+        "254",
+        "254"
+      ],
+      [
+        "198",
+        "199"
+      ]
+    ],
+    "lock_summary": "AOTDeepSelectiveLock (selective): locked 1 of 254 A4 methods (extra_inline=1, poly=0, large_arr=0, pea=0, elim_allocs=1)",
+    "iters_ms": [
+      6479.288,
+      5523.832,
+      5713.944,
+      5470.747,
+      5497.179
+    ],
+    "iter1_ms": 6479.3,
+    "steady_ms": 5497.2,
+    "gc_count": 53,
+    "gc_reclaimed_mb": 29626,
+    "gc_ms": 638.06,
+    "deopts": 0,
+    "wall_s": 31.64,
+    "rss_mb": 760.7
+  },
+  {
+    "suite": "renaissance",
+    "bench": "fj-kmeans",
+    "tag": "matched",
+    "config": "Base-JIT",
+    "assembly_s": 0.0,
+    "cache_mb": 0.0,
+    "aot_compiles": [],
+    "lock_summary": "",
+    "iters_ms": [
+      6451.489,
+      5893.78,
+      6555.516,
+      5748.494,
+      5303.586
+    ],
+    "iter1_ms": 6451.5,
+    "steady_ms": 5748.5,
+    "gc_count": 68,
+    "gc_reclaimed_mb": 39192,
+    "gc_ms": 1172.02,
+    "deopts": 0,
+    "wall_s": 32.34,
+    "rss_mb": 790.9
+  },
+  {
+    "suite": "renaissance",
+    "bench": "fj-kmeans",
+    "tag": "matched",
+    "config": "AOT-Default",
+    "assembly_s": 22.67,
+    "cache_mb": 23.63,
+    "aot_compiles": [
+      [
+        "233",
+        "233"
+      ],
+      [
+        "165",
+        "165"
+      ],
+      [
+        "1067",
+        "1067"
+      ],
+      [
+        "233",
+        "233"
+      ]
+    ],
+    "lock_summary": "",
+    "iters_ms": [
+      6811.056,
+      6129.776,
+      6046.223,
+      5871.624,
+      6113.402
+    ],
+    "iter1_ms": 6811.1,
+    "steady_ms": 6046.2,
+    "gc_count": 68,
+    "gc_reclaimed_mb": 39201,
+    "gc_ms": 1148.63,
+    "deopts": 0,
+    "wall_s": 33.07,
+    "rss_mb": 786.6
+  },
+  {
+    "suite": "renaissance",
+    "bench": "fj-kmeans",
+    "tag": "matched",
+    "config": "Phase3-DeepEA",
+    "assembly_s": 23.3,
+    "cache_mb": 24.2,
+    "aot_compiles": [
+      [
+        "234",
+        "234"
+      ],
+      [
+        "165",
+        "165"
+      ],
+      [
+        "1023",
+        "1023"
+      ],
+      [
+        "234",
+        "234"
+      ],
+      [
+        "184",
+        "185"
+      ]
+    ],
+    "lock_summary": "AOTDeepSelectiveLock (selective): locked 0 of 234 A4 methods (extra_inline=0, poly=0, large_arr=0, pea=0, elim_allocs=0)",
+    "iters_ms": [
+      6558.907,
+      6493.055,
+      6537.042,
+      5827.373,
+      6132.466
+    ],
+    "iter1_ms": 6558.9,
+    "steady_ms": 6132.5,
+    "gc_count": 68,
+    "gc_reclaimed_mb": 39198,
+    "gc_ms": 1111.69,
+    "deopts": 0,
+    "wall_s": 33.68,
+    "rss_mb": 786.2
+  },
+  {
+    "suite": "renaissance",
+    "bench": "fj-kmeans",
+    "tag": "matched",
+    "config": "Phase4-DeepPEA",
+    "assembly_s": 22.63,
+    "cache_mb": 24.18,
+    "aot_compiles": [
+      [
+        "240",
+        "240"
+      ],
+      [
+        "165",
+        "165"
+      ],
+      [
+        "1055",
+        "1055"
+      ],
+      [
+        "240",
+        "240"
+      ],
+      [
+        "184",
+        "185"
+      ]
+    ],
+    "lock_summary": "AOTDeepSelectiveLock (selective): locked 0 of 240 A4 methods (extra_inline=0, poly=0, large_arr=0, pea=0, elim_allocs=0)",
+    "iters_ms": [
+      6538.238,
+      6366.249,
+      6685.213,
+      6137.558,
+      6243.794
+    ],
+    "iter1_ms": 6538.2,
+    "steady_ms": 6243.8,
+    "gc_count": 68,
+    "gc_reclaimed_mb": 39208,
+    "gc_ms": 1151.46,
+    "deopts": 0,
+    "wall_s": 34.07,
+    "rss_mb": 793.0
+  }
+]

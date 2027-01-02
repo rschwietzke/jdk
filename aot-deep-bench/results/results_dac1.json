@@ -1,0 +1,384 @@
+[
+  {
+    "suite": "dacapo",
+    "bench": "xalan",
+    "tag": "matched",
+    "config": "Base-JIT",
+    "assembly_s": 0.0,
+    "cache_mb": 0.0,
+    "aot_compiles": [],
+    "iters_ms": [
+      7647.0,
+      4069.0,
+      3785.0,
+      4202.0
+    ],
+    "iter1_ms": 7647.0,
+    "steady_ms": 4069.0,
+    "gc_count": 33,
+    "gc_reclaimed_mb": 17246,
+    "gc_ms": 181.26,
+    "deopts": 0,
+    "wall_s": 20.76,
+    "rss_mb": 747.9
+  },
+  {
+    "suite": "dacapo",
+    "bench": "xalan",
+    "tag": "matched",
+    "config": "AOT-Default",
+    "assembly_s": 26.47,
+    "cache_mb": 25.9,
+    "aot_compiles": [
+      [
+        "428",
+        "428"
+      ],
+      [
+        "170",
+        "170"
+      ],
+      [
+        "930",
+        "930"
+      ],
+      [
+        "428",
+        "428"
+      ]
+    ],
+    "iters_ms": [
+      8659.0,
+      4648.0,
+      4230.0,
+      3793.0
+    ],
+    "iter1_ms": 8659.0,
+    "steady_ms": 4230.0,
+    "gc_count": 33,
+    "gc_reclaimed_mb": 17270,
+    "gc_ms": 178.88,
+    "deopts": 0,
+    "wall_s": 22.28,
+    "rss_mb": 765.8
+  },
+  {
+    "suite": "dacapo",
+    "bench": "xalan",
+    "tag": "matched",
+    "config": "Phase1-DeepC2",
+    "assembly_s": 29.56,
+    "cache_mb": 26.23,
+    "aot_compiles": [
+      [
+        "420",
+        "420"
+      ],
+      [
+        "171",
+        "171"
+      ],
+      [
+        "949",
+        "949"
+      ],
+      [
+        "420",
+        "420"
+      ]
+    ],
+    "iters_ms": [
+      8742.0,
+      4582.0,
+      3939.0,
+      4388.0
+    ],
+    "iter1_ms": 8742.0,
+    "steady_ms": 4388.0,
+    "gc_count": 33,
+    "gc_reclaimed_mb": 17264,
+    "gc_ms": 202.68,
+    "deopts": 0,
+    "wall_s": 22.56,
+    "rss_mb": 771.3
+  },
+  {
+    "suite": "dacapo",
+    "bench": "xalan",
+    "tag": "matched",
+    "config": "Phase2-UnseenC1",
+    "assembly_s": 26.64,
+    "cache_mb": 28.76,
+    "aot_compiles": [
+      [
+        "424",
+        "424"
+      ],
+      [
+        "171",
+        "171"
+      ],
+      [
+        "942",
+        "942"
+      ],
+      [
+        "424",
+        "424"
+      ],
+      [
+        "953",
+        "954"
+      ]
+    ],
+    "iters_ms": [
+      8743.0,
+      4459.0,
+      3892.0,
+      4223.0
+    ],
+    "iter1_ms": 8743.0,
+    "steady_ms": 4223.0,
+    "gc_count": 33,
+    "gc_reclaimed_mb": 17273,
+    "gc_ms": 193.68,
+    "deopts": 0,
+    "wall_s": 22.19,
+    "rss_mb": 766.4
+  },
+  {
+    "suite": "dacapo",
+    "bench": "xalan",
+    "tag": "matched",
+    "config": "Phase3-DeepEA",
+    "assembly_s": 33.5,
+    "cache_mb": 29.76,
+    "aot_compiles": [
+      [
+        "427",
+        "427"
+      ],
+      [
+        "170",
+        "170"
+      ],
+      [
+        "924",
+        "924"
+      ],
+      [
+        "427",
+        "427"
+      ],
+      [
+        "953",
+        "954"
+      ]
+    ],
+    "iters_ms": [
+      8986.0,
+      4629.0,
+      4213.0,
+      4002.0
+    ],
+    "iter1_ms": 8986.0,
+    "steady_ms": 4213.0,
+    "gc_count": 33,
+    "gc_reclaimed_mb": 17263,
+    "gc_ms": 179.85,
+    "deopts": 0,
+    "wall_s": 22.61,
+    "rss_mb": 761.6
+  },
+  {
+    "suite": "dacapo",
+    "bench": "pmd",
+    "tag": "matched",
+    "config": "Base-JIT",
+    "assembly_s": 0.0,
+    "cache_mb": 0.0,
+    "aot_compiles": [],
+    "iters_ms": [
+      12131.0,
+      6299.0,
+      5700.0,
+      5858.0
+    ],
+    "iter1_ms": 12131.0,
+    "steady_ms": 5858.0,
+    "gc_count": 36,
+    "gc_reclaimed_mb": 17356,
+    "gc_ms": 935.4,
+    "deopts": 0,
+    "wall_s": 31.46,
+    "rss_mb": 921.3
+  },
+  {
+    "suite": "dacapo",
+    "bench": "pmd",
+    "tag": "matched",
+    "config": "AOT-Default",
+    "assembly_s": 37.74,
+    "cache_mb": 46.09,
+    "aot_compiles": [
+      [
+        "517",
+        "517"
+      ],
+      [
+        "300",
+        "300"
+      ],
+      [
+        "1949",
+        "1949"
+      ],
+      [
+        "517",
+        "517"
+      ]
+    ],
+    "iters_ms": [
+      11671.0,
+      6555.0,
+      6276.0,
+      5866.0
+    ],
+    "iter1_ms": 11671.0,
+    "steady_ms": 6276.0,
+    "gc_count": 34,
+    "gc_reclaimed_mb": 17305,
+    "gc_ms": 897.29,
+    "deopts": 0,
+    "wall_s": 31.53,
+    "rss_mb": 899.2
+  },
+  {
+    "suite": "dacapo",
+    "bench": "pmd",
+    "tag": "matched",
+    "config": "Phase1-DeepC2",
+    "assembly_s": 39.1,
+    "cache_mb": 46.56,
+    "aot_compiles": [
+      [
+        "503",
+        "503"
+      ],
+      [
+        "296",
+        "296"
+      ],
+      [
+        "1971",
+        "1971"
+      ],
+      [
+        "503",
+        "503"
+      ]
+    ],
+    "iters_ms": [
+      11211.0,
+      6148.0,
+      5924.0,
+      5867.0
+    ],
+    "iter1_ms": 11211.0,
+    "steady_ms": 5924.0,
+    "gc_count": 34,
+    "gc_reclaimed_mb": 17296,
+    "gc_ms": 870.89,
+    "deopts": 0,
+    "wall_s": 30.31,
+    "rss_mb": 899.0
+  },
+  {
+    "suite": "dacapo",
+    "bench": "pmd",
+    "tag": "matched",
+    "config": "Phase2-UnseenC1",
+    "assembly_s": 44.91,
+    "cache_mb": 50.07,
+    "aot_compiles": [
+      [
+        "503",
+        "503"
+      ],
+      [
+        "296",
+        "296"
+      ],
+      [
+        "2001",
+        "2001"
+      ],
+      [
+        "503",
+        "503"
+      ],
+      [
+        "1019",
+        "1023"
+      ]
+    ],
+    "iters_ms": [
+      11502.0,
+      6178.0,
+      5483.0,
+      5461.0
+    ],
+    "iter1_ms": 11502.0,
+    "steady_ms": 5483.0,
+    "gc_count": 34,
+    "gc_reclaimed_mb": 17329,
+    "gc_ms": 815.29,
+    "deopts": 0,
+    "wall_s": 29.73,
+    "rss_mb": 924.3
+  },
+  {
+    "suite": "dacapo",
+    "bench": "pmd",
+    "tag": "matched",
+    "config": "Phase3-DeepEA",
+    "assembly_s": 42.05,
+    "cache_mb": 50.54,
+    "aot_compiles": [
+      [
+        "502",
+        "502"
+      ],
+      [
+        "296",
+        "296"
+      ],
+      [
+        "2038",
+        "2038"
+      ],
+      [
+        "502",
+        "502"
+      ],
+      [
+        "1024",
+        "1028"
+      ]
+    ],
+    "iters_ms": [
+      10914.0,
+      5974.0,
+      5752.0,
+      5335.0
+    ],
+    "iter1_ms": 10914.0,
+    "steady_ms": 5752.0,
+    "gc_count": 34,
+    "gc_reclaimed_mb": 17360,
+    "gc_ms": 773.94,
+    "deopts": 0,
+    "wall_s": 29.06,
+    "rss_mb": 933.8
+  }
+]

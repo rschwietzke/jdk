@@ -1,0 +1,443 @@
+[
+  {
+    "suite": "dacapo",
+    "bench": "pmd",
+    "tag": "shifted",
+    "config": "Base-JIT",
+    "assembly_s": 0.0,
+    "cache_mb": 0.0,
+    "aot_compiles": [],
+    "iters_ms": [
+      11710.0,
+      5923.0,
+      5730.0
+    ],
+    "iter1_ms": 11710.0,
+    "steady_ms": 5923.0,
+    "gc_count": 28,
+    "gc_reclaimed_mb": 12889,
+    "gc_ms": 672.5,
+    "deopts": 0,
+    "wall_s": 24.63,
+    "rss_mb": 891.4
+  },
+  {
+    "suite": "dacapo",
+    "bench": "pmd",
+    "tag": "shifted",
+    "config": "AOT-Default",
+    "assembly_s": 8.65,
+    "cache_mb": 29.14,
+    "aot_compiles": [
+      [
+        "194",
+        "194"
+      ],
+      [
+        "191",
+        "191"
+      ],
+      [
+        "1119",
+        "1119"
+      ],
+      [
+        "194",
+        "194"
+      ]
+    ],
+    "iters_ms": [
+      11838.0,
+      6320.0,
+      5828.0
+    ],
+    "iter1_ms": 11838.0,
+    "steady_ms": 6320.0,
+    "gc_count": 26,
+    "gc_reclaimed_mb": 12885,
+    "gc_ms": 664.0,
+    "deopts": 0,
+    "wall_s": 25.01,
+    "rss_mb": 889.4
+  },
+  {
+    "suite": "dacapo",
+    "bench": "pmd",
+    "tag": "shifted",
+    "config": "Phase2-UnseenC1",
+    "assembly_s": 8.29,
+    "cache_mb": 31.82,
+    "aot_compiles": [
+      [
+        "199",
+        "199"
+      ],
+      [
+        "192",
+        "192"
+      ],
+      [
+        "1117",
+        "1117"
+      ],
+      [
+        "199",
+        "199"
+      ],
+      [
+        "964",
+        "965"
+      ]
+    ],
+    "iters_ms": [
+      11552.0,
+      6359.0,
+      5587.0
+    ],
+    "iter1_ms": 11552.0,
+    "steady_ms": 6359.0,
+    "gc_count": 26,
+    "gc_reclaimed_mb": 13023,
+    "gc_ms": 581.11,
+    "deopts": 0,
+    "wall_s": 24.61,
+    "rss_mb": 874.3
+  },
+  {
+    "suite": "dacapo",
+    "bench": "pmd",
+    "tag": "shifted",
+    "config": "Phase3-DeepEA",
+    "assembly_s": 9.45,
+    "cache_mb": 31.87,
+    "aot_compiles": [
+      [
+        "196",
+        "196"
+      ],
+      [
+        "191",
+        "191"
+      ],
+      [
+        "1113",
+        "1113"
+      ],
+      [
+        "196",
+        "196"
+      ],
+      [
+        "961",
+        "962"
+      ]
+    ],
+    "iters_ms": [
+      11379.0,
+      6227.0,
+      5172.0
+    ],
+    "iter1_ms": 11379.0,
+    "steady_ms": 6227.0,
+    "gc_count": 26,
+    "gc_reclaimed_mb": 12881,
+    "gc_ms": 623.5,
+    "deopts": 0,
+    "wall_s": 23.74,
+    "rss_mb": 905.8
+  },
+  {
+    "suite": "dacapo",
+    "bench": "xalan",
+    "tag": "shifted",
+    "config": "Base-JIT",
+    "assembly_s": 0.0,
+    "cache_mb": 0.0,
+    "aot_compiles": [],
+    "iters_ms": [
+      8220.0,
+      4131.0,
+      3574.0
+    ],
+    "iter1_ms": 8220.0,
+    "steady_ms": 4131.0,
+    "gc_count": 25,
+    "gc_reclaimed_mb": 12950,
+    "gc_ms": 122.57,
+    "deopts": 0,
+    "wall_s": 16.93,
+    "rss_mb": 773.9
+  },
+  {
+    "suite": "dacapo",
+    "bench": "xalan",
+    "tag": "shifted",
+    "config": "AOT-Default",
+    "assembly_s": 6.67,
+    "cache_mb": 22.0,
+    "aot_compiles": [
+      [
+        "175",
+        "175"
+      ],
+      [
+        "166",
+        "166"
+      ],
+      [
+        "957",
+        "957"
+      ],
+      [
+        "175",
+        "175"
+      ]
+    ],
+    "iters_ms": [
+      8069.0,
+      4330.0,
+      4224.0
+    ],
+    "iter1_ms": 8069.0,
+    "steady_ms": 4330.0,
+    "gc_count": 25,
+    "gc_reclaimed_mb": 12951,
+    "gc_ms": 139.6,
+    "deopts": 0,
+    "wall_s": 18.04,
+    "rss_mb": 750.3
+  },
+  {
+    "suite": "dacapo",
+    "bench": "xalan",
+    "tag": "shifted",
+    "config": "Phase2-UnseenC1",
+    "assembly_s": 7.63,
+    "cache_mb": 24.53,
+    "aot_compiles": [
+      [
+        "172",
+        "172"
+      ],
+      [
+        "166",
+        "166"
+      ],
+      [
+        "971",
+        "971"
+      ],
+      [
+        "172",
+        "172"
+      ],
+      [
+        "954",
+        "955"
+      ]
+    ],
+    "iters_ms": [
+      8691.0,
+      4371.0,
+      4151.0
+    ],
+    "iter1_ms": 8691.0,
+    "steady_ms": 4371.0,
+    "gc_count": 25,
+    "gc_reclaimed_mb": 12952,
+    "gc_ms": 130.74,
+    "deopts": 0,
+    "wall_s": 17.97,
+    "rss_mb": 766.8
+  },
+  {
+    "suite": "dacapo",
+    "bench": "xalan",
+    "tag": "shifted",
+    "config": "Phase3-DeepEA",
+    "assembly_s": 7.12,
+    "cache_mb": 24.75,
+    "aot_compiles": [
+      [
+        "175",
+        "175"
+      ],
+      [
+        "165",
+        "165"
+      ],
+      [
+        "948",
+        "948"
+      ],
+      [
+        "175",
+        "175"
+      ],
+      [
+        "954",
+        "955"
+      ]
+    ],
+    "iters_ms": [
+      8571.0,
+      4340.0,
+      3774.0
+    ],
+    "iter1_ms": 8571.0,
+    "steady_ms": 4340.0,
+    "gc_count": 25,
+    "gc_reclaimed_mb": 12958,
+    "gc_ms": 126.92,
+    "deopts": 0,
+    "wall_s": 17.4,
+    "rss_mb": 764.6
+  },
+  {
+    "suite": "dacapo",
+    "bench": "spring",
+    "tag": "shifted",
+    "config": "Base-JIT",
+    "assembly_s": 0.0,
+    "cache_mb": 0.0,
+    "aot_compiles": [],
+    "iters_ms": [
+      21377.0,
+      13301.0,
+      13238.0
+    ],
+    "iter1_ms": 21377.0,
+    "steady_ms": 13301.0,
+    "gc_count": 66,
+    "gc_reclaimed_mb": 32175,
+    "gc_ms": 892.87,
+    "deopts": 0,
+    "wall_s": 60.08,
+    "rss_mb": 1055.0
+  },
+  {
+    "suite": "dacapo",
+    "bench": "spring",
+    "tag": "shifted",
+    "config": "AOT-Default",
+    "assembly_s": 37.25,
+    "cache_mb": 51.97,
+    "aot_compiles": [
+      [
+        "728",
+        "729"
+      ],
+      [
+        "416",
+        "416"
+      ],
+      [
+        "2608",
+        "2609"
+      ],
+      [
+        "729",
+        "729"
+      ]
+    ],
+    "iters_ms": [
+      23355.0,
+      15327.0,
+      12737.0
+    ],
+    "iter1_ms": 23355.0,
+    "steady_ms": 15327.0,
+    "gc_count": 64,
+    "gc_reclaimed_mb": 33791,
+    "gc_ms": 828.58,
+    "deopts": 0,
+    "wall_s": 63.56,
+    "rss_mb": 1129.8
+  },
+  {
+    "suite": "dacapo",
+    "bench": "spring",
+    "tag": "shifted",
+    "config": "Phase2-UnseenC1",
+    "assembly_s": 37.33,
+    "cache_mb": 55.87,
+    "aot_compiles": [
+      [
+        "730",
+        "732"
+      ],
+      [
+        "416",
+        "416"
+      ],
+      [
+        "2642",
+        "2643"
+      ],
+      [
+        "732",
+        "732"
+      ],
+      [
+        "1162",
+        "1163"
+      ]
+    ],
+    "iters_ms": [
+      22623.0,
+      13806.0,
+      12335.0
+    ],
+    "iter1_ms": 22623.0,
+    "steady_ms": 13806.0,
+    "gc_count": 62,
+    "gc_reclaimed_mb": 32179,
+    "gc_ms": 763.14,
+    "deopts": 0,
+    "wall_s": 60.25,
+    "rss_mb": 1105.7
+  },
+  {
+    "suite": "dacapo",
+    "bench": "spring",
+    "tag": "shifted",
+    "config": "Phase3-DeepEA",
+    "assembly_s": 51.01,
+    "cache_mb": 57.04,
+    "aot_compiles": [
+      [
+        "727",
+        "728"
+      ],
+      [
+        "417",
+        "417"
+      ],
+      [
+        "2601",
+        "2602"
+      ],
+      [
+        "728",
+        "728"
+      ],
+      [
+        "1162",
+        "1163"
+      ]
+    ],
+    "iters_ms": [
+      22778.0,
+      13319.0,
+      12298.0
+    ],
+    "iter1_ms": 22778.0,
+    "steady_ms": 13319.0,
+    "gc_count": 61,
+    "gc_reclaimed_mb": 32188,
+    "gc_ms": 718.02,
+    "deopts": 0,
+    "wall_s": 59.68,
+    "rss_mb": 1025.2
+  }
+]

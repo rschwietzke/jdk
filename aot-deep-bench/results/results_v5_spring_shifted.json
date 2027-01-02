@@ -1,0 +1,90 @@
+[
+  {
+    "suite": "dacapo",
+    "bench": "spring",
+    "tag": "shifted",
+    "config": "Phase3-DeepEA",
+    "assembly_s": 53.47,
+    "cache_mb": 55.95,
+    "aot_compiles": [
+      [
+        "688",
+        "689"
+      ],
+      [
+        "417",
+        "417"
+      ],
+      [
+        "2621",
+        "2622"
+      ],
+      [
+        "689",
+        "689"
+      ],
+      [
+        "1161",
+        "1162"
+      ]
+    ],
+    "lock_summary": "AOTDeepSelectiveLock (selective): locked 15 of 689 A4 methods (extra_inline=15, poly=0, large_arr=0, pea=0, elim_allocs=27)",
+    "iters_ms": [
+      31510.0,
+      19989.0,
+      16171.0
+    ],
+    "iter1_ms": 31510.0,
+    "steady_ms": 19989.0,
+    "gc_count": 62,
+    "gc_reclaimed_mb": 32552,
+    "gc_ms": 1003.52,
+    "deopts": 0,
+    "wall_s": 82.16,
+    "rss_mb": 1040.9
+  },
+  {
+    "suite": "dacapo",
+    "bench": "spring",
+    "tag": "shifted",
+    "config": "Phase4-DeepPEA",
+    "assembly_s": 75.34,
+    "cache_mb": 56.89,
+    "aot_compiles": [
+      [
+        "704",
+        "705"
+      ],
+      [
+        "417",
+        "417"
+      ],
+      [
+        "2620",
+        "2621"
+      ],
+      [
+        "705",
+        "705"
+      ],
+      [
+        "1162",
+        "1163"
+      ]
+    ],
+    "lock_summary": "AOTDeepSelectiveLock (selective): locked 20 of 705 A4 methods (extra_inline=18, poly=0, large_arr=0, pea=5, elim_allocs=35)",
+    "iters_ms": [
+      32731.0,
+      20030.0,
+      18265.0
+    ],
+    "iter1_ms": 32731.0,
+    "steady_ms": 20030.0,
+    "gc_count": 65,
+    "gc_reclaimed_mb": 34151,
+    "gc_ms": 1125.37,
+    "deopts": 0,
+    "wall_s": 88.1,
+    "rss_mb": 1059.9
+  }
+]

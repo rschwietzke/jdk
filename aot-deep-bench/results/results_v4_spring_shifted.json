@@ -1,0 +1,153 @@
+[
+  {
+    "suite": "dacapo",
+    "bench": "spring",
+    "tag": "shifted",
+    "config": "Base-JIT",
+    "assembly_s": 0.0,
+    "cache_mb": 0.0,
+    "aot_compiles": [],
+    "lock_summary": "",
+    "iters_ms": [
+      25778.0,
+      17647.0,
+      14586.0
+    ],
+    "iter1_ms": 25778.0,
+    "steady_ms": 17647.0,
+    "gc_count": 66,
+    "gc_reclaimed_mb": 32179,
+    "gc_ms": 1060.25,
+    "deopts": 0,
+    "wall_s": 72.66,
+    "rss_mb": 1056.1
+  },
+  {
+    "suite": "dacapo",
+    "bench": "spring",
+    "tag": "shifted",
+    "config": "AOT-Default",
+    "assembly_s": 47.04,
+    "cache_mb": 52.66,
+    "aot_compiles": [
+      [
+        "733",
+        "735"
+      ],
+      [
+        "418",
+        "418"
+      ],
+      [
+        "2631",
+        "2632"
+      ],
+      [
+        "735",
+        "735"
+      ]
+    ],
+    "lock_summary": "",
+    "iters_ms": [
+      24853.0,
+      15332.0,
+      13720.0
+    ],
+    "iter1_ms": 24853.0,
+    "steady_ms": 15332.0,
+    "gc_count": 64,
+    "gc_reclaimed_mb": 33789,
+    "gc_ms": 877.3,
+    "deopts": 0,
+    "wall_s": 66.68,
+    "rss_mb": 1059.1
+  },
+  {
+    "suite": "dacapo",
+    "bench": "spring",
+    "tag": "shifted",
+    "config": "Phase3-DeepEA",
+    "assembly_s": 55.61,
+    "cache_mb": 57.39,
+    "aot_compiles": [
+      [
+        "729",
+        "730"
+      ],
+      [
+        "416",
+        "416"
+      ],
+      [
+        "2597",
+        "2598"
+      ],
+      [
+        "730",
+        "730"
+      ],
+      [
+        "1162",
+        "1163"
+      ]
+    ],
+    "lock_summary": "AOTDeepSelectiveLock (selective): locked 19 of 730 A4 methods (extra_inline=18, poly=1, large_arr=0, pea=0, elim_allocs=36)",
+    "iters_ms": [
+      25777.0,
+      15941.0,
+      13591.0
+    ],
+    "iter1_ms": 25777.0,
+    "steady_ms": 15941.0,
+    "gc_count": 62,
+    "gc_reclaimed_mb": 32201,
+    "gc_ms": 879.74,
+    "deopts": 0,
+    "wall_s": 68.25,
+    "rss_mb": 1053.1
+  },
+  {
+    "suite": "dacapo",
+    "bench": "spring",
+    "tag": "shifted",
+    "config": "Phase4-DeepPEA",
+    "assembly_s": 58.46,
+    "cache_mb": 56.77,
+    "aot_compiles": [
+      [
+        "705",
+        "707"
+      ],
+      [
+        "419",
+        "419"
+      ],
+      [
+        "2607",
+        "2608"
+      ],
+      [
+        "707",
+        "707"
+      ],
+      [
+        "1162",
+        "1163"
+      ]
+    ],
+    "lock_summary": "AOTDeepSelectiveLock (selective): locked 16 of 707 A4 methods (extra_inline=16, poly=0, large_arr=0, pea=0, elim_allocs=33)",
+    "iters_ms": [
+      25669.0,
+      15575.0,
+      14533.0
+    ],
+    "iter1_ms": 25669.0,
+    "steady_ms": 15575.0,
+    "gc_count": 64,
+    "gc_reclaimed_mb": 33754,
+    "gc_ms": 929.85,
+    "deopts": 0,
+    "wall_s": 69.1,
+    "rss_mb": 1064.8
+  }
+]

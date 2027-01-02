@@ -1,0 +1,202 @@
+[
+  {
+    "config": "Base-JIT",
+    "assembly_s": 0.0,
+    "cache_mb": 0.0,
+    "lock_summary": "",
+    "gc_count": 4,
+    "deopts": 0,
+    "cases": {
+      "S1_streamRecordMapSum": {
+        "b_per_op": 376.0,
+        "ns_per_op": 731.09,
+        "checksum": 732360000
+      },
+      "S2_optionalChain": {
+        "b_per_op": 24.0,
+        "ns_per_op": 27.41,
+        "checksum": 1500034500000
+      },
+      "S3_record3WayParser": {
+        "b_per_op": 18.0,
+        "ns_per_op": 6.25,
+        "checksum": 1500007500000
+      },
+      "S4_rareAuditRecord": {
+        "b_per_op": 16.0,
+        "ns_per_op": 17.1,
+        "checksum": 256991808
+      },
+      "S5_argmaxRecord": {
+        "b_per_op": 272.0,
+        "ns_per_op": 65.72,
+        "checksum": 80008800000
+      },
+      "S6_polyStrategyRecord": {
+        "b_per_op": 32.0,
+        "ns_per_op": 33.47,
+        "checksum": 4000014000000
+      },
+      "S7_mergeArrayAndMutate": {
+        "b_per_op": 40.0,
+        "ns_per_op": 94.19,
+        "checksum": 2000015000000
+      },
+      "S8_boxedStreamReduce": {
+        "b_per_op": 1256.0,
+        "ns_per_op": 720.32,
+        "checksum": 2438400000
+      }
+    }
+  },
+  {
+    "config": "AOT-Default",
+    "assembly_s": 4.64,
+    "cache_mb": 14.06,
+    "lock_summary": "",
+    "gc_count": 4,
+    "deopts": 0,
+    "cases": {
+      "S1_streamRecordMapSum": {
+        "b_per_op": 1144.0,
+        "ns_per_op": 1901.43,
+        "checksum": 732360000
+      },
+      "S2_optionalChain": {
+        "b_per_op": 48.0,
+        "ns_per_op": 65.66,
+        "checksum": 1500034500000
+      },
+      "S3_record3WayParser": {
+        "b_per_op": 18.0,
+        "ns_per_op": 19.15,
+        "checksum": 1500007500000
+      },
+      "S4_rareAuditRecord": {
+        "b_per_op": 16.0,
+        "ns_per_op": 16.82,
+        "checksum": 256991808
+      },
+      "S5_argmaxRecord": {
+        "b_per_op": 272.0,
+        "ns_per_op": 66.4,
+        "checksum": 80008800000
+      },
+      "S6_polyStrategyRecord": {
+        "b_per_op": 32.0,
+        "ns_per_op": 11.79,
+        "checksum": 4000014000000
+      },
+      "S7_mergeArrayAndMutate": {
+        "b_per_op": 40.0,
+        "ns_per_op": 9.8,
+        "checksum": 2000015000000
+      },
+      "S8_boxedStreamReduce": {
+        "b_per_op": 1256.0,
+        "ns_per_op": 1516.18,
+        "checksum": 2438400000
+      }
+    }
+  },
+  {
+    "config": "Phase3-DeepEA",
+    "assembly_s": 4.39,
+    "cache_mb": 14.07,
+    "lock_summary": "AOTDeepSelectiveLock (selective): locked 3 of 112 A4 methods (extra_inline=2, poly=1, large_arr=0, pea=0, elim_allocs=7)",
+    "gc_count": 4,
+    "deopts": 0,
+    "cases": {
+      "S1_streamRecordMapSum": {
+        "b_per_op": 1144.0,
+        "ns_per_op": 1773.46,
+        "checksum": 732360000
+      },
+      "S2_optionalChain": {
+        "b_per_op": 48.0,
+        "ns_per_op": 44.41,
+        "checksum": 1500034500000
+      },
+      "S3_record3WayParser": {
+        "b_per_op": 18.0,
+        "ns_per_op": 16.14,
+        "checksum": 1500007500000
+      },
+      "S4_rareAuditRecord": {
+        "b_per_op": 16.0,
+        "ns_per_op": 14.51,
+        "checksum": 256991808
+      },
+      "S5_argmaxRecord": {
+        "b_per_op": 272.0,
+        "ns_per_op": 61.38,
+        "checksum": 80008800000
+      },
+      "S6_polyStrategyRecord": {
+        "b_per_op": 0.0,
+        "ns_per_op": 3.3,
+        "checksum": 4000014000000
+      },
+      "S7_mergeArrayAndMutate": {
+        "b_per_op": 40.0,
+        "ns_per_op": 9.09,
+        "checksum": 2000015000000
+      },
+      "S8_boxedStreamReduce": {
+        "b_per_op": 1256.0,
+        "ns_per_op": 1808.89,
+        "checksum": 2438400000
+      }
+    }
+  },
+  {
+    "config": "Phase4-DeepPEA",
+    "assembly_s": 3.93,
+    "cache_mb": 14.25,
+    "lock_summary": "AOTDeepSelectiveLock (selective): locked 6 of 118 A4 methods (extra_inline=2, poly=1, large_arr=0, pea=4, elim_allocs=13)",
+    "gc_count": 3,
+    "deopts": 0,
+    "cases": {
+      "S1_streamRecordMapSum": {
+        "b_per_op": 1144.0,
+        "ns_per_op": 1974.67,
+        "checksum": 732360000
+      },
+      "S2_optionalChain": {
+        "b_per_op": 48.0,
+        "ns_per_op": 26.27,
+        "checksum": 1500034500000
+      },
+      "S3_record3WayParser": {
+        "b_per_op": 18.0,
+        "ns_per_op": 16.18,
+        "checksum": 1500007500000
+      },
+      "S4_rareAuditRecord": {
+        "b_per_op": 0.0,
+        "ns_per_op": 0.96,
+        "checksum": 256991808
+      },
+      "S5_argmaxRecord": {
+        "b_per_op": 0.0,
+        "ns_per_op": 14.85,
+        "checksum": 80008800000
+      },
+      "S6_polyStrategyRecord": {
+        "b_per_op": 0.0,
+        "ns_per_op": 3.49,
+        "checksum": 4000014000000
+      },
+      "S7_mergeArrayAndMutate": {
+        "b_per_op": 0.0,
+        "ns_per_op": 2.06,
+        "checksum": 2000015000000
+      },
+      "S8_boxedStreamReduce": {
+        "b_per_op": 1256.0,
+        "ns_per_op": 1818.26,
+        "checksum": 2438400000
+      }
+    }
+  }
+]
