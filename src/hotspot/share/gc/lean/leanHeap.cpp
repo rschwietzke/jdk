@@ -378,7 +378,9 @@ LeanHeap::LeanHeap() :
   _gc_cpu_debt_ns(0),
   _gc_cpu_ewma(0.0),
   _adaptive_headroom_mult(1.0),
-  _last_seen_soft_max_heap_size(0) {
+  _last_seen_soft_max_heap_size(0),
+  _last_full_gc_duration_ns(0),
+  _last_headroom_decay_ns(0) {
   GCLocker::initialize();
 }
 
@@ -762,6 +764,7 @@ void LeanHeap::record_full_gc_timing(jlong gc_start_ns,
     _gc_cpu_ewma = 0.0;
     _gc_cpu_debt_ns = 0;
     _minor_gc_time_ns_since_full = 0;
+    _last_full_gc_duration_ns = 0;
     _last_gc_end_ns = gc_end_ns;
     return;
   }
@@ -771,6 +774,7 @@ void LeanHeap::record_full_gc_timing(jlong gc_start_ns,
     // call without debiting user-forced GC pause time into the thrash guard.
     update_gc_cpu_bucket(gc_start_ns, gc_start_ns);
     _minor_gc_time_ns_since_full = 0;
+    _last_full_gc_duration_ns = 0;
     _last_gc_end_ns = gc_end_ns;
     return;
   }
@@ -787,12 +791,62 @@ void LeanHeap::record_full_gc_timing(jlong gc_start_ns,
                          : 0.0;
   _gc_cpu_ewma = 0.5 * _gc_cpu_ewma + 0.5 * gc_frac;
   _minor_gc_time_ns_since_full = 0;
+  _last_full_gc_duration_ns = full_gc_ns;
+}
+
+double LeanHeap::live_gc_cpu_frac(jlong now_ns) const {
+  if (_last_full_gc_time_ns <= 0 || now_ns <= _last_full_gc_time_ns) {
+    return _gc_cpu_ewma;
+  }
+  const jlong gc_ns = _last_full_gc_duration_ns + _minor_gc_time_ns_since_full;
+  const jlong wall_ns = MAX2(now_ns - _last_full_gc_time_ns, gc_ns);
+  return (wall_ns > 0) ? clamp((double)gc_ns / (double)wall_ns, 0.0, 1.0) : 0.0;
 }
 
 bool LeanHeap::is_thrash_guard_active() const {
+  if (_gc_cpu_debt_ns >= GcCpuBucketMaxNs) {
+    return true;
+  }
   const uint max_pct = clamp(AtomicAccess::load(&LeanMaxGCCPUPercent), 10u, 95u);
   const double max_frac = (double)max_pct / 100.0;
-  return (_gc_cpu_ewma >= max_frac) || (_gc_cpu_debt_ns >= GcCpuBucketMaxNs);
+  if (_gc_cpu_ewma < max_frac) {
+    return false;
+  }
+  if (_last_full_gc_time_ns > 0 && _minor_gcs_since_full_gc >= 1 &&
+      live_gc_cpu_frac(os::javaTimeNanos()) < max_frac) {
+    return false;
+  }
+  return true;
+}
+
+void LeanHeap::decay_adaptive_headroom_after_minor_gc(jlong now_ns) {
+  if (_adaptive_headroom_mult <= 1.0) {
+    return;
+  }
+  const uint periodic_ms = AtomicAccess::load(&LeanPeriodicFullGCIntervalMs);
+  const jlong interval_ms = (periodic_ms > 0) ? MAX2((jlong)250, (jlong)periodic_ms) : (jlong)1000;
+  const jlong interval_ns = interval_ms * NANOSECS_PER_MILLISEC;
+  const jlong last_ns = MAX2(_last_full_gc_time_ns, _last_headroom_decay_ns);
+  if (last_ns > 0 && (now_ns - last_ns) < interval_ns) {
+    return;
+  }
+  const double target_gc_frac = 1.0 / (1.0 + (double)GCTimeRatio);
+  const double live_frac = live_gc_cpu_frac(now_ns);
+  if (live_frac >= target_gc_frac * 0.5) {
+    return;
+  }
+  _last_headroom_decay_ns = now_ns;
+  _gc_cpu_ewma = 0.5 * _gc_cpu_ewma + 0.5 * live_frac;
+  _adaptive_headroom_mult = MAX2(1.0, (1.0 + _adaptive_headroom_mult) * 0.5);
+  if (_adaptive_headroom_mult < 1.05) {
+    _adaptive_headroom_mult = 1.0;
+  }
+  const size_t target_old = compute_desired_old_bytes(_old_space->used(), 0, false);
+  if (target_old < _old_vs.committed_size()) {
+    shrink_old_to(target_old);
+    _old_gc_threshold = _old_vs.committed_size();
+    _trim_native_requested.store_relaxed(true);
+  }
 }
 
 void LeanHeap::update_adaptive_headroom_mult(bool snap_to_base) {
@@ -1209,6 +1263,7 @@ void LeanHeap::do_minor_collection(bool clear_soft_refs) {
   jlong now_ns = os::javaTimeNanos();
   record_minor_gc_timing(gc_start_ns, now_ns);
   adapt_eden_after_minor_gc(now_ns);
+  decay_adaptive_headroom_after_minor_gc(now_ns);
   _last_minor_gc_time_ns = now_ns;
   _last_gc_activity_ns.store_relaxed(now_ns);
   _idle_gc_done.store_relaxed(false);
@@ -1263,6 +1318,7 @@ void LeanHeap::do_full_collection_internal(bool clear_all_soft_refs,
   const bool snap_to_base = is_idle || is_periodic || is_explicit ||
                             (_gc_cause == GCCause::_lean_periodic_collection);
   record_full_gc_timing(gc_start_ns, gc_end_ns, is_idle, is_explicit);
+  _minor_gcs_since_full_gc = 0;
 
   // Immediately shrink/uncommit (or expand adaptively) old & eden.
   resize_after_full_gc(extra_needed_bytes, snap_to_base);
@@ -1270,6 +1326,7 @@ void LeanHeap::do_full_collection_internal(bool clear_all_soft_refs,
 
   jlong now_ns = os::javaTimeNanos();
   _last_full_gc_time_ns = now_ns;
+  _last_headroom_decay_ns = now_ns;
   _last_minor_gc_time_ns = now_ns;
   _last_gc_end_ns = now_ns;
   _last_gc_activity_ns.store_relaxed(now_ns);
@@ -1277,7 +1334,6 @@ void LeanHeap::do_full_collection_internal(bool clear_all_soft_refs,
   if (is_idle || capacity() < cap_before) {
     _trim_native_requested.store_relaxed(true);
   }
-  _minor_gcs_since_full_gc = 0;
 
   log_info(gc, heap)("Lean Full: %zuM(%zuM)->%zuM(%zuM)",
                      used_before / M, cap_before / M, used() / M, capacity() / M);

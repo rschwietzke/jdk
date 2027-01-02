@@ -33,6 +33,8 @@ package gc.lean;
  * @run main/othervm -XX:+UseLeanGC -Xmx256m -XX:GCTimeRatio=19 -XX:LeanMaxAdaptiveHeadroomSize=96m
  *                   -XX:LeanPeriodicFullGCIntervalMs=500
  *                   gc.lean.TestLeanGCHeadroomPolicy gctimeratio
+ * @run main/othervm -XX:+UseLeanGC -Xmx512m -XX:LeanPeriodicFullGCIntervalMs=500
+ *                   gc.lean.TestLeanGCHeadroomPolicy phasedrop
  */
 
 import com.sun.management.HotSpotDiagnosticMXBean;
@@ -214,15 +216,60 @@ public class TestLeanGCHeadroomPolicy {
         }
     }
 
+    private static void testPhaseDrop() throws InterruptedException {
+        MemoryMXBean mem = ManagementFactory.getMemoryMXBean();
+
+        // Phase 1: retain 200 MiB live data + ~150 MiB churn to build adaptive headroom / EWMA.
+        List<byte[]> live = new ArrayList<>();
+        long expectedSum = 0;
+        for (int i = 0; i < 800; i++) {
+            byte[] b = new byte[256 * 1024];
+            b[0] = (byte) (i + 1);
+            b[b.length - 1] = (byte) (i * 7 + 3);
+            live.add(b);
+        }
+        for (int i = 0; i < 600; i++) {
+            blackhole = new byte[256 * 1024];
+        }
+
+        // Phase 2: drop to ~8 MiB live and run 3.5s of light traffic (~128 KiB / 10ms), NO System.gc().
+        live.subList(32, live.size()).clear();
+        for (byte[] b : live) {
+            expectedSum += (b[0] & 0xFFL) + (b[b.length - 1] & 0xFFL);
+        }
+        blackhole = null;
+
+        long deadline = System.nanoTime() + 3_500_000_000L;
+        while (System.nanoTime() < deadline) {
+            blackhole = new byte[128 * 1024];
+            Thread.sleep(10);
+        }
+
+        long actualSum = 0;
+        for (byte[] b : live) {
+            actualSum += (b[0] & 0xFFL) + (b[b.length - 1] & 0xFFL);
+        }
+        if (actualSum != expectedSum) {
+            throw new AssertionError("Live checksum mismatch after phase drop");
+        }
+
+        long afterDrop = mem.getHeapMemoryUsage().getCommitted();
+        if (afterDrop > 32L * MB) {
+            throw new AssertionError("Expected committed <= 32 MiB after phase drop + light traffic, got "
+                    + (afterDrop / MB) + " MiB");
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         if (args.length != 1) {
-            throw new IllegalArgumentException("Expected mode: manageability | softmax | thrash | gctimeratio");
+            throw new IllegalArgumentException("Expected mode: manageability | softmax | thrash | gctimeratio | phasedrop");
         }
         switch (args[0]) {
             case "manageability" -> testManageability();
             case "softmax"       -> testSoftMax();
             case "thrash"        -> testThrash();
             case "gctimeratio"   -> testGcTimeRatio();
+            case "phasedrop"     -> testPhaseDrop();
             default -> throw new IllegalArgumentException("Unknown mode: " + args[0]);
         }
     }

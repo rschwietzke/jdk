@@ -81,10 +81,6 @@
   product(size_t, LeanMaxAdaptiveHeadroomSize, 128 * M, MANAGEABLE,         \
           "Maximum temporary old-space adaptive headroom when GCTimeRatio " \
           "pressure is high and host memory is plentiful.")                 \
-          range(64 * K, max_intx)                                           \
-                                                                            \
-  product(bool, LeanGreenTeaMark, true,                                     \
-          "Use transient 8 KiB page-FIFO Green Tea marking during Full GC " \
-          "Phase 1 when active heap >= 16 MiB (disclaimed after Phase 1).")
+          range(64 * K, max_intx)
 
 #endif // SHARE_GC_LEAN_LEAN_GLOBALS_HPP

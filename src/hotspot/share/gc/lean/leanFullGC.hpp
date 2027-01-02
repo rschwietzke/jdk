@@ -33,9 +33,6 @@
 class STWGCTimer;
 class SerialOldTracer;
 class WorkerThreads;
-class LeanPageQueue;
-class LeanPageQueueSet;
-class LeanGreenTeaMarkState;
 
 class LeanMarkAndPushClosure : public ClaimMetadataVisitingOopIterateClosure {
   static constexpr uint PrefetchRingSize = 8;
@@ -118,11 +115,6 @@ class LeanFullGC : AllStatic {
   static PartialArraySplitter*     _worker_splitters;
   static size_t*                   _worker_live_words;
 
-  // Transient Green Tea 8 KiB page-FIFO marking state (disclaimed after Phase 1)
-  static LeanGreenTeaMarkState*    _green_tea;
-  static LeanPageQueueSet*         _page_queues;
-  static bool                      _serial_green_tea_active;
-
   static KeepAliveClosure          keep_alive;
 
   static void phase1_mark_serial(bool clear_all_softrefs);
@@ -161,9 +153,6 @@ public:
   static LeanMarkTaskQueueSet* task_queues()      { return _task_queues; }
   static LeanMarkTaskQueue* worker_queue(uint id) { return _worker_queues[id]; }
   static PartialArraySplitter* worker_splitter(uint id) { return &_worker_splitters[id]; }
-  static LeanGreenTeaMarkState* green_tea()             { return _green_tea; }
-  static LeanPageQueueSet*      page_queues()           { return _page_queues; }
-  static LeanPageQueue*         worker_page_queue(uint id);
 
   static void follow_stack();
   static bool drain_mark_prefetch_ring();

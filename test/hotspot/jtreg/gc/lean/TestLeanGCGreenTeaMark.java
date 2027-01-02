@@ -22,16 +22,14 @@ package gc.lean;
 /**
  * @test TestLeanGCGreenTeaMark
  * @requires vm.gc.Lean
- * @summary Verify Green Tea page-FIFO marking parity, large Object[] splitting, and post-Phase-1 bitmap release
+ * @summary Verify Full GC marking parity, large Object[] splitting, and post-drop heap shrinking
  * @modules java.management
- * @run main/othervm -XX:+UseLeanGC -XX:+LeanGreenTeaMark -XX:+LeanParallelFullGC -XX:LeanParallelGCThreads=4 -Xmx256m
+ * @run main/othervm -XX:+UseLeanGC -XX:+LeanParallelFullGC -XX:LeanParallelGCThreads=4 -Xmx256m
  *                   gc.lean.TestLeanGCGreenTeaMark
- * @run main/othervm -XX:+UseLeanGC -XX:-LeanGreenTeaMark -XX:+LeanParallelFullGC -XX:LeanParallelGCThreads=4 -Xmx256m
- *                   gc.lean.TestLeanGCGreenTeaMark
- * @run main/othervm -XX:+UnlockDiagnosticVMOptions -XX:+UseLeanGC -XX:+LeanGreenTeaMark
+ * @run main/othervm -XX:+UnlockDiagnosticVMOptions -XX:+UseLeanGC
  *                   -XX:+VerifyBeforeGC -XX:+VerifyAfterGC -Xmx256m
  *                   gc.lean.TestLeanGCGreenTeaMark
- * @run main/othervm -XX:+UseLeanGC -XX:+LeanGreenTeaMark -XX:-LeanParallelFullGC -Xmx256m
+ * @run main/othervm -XX:+UseLeanGC -XX:-LeanParallelFullGC -Xmx256m
  *                   gc.lean.TestLeanGCGreenTeaMark
  */
 

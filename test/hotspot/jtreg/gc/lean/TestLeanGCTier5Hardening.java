@@ -29,39 +29,39 @@ package gc.lean;
  *          refArrayOop compaction, DensePrefix=20, UseAVX=0, empty-Old Green Tea, UseLargePages (G4)
  * @modules java.management jdk.management
  *
- * @run main/othervm/timeout=240 -XX:+UnlockDiagnosticVMOptions -XX:+UseLeanGC -XX:+LeanGreenTeaMark
+ * @run main/othervm/timeout=240 -XX:+UnlockDiagnosticVMOptions -XX:+UseLeanGC
  *                   -XX:+LeanParallelFullGC -XX:LeanParallelGCThreads=4
  *                   -XX:+VerifyBeforeGC -XX:+VerifyAfterGC -Xmx512m
  *                   gc.lean.TestLeanGCTier5Hardening g1_page_queue_overflow
- * @run main/othervm/timeout=240 -XX:+UnlockDiagnosticVMOptions -XX:+UseLeanGC -XX:+LeanGreenTeaMark
+ * @run main/othervm/timeout=240 -XX:+UnlockDiagnosticVMOptions -XX:+UseLeanGC
  *                   -XX:-LeanParallelFullGC
  *                   -XX:+VerifyBeforeGC -XX:+VerifyAfterGC -Xmx512m
  *                   gc.lean.TestLeanGCTier5Hardening g1_page_queue_overflow
- * @run main/othervm/timeout=240 -XX:+UnlockDiagnosticVMOptions -XX:+UseLeanGC -XX:+LeanGreenTeaMark
+ * @run main/othervm/timeout=240 -XX:+UnlockDiagnosticVMOptions -XX:+UseLeanGC
  *                   -XX:+LeanParallelFullGC -XX:LeanParallelGCThreads=4 -XX:ArrayMarkingMinStride=1
  *                   -XX:+VerifyBeforeGC -XX:+VerifyAfterGC -Xmx512m
  *                   gc.lean.TestLeanGCTier5Hardening g1_dual_queue_overflow
- * @run main/othervm/timeout=240 -XX:+UnlockDiagnosticVMOptions -XX:+UseLeanGC -XX:+LeanGreenTeaMark
+ * @run main/othervm/timeout=240 -XX:+UnlockDiagnosticVMOptions -XX:+UseLeanGC
  *                   -XX:-LeanParallelFullGC -XX:ArrayMarkingMinStride=1
  *                   -XX:+VerifyBeforeGC -XX:+VerifyAfterGC -Xmx512m
  *                   gc.lean.TestLeanGCTier5Hardening g1_dual_queue_overflow
  *
  * @run main/othervm/timeout=240 -XX:+UnlockDiagnosticVMOptions -XX:+UnlockExperimentalVMOptions
- *                   -XX:+UseLeanGC -XX:+LeanGreenTeaMark -XX:+LeanParallelFullGC
+ *                   -XX:+UseLeanGC -XX:+LeanParallelFullGC
  *                   -XX:LeanParallelGCThreads=4 -XX:ReferencesPerThread=0
  *                   -XX:+VerifyBeforeGC -XX:+VerifyAfterGC -Xmx256m
  *                   gc.lean.TestLeanGCTier5Hardening g2_refproc_greentea
  * @run main/othervm/timeout=240 -XX:+UnlockDiagnosticVMOptions -XX:+UnlockExperimentalVMOptions
- *                   -XX:+UseLeanGC -XX:+LeanGreenTeaMark -XX:+LeanParallelFullGC
+ *                   -XX:+UseLeanGC -XX:+LeanParallelFullGC
  *                   -XX:LeanParallelGCThreads=4 -XX:ReferencesPerThread=400
  *                   -XX:+VerifyBeforeGC -XX:+VerifyAfterGC -Xmx256m
  *                   gc.lean.TestLeanGCTier5Hardening g2_refproc_greentea
  * @run main/othervm/timeout=240 -XX:+UnlockDiagnosticVMOptions -XX:+UnlockExperimentalVMOptions
- *                   -XX:+UseLeanGC -XX:+LeanGreenTeaMark -XX:+LeanParallelFullGC
+ *                   -XX:+UseLeanGC -XX:+LeanParallelFullGC
  *                   -XX:LeanParallelGCThreads=4 -XX:ReferencesPerThread=100000
  *                   -XX:+VerifyBeforeGC -XX:+VerifyAfterGC -Xmx256m
  *                   gc.lean.TestLeanGCTier5Hardening g2_refproc_greentea
- * @run main/othervm/timeout=240 -XX:+UnlockDiagnosticVMOptions -XX:+UseLeanGC -XX:+LeanGreenTeaMark
+ * @run main/othervm/timeout=240 -XX:+UnlockDiagnosticVMOptions -XX:+UseLeanGC
  *                   -XX:-LeanParallelFullGC
  *                   -XX:+VerifyBeforeGC -XX:+VerifyAfterGC -Xmx256m
  *                   gc.lean.TestLeanGCTier5Hardening g2_refproc_greentea
@@ -83,7 +83,7 @@ package gc.lean;
  *                   -XX:LeanPeriodicFullGCIntervalMs=200
  *                   -XX:+VerifyBeforeGC -XX:+VerifyAfterGC -Xmx128m
  *                   gc.lean.TestLeanGCTier5Hardening g3_concurrent_mxbean
- * @run main/othervm/timeout=240 -XX:+UnlockDiagnosticVMOptions -XX:+UseLeanGC -XX:+LeanGreenTeaMark
+ * @run main/othervm/timeout=240 -XX:+UnlockDiagnosticVMOptions -XX:+UseLeanGC
  *                   -XX:+VerifyBeforeGC -XX:+VerifyAfterGC -Xmx64m
  *                   gc.lean.TestLeanGCTier5Hardening g3_oome_and_dumpheap
  *
@@ -107,11 +107,11 @@ package gc.lean;
  *                   -XX:LeanDensePrefixPercent=20 -XX:-LeanParallelFullGC
  *                   -XX:+VerifyBeforeGC -XX:+VerifyAfterGC -Xmx128m
  *                   gc.lean.TestLeanGCTier5Hardening g4_refarray_overlap
- * @run main/othervm/timeout=240 -XX:+UnlockDiagnosticVMOptions -XX:+UseLeanGC -XX:+LeanGreenTeaMark
+ * @run main/othervm/timeout=240 -XX:+UnlockDiagnosticVMOptions -XX:+UseLeanGC
  *                   -XX:LeanNurseryMaxSize=20m -Xmx64m
  *                   -XX:+VerifyBeforeGC -XX:+VerifyAfterGC
  *                   gc.lean.TestLeanGCTier5Hardening g4_empty_old_large_young
- * @run main/othervm/timeout=240 -XX:+UnlockDiagnosticVMOptions -XX:+UseLeanGC -XX:+LeanGreenTeaMark
+ * @run main/othervm/timeout=240 -XX:+UnlockDiagnosticVMOptions -XX:+UseLeanGC
  *                   -XX:+UseLargePages -XX:+VerifyBeforeGC -XX:+VerifyAfterGC -Xmx128m
  *                   gc.lean.TestLeanGCTier5Hardening g4_large_pages
  */
@@ -123,21 +123,21 @@ package gc.lean;
  * @modules java.management jdk.management
  *
  * @run main/othervm/timeout=240 -XX:+UnlockDiagnosticVMOptions -XX:+UnlockExperimentalVMOptions
- *                   -XX:+UseLeanGC -XX:+LeanGreenTeaMark -XX:+LeanParallelFullGC
+ *                   -XX:+UseLeanGC -XX:+LeanParallelFullGC
  *                   -XX:LeanParallelGCThreads=4 -XX:ReferencesPerThread=0
  *                   -XX:+CheckUnhandledOops -XX:+VerifyBeforeGC -XX:+VerifyAfterGC -Xmx256m
  *                   gc.lean.TestLeanGCTier5Hardening g2_refproc_greentea
  * @run main/othervm/timeout=240 -XX:+UnlockDiagnosticVMOptions -XX:+UnlockExperimentalVMOptions
- *                   -XX:+UseLeanGC -XX:+LeanGreenTeaMark -XX:+LeanParallelFullGC
+ *                   -XX:+UseLeanGC -XX:+LeanParallelFullGC
  *                   -XX:LeanParallelGCThreads=4 -XX:ReferencesPerThread=400
  *                   -XX:+CheckUnhandledOops -XX:+VerifyBeforeGC -XX:+VerifyAfterGC -Xmx256m
  *                   gc.lean.TestLeanGCTier5Hardening g2_refproc_greentea
  * @run main/othervm/timeout=240 -XX:+UnlockDiagnosticVMOptions -XX:+UnlockExperimentalVMOptions
- *                   -XX:+UseLeanGC -XX:+LeanGreenTeaMark -XX:+LeanParallelFullGC
+ *                   -XX:+UseLeanGC -XX:+LeanParallelFullGC
  *                   -XX:LeanParallelGCThreads=4 -XX:ReferencesPerThread=100000
  *                   -XX:+CheckUnhandledOops -XX:+VerifyBeforeGC -XX:+VerifyAfterGC -Xmx256m
  *                   gc.lean.TestLeanGCTier5Hardening g2_refproc_greentea
- * @run main/othervm/timeout=240 -XX:+UnlockDiagnosticVMOptions -XX:+UseLeanGC -XX:+LeanGreenTeaMark
+ * @run main/othervm/timeout=240 -XX:+UnlockDiagnosticVMOptions -XX:+UseLeanGC
  *                   -XX:-LeanParallelFullGC
  *                   -XX:+CheckUnhandledOops -XX:+VerifyBeforeGC -XX:+VerifyAfterGC -Xmx256m
  *                   gc.lean.TestLeanGCTier5Hardening g2_refproc_greentea
@@ -1248,7 +1248,7 @@ public class TestLeanGCTier5Hardening {
     }
 
     private static void testG4EmptyOldLargeYoung() {
-        // Launched with -XX:LeanNurseryMaxSize=20m -Xmx64m -XX:+LeanGreenTeaMark:
+        // Launched with -XX:LeanNurseryMaxSize=20m -Xmx64m:
         // _young_reserved is 20 MiB, so mark_span = [young_base, old_top) >= 20 MiB >= 16 MiB
         // even when Old is completely empty! Allocate small Young graph and trigger Full GC directly.
         final int N = 512;
@@ -1281,7 +1281,7 @@ public class TestLeanGCTier5Hardening {
     }
 
     private static void testG4LargePages() {
-        // Launched with -XX:+UseLargePages -XX:+LeanGreenTeaMark -Xmx128m:
+        // Launched with -XX:+UseLargePages -Xmx128m:
         // Verify graceful non-pinning / fallback, active Green Tea marking, and post-drop uncommit.
         MemoryMXBean mem = ManagementFactory.getMemoryMXBean();
 

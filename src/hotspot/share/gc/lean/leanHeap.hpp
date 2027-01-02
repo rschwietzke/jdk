@@ -98,6 +98,8 @@ private:
   double                _gc_cpu_ewma;
   double                _adaptive_headroom_mult;
   Atomic<size_t>        _last_seen_soft_max_heap_size;
+  jlong                 _last_full_gc_duration_ns;
+  jlong                 _last_headroom_decay_ns;
 
   static constexpr jlong GcCpuBucketMaxNs = 2 * NANOSECS_PER_SEC;
 
@@ -113,6 +115,8 @@ private:
   void record_minor_gc_timing(jlong gc_start_ns, jlong gc_end_ns);
   void record_full_gc_timing(jlong gc_start_ns, jlong gc_end_ns,
                              bool is_idle, bool is_explicit);
+  double live_gc_cpu_frac(jlong now_ns) const;
+  void decay_adaptive_headroom_after_minor_gc(jlong now_ns);
   void update_adaptive_headroom_mult(bool snap_to_base);
   bool is_thrash_guard_active() const;
 
